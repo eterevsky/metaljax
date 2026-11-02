@@ -3,10 +3,13 @@
 # Hand-built from maxtext's src/dependencies/requirements/requirements_decoupled_jax_0_7.1.txt
 # (pip has no "cpu" extra, and the generated tpu/cuda12 extras pull libtpu /
 # nvidia wheels). Install it together with constraints_maxtext.txt so nothing
-# can move jax/jaxlib off 0.11.0 -- setup_maxtext.sh does this for you.
+# can move jax/jaxlib off 0.12.0.1 -- setup_maxtext.sh does this for you.
+# The floors below are what the code needs; the exact versions of the
+# measured environment are pinned in constraints_maxtext.txt.
 #
 # REMOVED from the upstream list, with reasons:
-#   jax==0.7.1              metaljax pins jax==0.11.0 + jaxlib==0.11.0.
+#   jax==0.7.1              metaljax 0.12 needs jax==0.12.0.x + jaxlib==0.12.0.x
+#                           (constraints_maxtext.txt: 0.12.0.1).
 #   tensorflow              CANNOT be co-installed: `import grain; import
 #                           tensorflow` (and the reverse order) SEGFAULTs on
 #                           macOS/arm64 -- both ship their own protobuf/absl
@@ -36,7 +39,15 @@
 #                   tokamax/jaxtyping need the pre-3.0 typeguard API; 4.x
 #                   tries to ast.parse jaxtyping shape strings ("*B T H d")
 #                   and dies with SyntaxError at import
-#   drjax           maxtext.trainers.diloco (imported via train_utils)
+#   drjax           maxtext.trainers.diloco (imported via train_utils);
+#                   >=0.2.1: 0.2.0 imports jax.experimental.shard_alike,
+#                   which jax removed in 0.11.2
+#   mlx             not imported by maxtext or adapter_maxtext.py. It came
+#                   in through metaljax <= 0.11.5's dependency on pip mlx
+#                   (0.11.6+ ships its own private MLX), so every measured
+#                   maxtext venv has it; listed so a rebuild matches them,
+#                   and so run_bench.py (whose mem_gb() imports mlx.core on
+#                   metaljax rows) also works from this venv
 #   grain           maxtext.common.checkpointing
 #   pillow          maxtext.multimodal.utils
 #   sympy           maxtext.layers.engram
@@ -44,10 +55,10 @@
 absl-py>=2.3.1
 aqtp>=0.9.0
 chex>=0.1.90
-drjax>=0.2.0
+drjax>=0.2.1
 einshape>=1.0
 etils>=1.13.0
-flax>=0.12.0
+flax>=0.12.10
 grain>=0.2.12
 huggingface_hub>=0.35.3
 immutabledict>=4.3.1
@@ -55,6 +66,7 @@ jaxtyping>=0.3.3
 jinja2>=3.1.6
 ml_collections>=1.1.0
 ml_dtypes>=0.5.3
+mlx>=0.32.0
 numpy>=2.0.2
 omegaconf>=2.3.0
 optax>=0.2.6

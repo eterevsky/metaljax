@@ -7,6 +7,57 @@ without a matching lock entry is not publishable.
 Recorded **2026-08-02**. Machine: Apple **M5 Max**, 137.4 GB unified memory
 (128 GiB), macOS **26.5.2** (build 25F84), Xcode 26.6.
 
+## jax 0.12 move (2026-10-28) -- current
+
+Host at the move: macOS **26.6.2** (build 25G83), Xcode **27.2** (27B52; the
+plugin is built with it from metaljax 0.12.0 on).
+
+Every benchmark venv now runs **jax/jaxlib 0.12.0.1** with metaljax 0.12.0
+installed editable from `/Users/oleg/metaljax`. Only jax/jaxlib moved in
+`bench` and `gemma` (in place, `uv pip install jax==0.12.0.1
+jaxlib==0.12.0.1`); maxtext got a new venv. Full `uv pip freeze` of each venv,
+before and after, is under `~/.cache/metaljax-bench/logs/jax0120/`
+(`venv-snapshots/`, `envs/freeze-*.txt`).
+
+| venv (under `~/.cache/metaljax-bench/`) | python | jax | changed in the move | other pins |
+|---|---|---|---|---|
+| `venvs/bench` | 3.13.5 | 0.12.0.1 | jax, jaxlib (from 0.11.2) | keras 3.15.1, keras-hub 0.30.0, mlx 0.32.0, mlx-lm 0.31.3, transformers 5.14.1, ml_dtypes 0.5.4, numpy 2.5.1 |
+| `venvs/gemma` | 3.13.5 | 0.12.0.1 | jax, jaxlib (from 0.11.2) | gemma 4.0.1, flax 0.12.8, kauldron 1.4.2 (**hand-patched**, below), orbax-checkpoint 0.12.1, grain 0.2.18, ml_dtypes 0.5.4 |
+| `maxtext/venv012` | 3.13.5 | 0.12.0.1 | new venv: jax, jaxlib, flax 0.12.8 -> 0.12.12, drjax 0.2.0 -> 0.2.1 | everything else as `maxtext/venv`, pinned by `constraints_maxtext.txt` (tokamax 0.0.12, qwix 0.1.8, orbax-checkpoint 0.12.1, grain 0.2.18, transformers 5.14.1, mlx 0.32.0) |
+| `maxtext/venv` | 3.13.5 | **0.11.0** | unchanged: kept as the jax-0.11 comparison arm | flax 0.12.8, drjax 0.2.0 |
+| `venvs/jax0112` | -- | **0.11.2** | unchanged: jax-0.11.2 arm for plugin A/B | -- |
+
+**MaxText source**: `maxtext/repo` is the main-branch tarball fetched
+2026-08-02 (maxtext 0.2.3, no git metadata). All 1310 files carry mtime
+2026-08-02T02:53:44Z, the committer date of
+`9f9ac051647f0f03eb93b64329802e5ecc1d3e37` (merge of #4626), which
+`setup_maxtext.sh` now fetches by default. Content fingerprint (sha256 of the
+sorted per-file sha256 list, `__pycache__` excluded):
+`51ca55064cf94608ffa4b7c90893c1cf265e2b35ad13ddd0f30ef7d03ee6bc51`.
+
+**Hand patch in `venvs/gemma` -- a rebuild loses it.** kauldron 1.4.2 (and
+1.4.4, the latest) has `float128 = NpDType(np.float128)` at
+`kauldron/ktyping/dtypes.py:136`, which raises `AttributeError: module 'numpy'
+has no attribute 'float128'` on macOS/arm64 the moment `gemma.gm.nn.gemma4`
+is imported. The venv carries this edit (the only file in any bench venv
+whose hash differs from its wheel RECORD, checked 2026-10-28):
+
+```python
+float128 = NpDType(np.float128) if hasattr(np, 'float128') else None
+```
+
+Upgrade the gemma venv in place, or re-apply the line after any rebuild.
+
+Checked after the move: plugin loads from the editable install and passes a
+metal smoke in `bench`, `gemma` and `maxtext/venv012`; scout E's CPU probes
+reproduce bit for bit (keras tiny probe 28/28 outputs identical to scout E's
+jax-0.12 run; gemma-lib tiny logits identical to jax 0.11.2; qwen3-06b-keras
+and gemma4-e2b-bf16 CPU token ids identical to scout E's jax-0.12 records;
+maxtext decode/qwix-int8/train/tiny-DeepSeek CPU outputs identical to scout
+E's). Logs: `~/.cache/metaljax-bench/logs/jax0120/envs/`.
+
+The sections below are the original 2026-08-02 record, kept as history.
+
 ## Host / OS
 
 | item | value |

@@ -37,10 +37,37 @@ scripts/model_bench/convert_checkpoints.sh           # HF -> MaxText Orbax
 
 Both are idempotent. Defaults:
 
-* venv: `~/.cache/metaljax-bench/maxtext/venv` (override: first argument)
-* MaxText checkout: `~/.cache/metaljax-bench/maxtext/repo` (`$MAXTEXT_REPO`)
+* venv: `~/.cache/metaljax-bench/maxtext/venv012` (override: first argument)
+* MaxText checkout: `~/.cache/metaljax-bench/maxtext/repo` (`$MAXTEXT_REPO`),
+  fetched as the tarball of commit `9f9ac05` (`$MAXTEXT_REF`, see below)
+* metaljax: installed editable from the checkout holding the script
+  (`$METALJAX_REPO` to name another, e.g. when running from a worktree)
 * checkpoints: `~/.cache/metaljax-bench/maxtext/ckpt/<model>/0/items`
   (`$MAXTEXT_CKPT_ROOT`)
+
+**Versions.** `constraints_maxtext.txt` pins every package: first the five
+that are load-bearing on jax 0.12 (jax/jaxlib 0.12.0.1, flax 0.12.12,
+drjax 0.2.1, tokamax 0.0.12 -- each with its reason), then the rest of the
+measured environment, so a rebuild reproduces it rather than whatever PyPI
+serves that day. The setup script asserts the five and that
+`import grain, tokamax` survives (blocker 7).
+
+**Source revision.** The MaxText tree every published maxtext row ran on is
+the main-branch tarball fetched 2026-08-02 (version 0.2.3). It carries no git
+metadata; all 1310 files have mtime 2026-08-02T02:53:44Z, which is the
+committer date of `9f9ac051647f0f03eb93b64329802e5ecc1d3e37` (merge of
+#4626), so that is the commit `setup_maxtext.sh` now fetches. Newer maxtext
+main also runs on jax 0.12 once tokamax is held at 0.0.12, but would move
+every maxtext row's baseline.
+
+**Two venvs during the jax 0.12 move** (2026-10-28):
+
+| venv | jax | role |
+|---|---|---|
+| `maxtext/venv012` | 0.12.0.1 (flax 0.12.12, drjax 0.2.1) | the benchmark env from metaljax 0.12.0 on; built by this script |
+| `maxtext/venv` | 0.11.0 (flax 0.12.8, drjax 0.2.0) | kept as the jax-0.11 comparison arm; `setup_maxtext.sh` refuses to re-run on a venv whose jax differs from the constraints (`MAXTEXT_ALLOW_JAX_MOVE=1` overrides) |
+
+Both carry the same MaxText tree, checkpoints and every other package version.
 
 Nothing is written into the repo and nothing is re-downloaded from HF: the
 converter reads the existing `~/.cache/huggingface` snapshots via
@@ -62,6 +89,19 @@ JAX_PLATFORMS=cpu   $VENV/bin/python scripts/model_bench/adapter_maxtext.py qwen
 JAX_PLATFORMS=metal $VENV/bin/python scripts/model_bench/adapter_maxtext.py qwen3-06b-maxtext
 JAX_PLATFORMS=cpu   $VENV/bin/python scripts/model_bench/adapter_maxtext.py maxtext-train-06b --train
 ```
+
+A tiny random-init DeepSeek-V2 (MLA + `lax.ragged_dot` MoE, 3 layers,
+8 experts) exercises row 10's code path in seconds, without the 23 GB
+checkpoint (`load_parameters_path=""` overrides the checkpoint and gives a
+random init; the checkpoint directory must still exist):
+
+```sh
+MAXTEXT_OVERRIDES='override_model_config=true load_parameters_path="" base_emb_dim=128 base_num_query_heads=2 base_num_kv_heads=2 base_mlp_dim=256 base_moe_mlp_dim=64 base_num_decoder_layers=3 first_num_dense_layers=1 num_experts=8 num_experts_per_tok=2 shared_experts=1 kv_lora_rank=64 qk_nope_head_dim=32 qk_rope_head_dim=16 v_head_dim=32' \
+  JAX_PLATFORMS=metal METALJAX_DEBUG=1 $VENV/bin/python scripts/model_bench/adapter_maxtext.py deepseek-v2-lite
+```
+
+With `METALJAX_DEBUG=1` the plugin logs `ragged: matched a ragged dispatch`
+per MoE dispatch when the row-10 recognizer fires.
 
 Debug knobs: `MAXTEXT_VERBOSE=1` (restore the ~900 config log lines),
 `MAXTEXT_OVERRIDES="key=val ..."` (extra pyconfig overrides),
@@ -93,9 +133,12 @@ Debug knobs: `MAXTEXT_VERBOSE=1` (restore the ~900 config log lines),
 1. **No `cpu` extra on PyPI, and the accelerator extras pull libtpu/nvidia.**
    Hand-built `requirements_maxtext_macos.txt` from
    `src/dependencies/requirements/requirements_decoupled_jax_0_7.1.txt`, plus
-   `constraints_maxtext.txt` pinning jax/jaxlib to 0.11.0 (MaxText's own file
-   pins `jax==0.7.1`). Ten extra transitive imports had to be added by hand --
-   each one is annotated in the requirements file.
+   `constraints_maxtext.txt` pinning jax/jaxlib (0.11.0 originally, 0.12.0.1
+   since the jax 0.12 move; MaxText's own file pins `jax==0.7.1`). Ten extra
+   transitive imports had to be added by hand -- each one is annotated in the
+   requirements file. (`mlx` is listed too, though nothing on the maxtext
+   path imports it: it arrived through metaljax <= 0.11.5's dependency on pip
+   mlx, and is kept so a rebuild matches the measured venvs.)
 
 2. **`typeguard` 4.x breaks tokamax/jaxtyping at import**: it `ast.parse`s
    jaxtyping's shape annotations (`"*B T H d"`) and raises `SyntaxError`.
@@ -128,6 +171,28 @@ Debug knobs: `MAXTEXT_VERBOSE=1` (restore the ~900 config log lines),
    validation ("You must set enable_checkpointing=True to load a checkpoint"),
    so the decode rows leave checkpointing enabled and only the train row turns
    it off.
+
+7. **tokamax 0.0.13+ and `grain` cannot coexist on macOS/arm64 either.**
+   From 0.0.13 (2026-08-18) tokamax requires `xprof` and imports it
+   unconditionally (`tokamax/_src/benchmarking.py`). xprof's native module
+   SIGSEGVs when `grain` was imported first -- the same protobuf/absl clash as
+   blocker 3: `python -c "import grain; import tokamax"` exits 139,
+   `import tokamax; import grain` exits 0, and maxtext's decode path imports
+   grain first (rc=139 in `xprof/convert/_pywrap_profiler_plugin.py`). With
+   `--no-deps` and no xprof, 0.0.13+ fails at import instead. tokamax is
+   therefore pinned to **0.0.12** (it runs on jax 0.12); `setup_maxtext.sh`
+   installs exactly that, asserts xprof is absent, and checks that
+   `import grain, tokamax` survives. The original setup installed tokamax
+   unpinned, which only worked because 0.0.12 was the latest in August.
+
+8. **The jax 0.12 move needed two package bumps** (and both would have been
+   needed on jax 0.11.2 already): flax 0.12.8/0.12.9 subclass
+   `hijax.HiPrimitive`, which jax renamed after 0.11.0 -- flax 0.12.10+
+   handles it, 0.12.11 broke `traverse_util` (reverted in 0.12.12), so
+   **flax 0.12.12**; drjax 0.2.0 imports `jax.experimental.shard_alike`,
+   removed in jax 0.11.2, which kills the train row at import -- **drjax
+   0.2.1**. With these, the pinned tree's decode, qwix-int8, train and tiny
+   DeepSeek-V2 all run on jax 0.12.0.1, CPU and metal.
 
 ## Timing methodology
 

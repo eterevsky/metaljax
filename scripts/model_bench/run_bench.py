@@ -308,7 +308,7 @@ def main():
         os.environ.setdefault("KERAS_BACKEND", "jax")
         if bench["path"] in ("maxtext", "maxtext_train"):
             # Lazy: the maxtext rows run in their own venv
-            # (~/.cache/metaljax-bench/maxtext/venv, see README_maxtext.md
+            # (~/.cache/metaljax-bench/maxtext/venv012, see README_maxtext.md
             # and setup_maxtext.sh) whose deps the bench venv does not
             # carry -- importing at module scope would break every other
             # row there.

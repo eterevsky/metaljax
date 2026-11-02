@@ -1,2 +1,108 @@
-jax==0.11.0
-jaxlib==0.11.0
+# Constraints for the MaxText venv; setup_maxtext.sh applies them to every
+# install. Two blocks.
+#
+# 1. The deliberate pins, each one load-bearing on jax 0.12:
+#    jax, jaxlib  metaljax 0.12.0 requires jax/jaxlib 0.12.0.x; maxtext's own
+#                 requirements would pull jax==0.7.1.
+#    flax         <= 0.12.9 subclasses the renamed hijax.HiPrimitive (no
+#                 import on jax >= 0.11.2); NEVER 0.12.11 (it shipped a
+#                 traverse_util break that 0.12.12 reverted).
+#    drjax        0.2.0 imports jax.experimental.shard_alike (removed in jax
+#                 0.11.2): the train row dies at import.
+#    tokamax      0.0.13+ imports xprof, whose native module SIGSEGVs after
+#                 grain (README_maxtext.md, blocker 7).
+jax==0.12.0.1
+jaxlib==0.12.0.1
+flax==0.12.12
+drjax==0.2.1
+tokamax==0.0.12
+#
+# 2. Everything else, pinned to the measured environment: the 2026-08-02
+#    jax-0.11.0 maxtext venv (frozen 2026-10-28, before the jax-0.12 move)
+#    with only block 1 changed -- exactly what maxtext/venv012 was built
+#    from. A rebuild therefore reproduces the rows' environment instead of
+#    resolving whatever PyPI serves that day. Bump deliberately and
+#    re-measure the maxtext rows when you do. (A constraint only binds a
+#    package that gets installed; listing one here does not install it.)
+absl-py==2.5.0
+aiofiles==25.1.0
+annotated-doc==0.0.5
+annotated-types==0.8.0
+antlr4-python3-runtime==4.9.3
+anyio==4.14.2
+aqtp==0.9.0
+array-record==0.8.3
+certifi==2026.7.22
+charset-normalizer==3.4.9
+chex==0.1.92
+click==8.4.2
+cloudpickle==3.1.2
+einshape==1.0
+etils==1.14.0
+fastapi==0.141.1
+filelock==3.32.2
+fsspec==2026.7.0
+grain==0.2.18
+h11==0.16.0
+hf-xet==1.5.2
+httpcore==1.0.9
+httpx==0.28.1
+huggingface-hub==1.26.0
+humanize==4.16.0
+idna==3.18
+immutabledict==4.3.1
+jaxtyping==0.3.11
+jinja2==3.1.6
+markdown-it-py==4.2.0
+markupsafe==3.0.3
+mdurl==0.1.2
+ml-collections==1.1.0
+ml-dtypes==0.5.4
+mlx==0.32.0
+mlx-metal==0.32.0
+mpmath==1.3.0
+msgpack==1.2.1
+numpy==2.5.1
+omegaconf==2.3.1
+opt-einsum==3.4.0
+optax==0.2.8
+orbax-checkpoint==0.12.1
+packaging==26.2
+pathwaysutils==0.1.11
+pillow==12.3.0
+portpicker==1.6.0
+prometheus-client==0.26.0
+protobuf==7.35.1
+psutil==7.2.2
+pydantic==2.13.4
+pydantic-core==2.46.4
+pygments==2.20.0
+pyyaml==6.0.3
+qwix==0.1.8
+regex==2026.7.19
+requests==2.34.2
+rich==15.0.0
+safetensors==0.8.0
+scipy==1.18.0
+sentencepiece==0.2.2
+setuptools==83.0.0
+shellingham==1.5.4
+simplejson==4.1.1
+starlette==1.3.1
+sympy==1.14.0
+tensorstore==0.1.84
+tiktoken==0.13.0
+tokenizers==0.22.2
+toolz==1.1.0
+tqdm==4.70.0
+transformers==5.14.1
+treescope==0.1.10
+typeguard==2.13.3
+typer==0.27.0
+typing-extensions==4.16.0
+typing-inspection==0.4.2
+urllib3==2.7.0
+uvicorn==0.52.1
+uvloop==0.22.1
+wadler-lindig==0.1.7
+zipp==4.1.0

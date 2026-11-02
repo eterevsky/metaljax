@@ -19,7 +19,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BENCH_HOME="${METALJAX_BENCH_HOME:-$HOME/.cache/metaljax-bench}"
 MAXTEXT_REPO="${MAXTEXT_REPO:-$BENCH_HOME/maxtext/repo}"
 CKPT_ROOT="${MAXTEXT_CKPT_ROOT:-$BENCH_HOME/maxtext/ckpt}"
-VENV="${1:-$BENCH_HOME/maxtext/venv}"
+VENV="${1:-$BENCH_HOME/maxtext/venv012}"
 shift || true
 MODELS=("${@:-qwen3-0.6b}")
 [ "${MODELS[0]}" = "all" ] && MODELS=(qwen3-0.6b deepseek2-16b)

@@ -6,7 +6,7 @@ set -uo pipefail
 
 L=~/.cache/metaljax-bench/logs
 V=~/.cache/metaljax-bench/venvs
-M=~/.cache/metaljax-bench/maxtext/venv/bin/python
+M=~/.cache/metaljax-bench/maxtext/venv012/bin/python
 OUT=$L/final_run.jsonl
 LOCK=/tmp/metaljax-bench.lock
 cd /Users/oleg/metaljax
