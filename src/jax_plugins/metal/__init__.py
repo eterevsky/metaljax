@@ -242,10 +242,9 @@ def _install_native_callbacks(path: Path):
     # 14 in e4m3, 30 in e3m4), by their mantissa width.  ml_dtypes' cast
     # collapses every one of them to its canonical NaN (sign kept), in both
     # directions, while the device's f16 storage carries the payload: the
-    # host transfer (metal_client.cc / metal_buffer.cc, through
-    # llvm::APFloat) puts an f8 NaN's mantissa in the TOP bits of the f16
-    # one and reads it back from there (quieting a signalling NaN on the
-    # way, which is the transfer's own loss: tests/test_callbacks.py
+    # host transfer (metal_dtypes.cc's code tables) puts an f8 NaN's
+    # mantissa in the TOP bits of the f16 one and reads it back from there,
+    # signalling NaNs included (tests/test_callbacks.py
     # test_f8_signalling_nans_cross_callbacks_bit_exact).  So for these
     # three the bridge moves a NaN by its bits, on that same rule.  The
     # other grids need nothing: e4m3fn has one NaN per sign, the FNUZ grids
@@ -259,8 +258,8 @@ def _install_native_callbacks(path: Path):
         mantissa are the f16 storage's sign and top `m` mantissa bits.  A
         payload with none of those bits set (no transfer or callback writes
         one; arithmetic could) becomes the quiet NaN rather than an
-        infinity, which is what the device-to-host transfer's
-        APFloat::convert makes of it too."""
+        infinity, which is what the device-to-host transfer's encode table
+        makes of it too."""
         h = store.view(np.uint16)
         nan = (h & 0x7FFF) > 0x7C00
         if not nan.any():
@@ -275,9 +274,8 @@ def _install_native_callbacks(path: Path):
     def nan_to_storage(value, store, m):
         """The inverse: `value`'s f8 NaN elements into `store` as the f16
         NaN with the same sign and the mantissa in its top bits -- bit for
-        bit, a signalling NaN staying signalling (the transfer from the
-        device quiets it, as IEEE conversion does; that is the transfer's
-        business, not this move's)."""
+        bit, a signalling NaN staying signalling, as the host transfer's
+        decode table stores it."""
         b = value.view(np.uint8)
         nan = (b & 0x7F) > (0x7F & ~((1 << m) - 1))
         if not nan.any():

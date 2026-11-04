@@ -849,23 +849,12 @@ def _f8_nan_codes(name, quiet):
 
 
 def _same_bits(metal, cpu, name):
-    """Bit-identical -- with ONE pinned exception: a SIGNALLING NaN of the
-    F8_PAYLOAD_NAN grids comes back quieted (its quiet bit set, payload and
-    sign kept), because the host transfer quiets it, as IEEE conversion
-    does (test_f8_signalling_nans_cross_callbacks_bit_exact, strict xfail).
-    Every quiet NaN, every value and every other grid is exact."""
+    """Bit-identical: every value and every NaN, signalling NaNs of the
+    F8_PAYLOAD_NAN grids included."""
     dm, rm, _ = _raw(metal)
     dc, rc, _ = _raw(cpu)
     assert dm == dc
-    if name not in F8_PAYLOAD_NAN:
-        assert rm == rc
-        return
-    m = F8_PAYLOAD_NAN[name]
-    rm, rc = np.array(rm), np.array(rc)
-    snan = (((rc & 0x7F) > (0x7F & ~((1 << m) - 1)))
-            & ((rc & (1 << (m - 1))) == 0))
-    assert np.array_equal(rm[~snan], rc[~snan])
-    assert np.array_equal(rm[snan], rc[snan] | (1 << (m - 1)))
+    assert rm == rc
 
 
 PATTERN_TYPES = (F8 + ["float4_e2m1fn"] + SUB_BYTE_INT
@@ -1333,8 +1322,7 @@ def test_every_float_code_crosses_bridge_to_bridge(name):
     """The bridge alone, no host transfer in the way: a callback's result
     handed straight to a second callback, and that one's result to a third.
     Every encoding of every emulated float grid stored in f16 or f32 --
-    SIGNALLING NaNs included, which only the transfer quiets -- arrives
-    bit for bit, as on XLA:CPU."""
+    SIGNALLING NaNs included -- arrives bit for bit, as on XLA:CPU."""
     pat = _patterns(name)
 
     def scenario(dev):
@@ -1367,20 +1355,11 @@ def test_every_float_code_crosses_bridge_to_bridge(name):
     assert metal == cpu
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "the host transfer, not the callback bridge: an emulated f8 value "
-    "crosses into and out of its f16 device storage through "
-    "llvm::APFloat::convert (EmulatedDecode in metal_client.cc, "
-    "EmulatedEncode in metal_buffer.cc), which QUIETS a signalling NaN, as "
-    "IEEE 754 conversion does -- so the signalling NaNs (e5m2 2 of 256, "
-    "e4m3 6, e3m4 14) reach a callback and come back from one with their "
-    "quiet bit set (sign and payload kept).  XLA:CPU passes them through.  "
-    "The bridge itself carries them bit for bit "
-    "(test_every_float_code_crosses_bridge_to_bridge); the fix is a "
-    "non-quieting storage encoding for the transfer (the narrowfloat "
-    "item)."))
 @pytest.mark.parametrize("name", sorted(F8_PAYLOAD_NAN))
 def test_f8_signalling_nans_cross_callbacks_bit_exact(name):
+    """The signalling NaNs (e5m2 2 of 256, e4m3 6, e3m4 14) through the host
+    transfer's code tables (metal_dtypes.cc, which keep them signalling) and
+    the bridge, operand and both result paths, bit for bit as on XLA:CPU."""
     s = _f8_nan_codes(name, quiet=False)
     metal, cpu = _nan_paths(s)
     assert cpu == (s.view(np.uint8).tolist(),) * 3
