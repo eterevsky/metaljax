@@ -42,7 +42,7 @@ computation), the decline when the select sits outside a region XLA:CPU
 moves `1/select` out of, the places the fold goes further than XLA:CPU (a
 loop-invariant carry holding a BROADCAST of C, which XLA:CPU does not sink:
 its scan is NaN, Metal's finite; a dividend XLA turns into such a broadcast
-by a reshape or a transpose -- strict xfails, Oleg's decision), and read the
+by a reshape or a transpose -- strict xfails, pending Oleg's call), and read the
 fold off the tape.
 """
 
@@ -264,8 +264,8 @@ def test_f8_converts_then_bitcasts_match_cpu():
 
 
 @pytest.mark.xfail(strict=True, reason=(
-    "known, older than the bitcast, a per-element fix awaiting Oleg's call: "
-    "the convert onto an f8 grid loses a NaN's sign (Metal's float32 -> "
+    "known, older than the bitcast, the accepted NaN exception (Oleg, "
+    "2026-11-03): the convert onto an f8 grid loses a NaN's sign (Metal's float32 -> "
     "float16 conversion canonicalizes it) -- negative overflow to E4M3FN is "
     "0x7F where XLA:CPU has 0xFF, a -NaN to E4M3/E3M4/E5M2 0x7C for 0xFC"))
 @pytest.mark.parametrize("dt", [ml_dtypes.float8_e4m3fn, ml_dtypes.float8_e4m3,
@@ -367,8 +367,8 @@ def test_e8m0_nan_constant_is_a_nan():
 
 
 @pytest.mark.xfail(strict=True, reason=(
-    "known, older than the bitcast, the pending NaN decision: the convert "
-    "onto an f8 grid loses a NaN's PAYLOAD as well as its sign -- E8M0's "
+    "known, older than the bitcast, the accepted NaN exception (Oleg, "
+    "2026-11-03): the convert onto an f8 grid loses a NaN's PAYLOAD as well as its sign -- E8M0's "
     "NaN (0xFF) converted to f8E5M2 is 0x7E on Metal where XLA:CPU keeps "
     "0x7F"))
 def test_f8_convert_keeps_a_nans_payload():
@@ -871,8 +871,8 @@ def test_divide_by_a_subnormal_xla_cpu_does_not_fold():
 
 
 _P7P8 = pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "known, Metal-favoured, left so on purpose (Oleg's decision, with the "
-    "scan carry): XLA turns a reshape of a broadcast scalar, or a transpose "
+    "known, Metal-favoured, left so pending Oleg's call (recommended, with "
+    "the scan carry): XLA turns a reshape of a broadcast scalar, or a transpose "
     "of a broadcast, into a broadcast it sinks with the divisor's -- a "
     "run-time divide by its flushed 2^-127, inf / NaN -- where the fold "
     "multiplies; following it would also make the MX gradient through a "
@@ -886,8 +886,8 @@ def _dividends_xla_turns_into_broadcasts():
     bc = lambda v: jnp.broadcast_to(v[:, None], (4, 16))
     d = lambda z: jnp.where(z == 0, C, z)
     return {
-        # review-4 P7 (w nonzero: inf rather than a NaN, whose sign is
-        # Oleg's other pending decision)
+        # review-4 P7 (w nonzero: inf rather than a NaN, whose sign falls
+        # under the accepted NaN exception)
         "reshape_of_a_broadcast_scalar": (lambda w, z: jnp.broadcast_to(
             w, (64,)).reshape(4, 16) / bc(d(z)), (np.float32(0.75), z)),
         # review-4 P8
@@ -1310,7 +1310,7 @@ def test_scaled_dot_general_scan_over_layers_value_and_grad(mode, dtype):
 
 
 _SCAN_SINKING = pytest.mark.xfail(strict=True, reason=(
-    "known, Metal-favoured, Oleg's decision: XLA:CPU does not sink a "
+    "known, Metal-favoured, pending Oleg's call: XLA:CPU does not sink a "
     "broadcast-of-constant loop invariant (WhileLoopConstantSinking with "
     "sink_broadcast_of_constants=false), so its scan divides by the flushed "
     "2^-127 at run time (NaN) where metaljax's fold sees through the carry "
@@ -1337,8 +1337,8 @@ def test_scan_over_layers_value_and_grad_vs_cpus_own_scan(mode, dtype):
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "the same known, Metal-favoured deviation as the MX scan (Oleg's "
-    "decision): jax's value_and_grad hoists the select's broadcast 2^-127 "
+    "the same known, Metal-favoured deviation as the MX scan (pending "
+    "Oleg's call): jax's value_and_grad hoists the select's broadcast 2^-127 "
     "arm out of the forward scan as an invariant carry, which XLA:CPU does "
     "not sink"))
 def test_value_and_grad_hoists_the_constant_arm_out_of_a_scan():

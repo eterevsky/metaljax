@@ -267,6 +267,14 @@ individually examined and classified with evidence
   sharding has no hardware to run on.
 - **Denormals flush to zero** on the GPU (hardware behavior); tests
   asserting subnormal outputs (e.g. `jnp.spacing`) differ from CPU.
+- **NaN sign and payload** do not survive float arithmetic, float
+  conversions or a float select (GPU behavior): every NaN such an op
+  produces or passes through comes back as the canonical +NaN (0x7FC00000
+  in f32, the matching quiet NaN in f16/bf16/f8). Moves keep the bits —
+  host transfers, copies, identities, donation, layouts and the host
+  callback bridge are bit-exact, signalling NaNs included — so a NaN that
+  only travels arrives unchanged. Tests asserting a -NaN or a payload after
+  compute differ from CPU.
 - **Complex special values at inf/NaN poles** for a handful of
   transcendentals (log/trig/hyperbolic family) follow MLX's kernel
   semantics rather than C99. Finite inputs match CPU; full C99 pole

@@ -439,15 +439,17 @@ def test_constant_outputs_are_bit_exact(prog):
         assert m == c, (m, c)
 
 
-# --- select is not (yet) a move ----------------------------------------------
+# --- select is float arithmetic, not a move ----------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason="pending decision (Oleg): whether "
-                   "select is a move.  This GPU's compiler treats a bf16 "
-                   "select as float arithmetic, so -NaN and payload NaNs come "
-                   "back 0x7FC0 (release c8577cab too); XLA:CPU moves the "
-                   "bits.  If select counts as a move, runtime/dtypes.cc "
-                   "bitwise_where is the static fix.")
+@pytest.mark.xfail(strict=True, reason="the accepted NaN exception (Oleg, "
+                   "2026-11-03): this GPU's compiler treats a bf16 select as "
+                   "float arithmetic, so -NaN and payload NaNs come back "
+                   "0x7FC0 (release c8577cab too); XLA:CPU moves the bits.  "
+                   "Selecting on integer views (runtime/dtypes.cc "
+                   "bitwise_where) would keep them, but a View splits MLX's "
+                   "fused elementwise kernels, so only the pure moves "
+                   "(fresh_copy, output anchors) take it.")
 def test_bf16_select_keeps_nan_bits():
     x = _values((3, 3), "bfloat16")
     y = np.full((3, 3), 2, jnp.bfloat16)
