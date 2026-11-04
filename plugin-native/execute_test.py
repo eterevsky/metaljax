@@ -1437,36 +1437,10 @@ def _cases():
 
         # lax.ragged_dot: jax's dense fallback is the ragged-dot recognizer's
         # match (metal_ragged.cc -> one gather_mm); the CPU runs the dense
-        # chain literally, so this compares the rewrite against its spec.
-        ("ragged_dot f32",
-         lambda x, w, gs: jax.lax.ragged_dot(x, w, gs),
-         [_rand((10, 8), 60), _rand((4, 8, 6), 61),
-          np.array([3, 2, 0, 5], np.int32)], *DOT),
-        ("ragged_dot bf16",
-         lambda x, w, gs: jax.lax.ragged_dot(
-             x, w, gs, preferred_element_type=jnp.bfloat16),
-         [bf(_rand((10, 8), 62)), bf(_rand((4, 8, 6), 63)),
-          np.array([1, 4, 5, 0], np.int32)], *BF16DOT),
-        # The maxtext idiom: rows padded to the ragged tiling, group sizes
-        # covering only the real ones.  The pad is absorbed and the padded
-        # rows must come back as the exact zeros the dense mask computes.
-        ("ragged_dot padded rows",
-         lambda x, w, gs: jax.lax.ragged_dot(
-             jnp.pad(x, ((0, 6), (0, 0))), w, gs),
-         [_rand((10, 8), 64), _rand((4, 8, 6), 65),
-          np.array([2, 3, 4, 1], np.int32)], *DOT),
-        # Group sizes that cover only SOME rows: the uncovered tail is zero.
-        ("ragged_dot uncovered tail",
-         lambda x, w, gs: jax.lax.ragged_dot(x, w, gs),
-         [_rand((10, 8), 66), _rand((3, 8, 6), 67),
-          np.array([2, 0, 3], np.int32)], *DOT),
-        # bf16 inputs accumulating to f32: the recognizer must DECLINE (the
-        # gather would round the output to bf16) and the dense chain run.
-        ("ragged_dot mixed dtypes declines",
-         lambda x, w, gs: jax.lax.ragged_dot(
-             x, w, gs, preferred_element_type=jnp.float32),
-         [bf(_rand((6, 8), 68)), bf(_rand((4, 8, 6), 69)),
-          np.array([1, 2, 2, 1], np.int32)], *HALF),
+        # chain literally, so these compare the rewrite against its spec
+        # (`_ragged_plain_forms`, whose match decisions `_p56` pins).
+        *[(label, fn, args, *tol)
+          for label, _prog, fn, args, tol, _expect in _ragged_plain_forms()],
         # The ragged contraction WITHOUT the mask chain: not a match, and the
         # canonicalized contracting-pair order must still contract correctly
         # in both listed orders.
@@ -1476,17 +1450,6 @@ def _cases():
         ("dot 2 contracting dims (g,k)",
          lambda a, b: jax.lax.dot_general(a, b, (((0, 2), (0, 1)), ((), ()))),
          [_rand((3, 4, 5), 72), _rand((3, 5, 6), 73)], *DOT),
-        # The maxtext scan-over-layers form: ragged_dot inside lax.scan over
-        # a transposed weight stack.  The recognizer's STACKED extension
-        # absorbs the per-layer dynamic-slice copy and gathers matrix
-        # `group * L + layer` straight out of the original buffer.
-        ("ragged_dot scanned stack",
-         lambda x, Wt, gs: jax.lax.scan(
-             lambda h, w: (jax.lax.ragged_dot(
-                 h, w, gs, preferred_element_type=h.dtype), None),
-             x, jnp.transpose(Wt, (1, 0, 2, 3)))[0],
-         [_rand((10, 8), 75), _rand((4, 5, 8, 8), 76) * 0.1,
-          np.array([3, 2, 0, 5], np.int32)], *DOT),
         # dynamic_index_in_dim of a transposed stack: the trailing reshape
         # only drops the unit axis and must lower as a view-preserving
         # squeeze (ops_shape.cc kReshape), not a copy -- and stay correct.
@@ -4664,6 +4627,181 @@ def _stacked_pack_forms():
     return out
 
 
+def _ragged_plain_forms():
+    """(label, program, fn, args, (rtol, atol), expect): plain jitted
+    `lax.ragged_dot`, the dense fallback as the INSTALLED jax lowers it.
+
+    `_cases` runs every one against jax-CPU (which runs the dense chain
+    literally, so this compares the rewrite against its spec);
+    `_p56_ragged_spellings`' "ragged plain forms fire" pins the recognizer's
+    decision per program from the narration: `expect` None = the match
+    FIRES (one ragged dispatch, 0 decode, no rejection), else the reason the
+    one candidate must be rejected with.  Each `fn` is named `program`, so
+    its module is `jit_<program>`.
+
+    The base form is what every PREFILL runs, and it reads the starts in
+    whichever spelling the installed jax writes: the census of jax 0.12
+    found the first six of these rejected ("the interval starts are not a
+    shifted cumsum") while their values still matched -- the decision is
+    what has to be pinned.  int32 sizes whose cumsum WRAPS or steps DOWN
+    fire and must match the CPU too: the emit reads each row's group off
+    the cumsum's running maximum (metal_ragged.cc, "the group of a row";
+    the bare `#(ends <= row)` before it put every row of [2^31 - 1, 5] on
+    group 1).  Every other group-size dtype is the other way around: the
+    match must DECLINE, because the emit compares as signed int32 where the
+    dense chain compares in the sizes' own dtype ("the bounds' dtype") --
+    int8 [100, 100] over 200 rows put rows 0..99 on expert 1, oversized
+    int8 sizes wrap at ten rows, and uint32 [10, 3e9] (no x64 needed)
+    went negative in the cast.  `_RAGGED_PLAIN_NAMES` pins the matched
+    name where it proves a branch: the inline `lax.pad` is absorbed
+    (m10M16), so the emit's zero-pad branch runs.
+    """
+    import jax
+    import jax.numpy as jnp
+
+    DOT = (1e-5, 1e-5)
+    HALF = (5e-3, 5e-3)
+    BF16DOT = (2e-2, 2e-2)
+    bf = lambda a: np.asarray(a).astype(jnp.bfloat16)  # noqa: E731
+    f16 = lambda a: np.asarray(a).astype(np.float16)  # noqa: E731
+    rd = jax.lax.ragged_dot
+    NARROW = "the row iota's values are narrower than 32 bits"
+    UNSIGNED = "the row iota's values are unsigned"
+    B31 = 2**31
+    forms = [
+        ("ragged_dot f32", "rgp_f32",
+         lambda x, w, gs: rd(x, w, gs),
+         [_rand((10, 8), 60), _rand((4, 8, 6), 61),
+          np.array([3, 2, 0, 5], np.int32)], DOT, None),
+        ("ragged_dot bf16", "rgp_bf16",
+         lambda x, w, gs: rd(x, w, gs, preferred_element_type=jnp.bfloat16),
+         [bf(_rand((10, 8), 62)), bf(_rand((4, 8, 6), 63)),
+          np.array([1, 4, 5, 0], np.int32)], BF16DOT, None),
+        # The maxtext idiom: rows padded to the ragged tiling, group sizes
+        # covering only the real ones.  An INLINE `lax.pad` (maxtext's
+        # spelling; `jnp.pad` is a `@_pad` call the recognizer reads past
+        # as rows) is absorbed (m10M16, `_RAGGED_PLAIN_NAMES`) and the
+        # padded rows come back as the zeros the dense product computes.
+        ("ragged_dot padded rows", "rgp_padded",
+         lambda x, w, gs: rd(jax.lax.pad(x, jnp.float32(0),
+                                         ((0, 6, 0), (0, 0, 0))), w, gs),
+         [_rand((10, 8), 64), _rand((4, 8, 6), 65),
+          np.array([2, 3, 4, 1], np.int32)], DOT, None),
+        # Group sizes that cover only SOME rows: the uncovered tail is zero.
+        ("ragged_dot uncovered tail", "rgp_tail",
+         lambda x, w, gs: rd(x, w, gs),
+         [_rand((10, 8), 66), _rand((3, 8, 6), 67),
+          np.array([2, 0, 3], np.int32)], DOT, None),
+        # bf16 inputs accumulating to f32: the recognizer must DECLINE (the
+        # gather would round the output to bf16) and the dense chain run.
+        ("ragged_dot mixed dtypes declines", "rgp_mixed",
+         lambda x, w, gs: rd(x, w, gs, preferred_element_type=jnp.float32),
+         [bf(_rand((6, 8), 68)), bf(_rand((4, 8, 6), 69)),
+          np.array([1, 2, 2, 1], np.int32)], HALF, "mixed dtypes"),
+        # The maxtext scan-over-layers form: ragged_dot inside lax.scan over
+        # a transposed weight stack.  The recognizer's STACKED extension
+        # absorbs the per-layer dynamic-slice copy and gathers matrix
+        # `group * L + layer` straight out of the original buffer.
+        ("ragged_dot scanned stack", "rgp_scan",
+         lambda x, Wt, gs: jax.lax.scan(
+             lambda h, w: (rd(h, w, gs, preferred_element_type=h.dtype),
+                           None),
+             x, jnp.transpose(Wt, (1, 0, 2, 3)))[0],
+         [_rand((10, 8), 75), _rand((4, 5, 8, 8), 76) * 0.1,
+          np.array([3, 2, 0, 5], np.int32)], DOT, None),
+        # One group: jax writes the cumsum's reduce_window WITHOUT a padding
+        # attribute ([g - 1, 0] = [0, 0] is the default), which the cumsum
+        # proof the jax-0.12 starts need must read as zeros.
+        ("ragged_dot one group", "rgp_g1",
+         lambda x, w, gs: rd(x, w, gs),
+         [_rand((10, 8), 140), _rand((1, 8, 6), 141),
+          np.array([7], np.int32)], DOT, None),
+        ("ragged_dot f16", "rgp_f16",
+         lambda x, w, gs: rd(x, w, gs, preferred_element_type=jnp.float16),
+         [f16(_rand((10, 8), 142)), f16(_rand((4, 8, 6), 143)),
+          np.array([2, 4, 1, 3], np.int32)], HALF, None),
+        # Sizes covering MORE rows than there are (sum 18 over 10 rows):
+        # exact, the excess intervals hold no rows.
+        ("ragged_dot sizes past the rows", "rgp_over",
+         lambda x, w, gs: rd(x, w, gs),
+         [_rand((10, 8), 144), _rand((3, 8, 6), 145),
+          np.array([4, 9, 5], np.int32)], DOT, None),
+        # Group sizes of every narrow integer dtype, a VALID partition past
+        # the type's range: the dense chain wraps, the CPU runs it
+        # literally, and the match must decline.
+        ("ragged_dot int8 sizes past the type", "rgp_i8",
+         lambda x, w, gs: rd(x, w, gs),
+         [_rand((200, 8), 146), _rand((2, 8, 4), 147),
+          np.array([100, 100], np.int8)], DOT, f"{NARROW} (i8)"),
+        ("ragged_dot uint8 sizes past the type", "rgp_u8",
+         lambda x, w, gs: rd(x, w, gs),
+         [_rand((300, 8), 148), _rand((2, 8, 4), 149),
+          np.array([150, 150], np.uint8)], DOT, f"{NARROW} (ui8)"),
+        ("ragged_dot int16 sizes past the type", "rgp_i16",
+         lambda x, w, gs: rd(x, w, gs),
+         [_rand((40000, 8), 150), _rand((2, 8, 4), 151),
+          np.array([20000, 20000], np.int16)], DOT, f"{NARROW} (i16)"),
+        ("ragged_dot uint16 sizes past the type", "rgp_u16",
+         lambda x, w, gs: rd(x, w, gs),
+         [_rand((80000, 8), 152), _rand((2, 8, 4), 153),
+          np.array([40000, 40000], np.uint16)], DOT, f"{NARROW} (ui16)"),
+        # ...and oversized int8 sizes over only ten rows: the cumsum wraps
+        # (ends [100, -56]) though every row index fits.
+        ("ragged_dot int8 oversized sizes", "rgp_i8_over",
+         lambda x, w, gs: rd(x, w, gs),
+         [_rand((10, 8), 154), _rand((2, 8, 4), 155),
+          np.array([100, 100], np.int8)], DOT, f"{NARROW} (i8)"),
+        # uint32 sizes, reachable with x64 off: bounds past INT32_MAX that
+        # do NOT wrap (the dense chain: every row in group 0), and a cumsum
+        # that wraps and re-covers rows 1..5 (the dense chain sums groups
+        # 0 and 2 there).  Both decline.
+        ("ragged_dot uint32 sizes past int32", "rgp_u32",
+         lambda x, w, gs: rd(x, w, gs),
+         [_rand((20, 8), 156), _rand((2, 8, 4), 157),
+          np.array([10, 3_000_000_000], np.uint32)], DOT,
+         f"{UNSIGNED} (ui32)"),
+        ("ragged_dot uint32 sizes re-covering rows", "rgp_u32_lap",
+         lambda x, w, gs: rd(x, w, gs),
+         [_rand((10, 8), 158), _rand((3, 8, 4), 159),
+          np.array([2**32 - 1, 2, 5], np.uint32)], DOT,
+         f"{UNSIGNED} (ui32)"),
+        # int32 sizes whose cumsum wraps past 2^31 - 1 or steps down: these
+        # FIRE, and every row lies in at most one interval, so the fused
+        # answer is the dense chain's exactly.  [5, 2^31 - 1]: rows 0..4 in
+        # group 0, the rest in NO group (group 1's interval straddles the
+        # wrap); [2^31 - 1, 2^31 - 1]: ends [2^31 - 1, -2], all group 0;
+        # [5, -10, 3]: ends [5, -5, -2], rows 5.. in no group; and the
+        # scanned stack, whose emit reads the same group index.
+        ("ragged_dot int32 wrapped sizes", "rgp_wrap",
+         lambda x, w, gs: rd(x, w, gs),
+         [_rand((10, 8), 160), _rand((2, 8, 4), 161),
+          np.array([5, B31 - 1], np.int32)], DOT, None),
+        ("ragged_dot int32 sizes at INT32_MAX", "rgp_wrap2",
+         lambda x, w, gs: rd(x, w, gs),
+         [_rand((10, 8), 162), _rand((2, 8, 4), 163),
+          np.array([B31 - 1, B31 - 1], np.int32)], DOT, None),
+        ("ragged_dot int32 stepped-down sizes", "rgp_stepdown",
+         lambda x, w, gs: rd(x, w, gs),
+         [_rand((10, 8), 164), _rand((3, 8, 4), 165),
+          np.array([5, -10, 3], np.int32)], DOT, None),
+        ("ragged_dot scanned stack wrapped sizes", "rgp_scan_wrap",
+         lambda x, Wt, gs: jax.lax.scan(
+             lambda h, w: (rd(h, w, gs, preferred_element_type=h.dtype)
+                           + h, None),
+             x, jnp.transpose(Wt, (1, 0, 2, 3)))[0],
+         [_rand((10, 8), 166), _rand((4, 5, 8, 8), 167) * 0.1,
+          np.array([3, B31 - 1, 0, 5], np.int32)], DOT, None),
+    ]
+    for _label, prog, fn, _args, _tol, _expect in forms:
+        fn.__name__ = prog
+    return forms
+
+
+# The matched dispatch's name, where it proves a branch of the emit ran
+# (`_p56_ragged_spellings`' "ragged plain forms fire").
+_RAGGED_PLAIN_NAMES = {"rgp_padded": "g4m10M16"}
+
+
 def _ragged_decode_forms():
     """(label, jax function, args) for `_p44_ragged_decode`.
 
@@ -4705,8 +4843,14 @@ def _ragged_decode_forms():
            not the iota (`take(V, perm)` would name the wrong expert; the
            unfixed recognizer accepted any in-range constant and swapped
            the rows).
+      D10  decode with ONE expert and top-1 (g = 1, m = 1): jax writes the
+           g = 1 cumsum window without a padding attribute, which the
+           cumsum proof reads as [g - 1, 0] = [0, 0]; fires like D7.
     Each function's answer is [final activation, the down dot's rows before
     the unpermute (per layer), the shared-expert output (per layer)].
+    These are lowered by the INSTALLED jax, so the interval starts take its
+    spelling (`ends - gs` on 0.12, `concatenate([0], ends[:-1])` on 0.11);
+    `_p56_ragged_spellings` keeps the other one covered from fixtures.
 
     `_ragged_shared_ends_module` adds the SHARED raw module: two dots over
     ONE `ends` value (jax spells one `@cumsum` call per `ragged_dot`; the
@@ -4728,7 +4872,7 @@ def _ragged_decode_forms():
 
     def make(tag, T=1, topk=2, dtype=jnp.bfloat16, stacked=True,
              ids_input=False, second_reader=False, descending=False,
-             rows_rotated=False, perm_const=False):
+             rows_rotated=False, perm_const=False, G=G):
         m = T * topk
         M = -(-m // TILE) * TILE
 
@@ -4827,7 +4971,8 @@ def _ragged_decode_forms():
             make("d6", descending=True),
             make("d7", topk=1),
             make("d8", topk=4, rows_rotated=True),
-            make("d9", perm_const=True)]
+            make("d9", perm_const=True),
+            make("d10", topk=1, G=1)]
 
 
 def _ragged_shared_ends_module():
@@ -4880,6 +5025,62 @@ def _ragged_shared_ends_module():
     if text.count("call @cumsum(") != 1:
         raise RuntimeError("the shared-ends rewrite did not take")
     return text, args
+
+
+# The FIRST (gate) dot's starts in the jax 0.12 fixture, and the mutants of
+# `_ragged_spelling_modules` that rewrite them into something that is not
+# `cumsum(gs) - gs` (tests/test_ragged.py builds the same three).
+_RGX_GATE_STARTS = "%52 = stablehlo.subtract %51, %47 : tensor<8xi32>"
+_RGX_GATE_CUMSUM = \
+    "%51 = func.call @cumsum(%47) : (tensor<8xi32>) -> tensor<8xi32>"
+_RGX_MUTANTS = [
+    # starts = ends - 0: every interval empty (the gate dot is all zeros).
+    ("MUT-COUNTS", "mut_counts", _RGX_GATE_STARTS,
+     "%52 = stablehlo.subtract %51, %38 : tensor<8xi32>",
+     "the interval starts do not subtract the cumsum's own counts"),
+    # starts = gs - ends: overlapping intervals (the dense form sums them).
+    ("MUT-SWAPPED", "mut_swapped", _RGX_GATE_STARTS,
+     "%52 = stablehlo.subtract %47, %51 : tensor<8xi32>",
+     "the interval starts subtract from something other than the ends"),
+    # ends = 2 gs, starts = gs: not a cumsum, not a partition.
+    ("MUT-NOTCUMSUM", "mut_notcumsum", _RGX_GATE_CUMSUM,
+     "%51 = stablehlo.add %47, %47 : tensor<8xi32>",
+     "the interval ends are not a cumsum"),
+]
+
+
+def _ragged_spelling_modules():
+    """(label, module text, args) for `_p56_ragged_spellings`.
+
+    The two spellings of the dense fallback's interval STARTS, as fixtures
+    (tests/data): `ragged_decode_concat_starts.mlir` is `_ragged_decode_forms`
+    D1 lowered by jax 0.11.2 (`concatenate([0], ends[:-1])`),
+    `ragged_decode_subtract_starts.mlir` the same program from jax 0.12.0.1
+    (`ends - gs`); they differ only there.  Fixtures rather than live
+    lowerings because the venv runs ONE jax: the jax-built forms of
+    `_p44_ragged_decode` follow it, these keep the other spelling covered.
+    The mutants rewrite the 0.12 fixture's gate-dot starts (`_RGX_MUTANTS`).
+    """
+    data = _HERE.parent / "tests" / "data"
+    concat = (data / "ragged_decode_concat_starts.mlir").read_text()
+    subtract = (data / "ragged_decode_subtract_starts.mlir").read_text()
+    rng = np.random.RandomState(56)
+
+    def rnd(shape, scale):
+        return (rng.standard_normal(shape) * scale).astype(ml_dtypes.bfloat16)
+
+    args = [rnd((1, 1, 32), 1.0), rnd((3, 32, 8), 0.3),
+            rnd((8, 3, 32, 16), 0.2), rnd((8, 3, 32, 16), 0.2),
+            rnd((8, 3, 16, 32), 0.2), rnd((3, 32, 16), 0.2),
+            rnd((3, 32, 16), 0.2), rnd((3, 16, 32), 0.2)]
+    out = [("CONCAT", concat, args), ("SUBTRACT", subtract, args)]
+    head = "module @jit_rgx_subtract "
+    for label, mod, old, new, _why in _RGX_MUTANTS:
+        if subtract.count(old) != 1 or subtract.count(head) != 1:
+            raise RuntimeError(f"the 0.12 fixture no longer spells {old!r}")
+        text = subtract.replace(old, new).replace(head, f"module @jit_rgx_{mod} ")
+        out.append((label, text, args))
+    return out
 
 
 def _proj_pack_forms():
@@ -11832,12 +12033,13 @@ def _p44_ragged_decode(subprocess, pathlib, re):
         return e
 
     FIRING = {"jit_rgd_d1": 3, "jit_rgd_d1f": 3, "jit_rgd_d3": 3,
-              "jit_rgd_d5": 3, "jit_rgd_d7": 3, "jit_rgd_d8": 3}
+              "jit_rgd_d5": 3, "jit_rgd_d7": 3, "jit_rgd_d8": 3,
+              "jit_rgd_d10": 3}
     DECLINING = {"jit_rgd_d2": "rows are not one replicated activation (4 tokens)",
                  "jit_rgd_d4": "ids of unproven range",
                  "jit_rgd_d6": "the sort is not ascending",
                  "jit_rgd_d9": "the sort's payload is not the iota"}
-    JAX_FORMS = 10  # D1 .. D9 with D1f; SHARED is the raw module on top.
+    JAX_FORMS = 11  # D1 .. D10 with D1f; SHARED is the raw module on top.
 
     def the_form_fires():
         _a, text = arm({})
@@ -12026,6 +12228,263 @@ def _p44_ragged_decode(subprocess, pathlib, re):
             ("ragged decode consumers unchanged", consumers_unchanged),
             ("ragged decode vs CPU", matches_cpu),
             ("ragged decode shared ends", shared_ends)]
+
+
+def _p56_ragged_spellings(subprocess, pathlib, re):
+    """The ragged-dot recognizer on BOTH spellings of the interval starts.
+
+    jax 0.12 rewrote `_ragged_dot_general_impl`'s starts from
+    `concatenate([0], ends[:-1])` to `ends - gs`; the recognizer accepted
+    only the first, so on jax 0.12 every `lax.ragged_dot` MoE silently ran
+    the dense masked GEMM (row 10: ~20 -> ~1950 ms/token class).  Answers
+    stayed right, so only a contract on the MATCH catches it.  On the
+    fixtures of `_ragged_spelling_modules` (the same program lowered by jax
+    0.11.2 and 0.12.0.1), pinned: the match FIRES on both spellings, in the
+    decode form and in the base form (`METALJAX_RAGGED_DECODE=0`); the two
+    spellings' answers are bit-identical in every arm (decode, base, and the
+    dense chain under `METALJAX_RAGGED=0`); the fused arms agree with the
+    dense chain; the first layer matches jax-CPU within the dot tolerance;
+    and starts that are NOT `cumsum(gs) - gs` DECLINE with the stated reason
+    and still compute the dense chain's (different) answer.  Then the BASE
+    form on plain jitted `lax.ragged_dot` as the installed jax lowers it
+    (`_ragged_plain_forms`, every prefill's form): one ragged dispatch per
+    program -- incl. g = 1, whose cumsum window carries no padding
+    attribute, an absorbed inline pad, and int32 sizes that wrap or step
+    down -- and every other group-size dtype (narrow, uint32) declines by
+    name.
+    """
+    here = str(pathlib.Path(__file__).resolve())
+    memo = {}
+
+    def arm(env_extra, platform="metal"):
+        import json
+        key = (platform, tuple(sorted(env_extra.items())))
+        if key in memo:
+            return memo[key]
+        child = dict(os.environ)
+        if platform == "cpu":
+            child.pop("METALJAX_PLUGIN_PATH", None)
+            child["JAX_PLATFORMS"] = "cpu"
+        child["METALJAX_DEBUG"] = "1"
+        child.update(env_extra)
+        proc = subprocess.run([sys.executable, here, "--ragged-spellings"],
+                              env=child, capture_output=True, text=True,
+                              timeout=600)
+        if proc.returncode != 0:
+            raise RuntimeError((proc.stderr or proc.stdout
+                                ).splitlines()[-1][:110])
+        answers = {}
+        for line in proc.stdout.splitlines():
+            if line.startswith("RGX "):
+                label, payload = line[4:].split("\t", 1)
+                answers[label] = [np.array(a) for a in json.loads(payload)]
+        memo[key] = (answers, proc.stdout + proc.stderr)
+        return memo[key]
+
+    def per_program(text):
+        """Ragged narration preceding each program's fused-tape line."""
+        out, pending = {}, []
+        for ln in text.splitlines():
+            if "[metaljax-native] ragged:" in ln:
+                pending.append(ln)
+            m = re.search(r"\[metaljax-native\] (jit_rgx_\w+): .*?(\d+) ragged dispatch\(es\) \((\d+) decode\)", ln)
+            if m:
+                out[m.group(1)] = {"ragged": int(m.group(2)),
+                                   "decode": int(m.group(3)),
+                                   "lines": pending}
+                pending = []
+        return out
+
+    def dispatches(text):
+        out = {}
+        for m in re.finditer(r"\[metaljax-native\] (jit_rgx_\w+): flushes=.*?dispatches=(\d+)", text):
+            out.setdefault(m.group(1), int(m.group(2)))
+        return out
+
+    def same(a, b):
+        return len(a) == len(b) and all(
+            x.shape == y.shape and np.array_equal(x, y) for x, y in zip(a, b))
+
+    def frac(a, c):
+        return float(np.max(np.abs(a - c) / (2e-2 * np.abs(c) + 2e-2)))
+
+    def first_layer(outs):
+        # [final activation, expert rows per layer, shared per layer]: the
+        # first layer runs on identical inputs on both backends.
+        n1, n2 = outs[1].size // 3, outs[2].size // 3
+        return [outs[1][:n1], outs[2][:n2]]
+
+    PROGS = {"CONCAT": "jit_rgx_concat", "SUBTRACT": "jit_rgx_subtract"}
+    DECODE_OFF = {"METALJAX_RAGGED_DECODE": "0"}
+    DENSE = {"METALJAX_RAGGED": "0"}
+
+    def both_fire():
+        bad = []
+        for env, want in (({}, (3, 3)), (DECODE_OFF, (3, 0))):
+            progs = per_program(arm(env)[1])
+            for label, prog in PROGS.items():
+                d = progs.get(prog)
+                if d is None:
+                    bad.append(f"{label}{' decode=0' if env else ''}: no fused-tape line")
+                    continue
+                if (d["ragged"], d["decode"]) != want:
+                    bad.append(f"{label}{' decode=0' if env else ''}: {d['ragged']} ragged, {d['decode']} decode (want {want[0]}/{want[1]})")
+                rej = [ln for ln in d["lines"] if "rejected a candidate" in ln]
+                if rej:
+                    bad.append(f"{label}: {rej[0]}")
+        if bad:
+            return False, "; ".join(bad)[:600]
+        names = sorted({re.search(r"\((\S+ decode[^,]*)", ln).group(1)
+                        for ln in per_program(arm({})[1])["jit_rgx_subtract"]["lines"]
+                        if "matched a ragged dispatch" in ln})
+        return True, ("concat and subtract starts: 3 ragged dispatches each, "
+                      f"3 decode ({', '.join(names)}); 3 base with the decode "
+                      "form off")
+
+    def spellings_agree():
+        bad = []
+        for name, env in (("decode", {}), ("base", DECODE_OFF),
+                          ("dense", DENSE)):
+            ans = arm(env)[0]
+            if not same(ans["CONCAT"], ans["SUBTRACT"]):
+                bad.append(name)
+        if bad:
+            return False, f"the spellings' answers differ in the {bad} arm(s)"
+        return True, "concat == subtract bit for bit in the decode, base and dense arms"
+
+    def fused_vs_dense():
+        dense, dense_text = arm(DENSE)
+        dec, dec_text = arm({})
+        base, base_text = arm(DECODE_OFF)
+        d_dense, d_base, d_dec = (dispatches(dense_text), dispatches(base_text),
+                                  dispatches(dec_text))
+        if any(PROGS[k] not in d for k in PROGS for d in (d_dense, d_base, d_dec)):
+            return False, f"dispatch narration dense={d_dense} base={d_base} decode={d_dec}"
+        if any(d_dec[p] >= d_base[p] for p in PROGS.values()):
+            return False, f"the decode form removes no dispatch: base={d_base} decode={d_dec}"
+        notes = []
+        for k in PROGS:
+            for name, ans in (("decode", dec), ("base", base)):
+                if not same(ans[k], dense[k]):
+                    f = max(frac(a, c) for a, c in zip(first_layer(ans[k]),
+                                                       first_layer(dense[k])))
+                    if f > 1.0:
+                        return False, f"{k} {name} vs dense at {f:.2f}x the dot tolerance"
+                    notes.append(f"{k} {name} within {f:.2f}x")
+        held = "bit-identical to the dense chain" if not notes else \
+            "vs the dense chain: " + ", ".join(notes)
+        p = PROGS["SUBTRACT"]
+        return True, (f"dispatches dense {d_dense[p]} / base {d_base[p]} / "
+                      f"decode {d_dec[p]} (subtract; concat {d_dense[PROGS['CONCAT']]}"
+                      f"/{d_base[PROGS['CONCAT']]}/{d_dec[PROGS['CONCAT']]}); {held}")
+
+    def matches_cpu():
+        on, _t = arm({})
+        cpu, _c = arm({}, platform="cpu")
+        bad, first, whole = [], {}, {}
+        for k in PROGS:
+            first[k] = max(frac(a, c) for a, c in zip(first_layer(on[k]),
+                                                      first_layer(cpu[k])))
+            whole[k] = max(frac(a, c) for a, c in zip(on[k], cpu[k]))
+            if first[k] > 1.0:
+                bad.append(f"{k} at {first[k]:.2f}x")
+        if bad:
+            return False, "; ".join(bad)
+        return True, ("tolerance used vs CPU, first layer: "
+                      + ", ".join(f"{k} {e:.2f}" for k, e in first.items())
+                      + "; whole bf16 chain (reported): "
+                      + ", ".join(f"{k} {e:.2f}" for k, e in whole.items()))
+
+    def mutants_decline():
+        on, text = arm({})
+        cpu, _c = arm({}, platform="cpu")
+        progs = per_program(text)
+        bad = []
+        for label, mod, _old, _new, why in _RGX_MUTANTS:
+            d = progs.get(f"jit_rgx_{mod}")
+            if d is None:
+                bad.append(f"{label}: no fused-tape line")
+                continue
+            if d["ragged"] != 2:
+                bad.append(f"{label}: {d['ragged']} ragged dispatches (want 2: the gate dot declines)")
+            rej = [ln for ln in d["lines"] if "rejected a candidate" in ln]
+            if len(rej) != 1 or f"({why})" not in rej[0]:
+                bad.append(f"{label}: rejections {rej} (want one '{why}')")
+            f = max(frac(a, c) for a, c in zip(first_layer(on[label]),
+                                               first_layer(cpu[label])))
+            if f > 1.0:
+                bad.append(f"{label} vs CPU at {f:.2f}x")
+            # Teeth: the mutant's dense answer is not the partition's.
+            g = max(frac(a, c) for a, c in zip(first_layer(cpu[label]),
+                                               first_layer(cpu["SUBTRACT"])))
+            if g <= 1.0:
+                bad.append(f"{label}: the mutant does not change the answer")
+        if bad:
+            return False, "; ".join(bad)[:600]
+        return True, "; ".join(f"{label}: {why}" for label, _m, _o, _n, why
+                               in _RGX_MUTANTS)
+
+    def plain_forms():
+        # The BASE form as the installed jax spells it, one program per
+        # form (`_ragged_plain_forms`; `_cases` compares their values with
+        # the CPU).  A marker line opens each program's narration.
+        child = dict(os.environ)
+        child["METALJAX_DEBUG"] = "1"
+        proc = subprocess.run([sys.executable, here, "--ragged-plain"],
+                              env=child, capture_output=True, text=True,
+                              timeout=600)
+        if proc.returncode != 0:
+            return False, (proc.stderr or proc.stdout).splitlines()[-1][:200]
+        chunks, cur = {}, None
+        for ln in proc.stderr.splitlines():
+            if ln.startswith("RGP-BEGIN "):
+                cur = ln.split()[1]
+                chunks[cur] = []
+            elif cur is not None:
+                chunks[cur].append(ln)
+        bad, fired, declined = [], [], []
+        for _label, prog, _fn, _args, _tol, expect in _ragged_plain_forms():
+            lines = chunks.get(prog)
+            if lines is None:
+                bad.append(f"{prog}: never ran")
+                continue
+            n = 0
+            for ln in lines:
+                m = re.search(rf"\[metaljax-native\] jit_{prog}: .*?(\d+) ragged dispatch\(es\) \((\d+) decode\)", ln)
+                if m:
+                    n = int(m.group(1))
+                    if int(m.group(2)) != 0:
+                        bad.append(f"{prog}: {m.group(2)} decode dispatches")
+            rej = [ln.split("rejected a candidate ", 1)[1]
+                   for ln in lines if "ragged: rejected a candidate" in ln]
+            match = [ln for ln in lines if "ragged: matched a ragged dispatch" in ln]
+            if expect is None:
+                name = (re.search(r"\((\S+),", match[0]).group(1)
+                        if len(match) == 1 else None)
+                want_name = _RAGGED_PLAIN_NAMES.get(prog)
+                if n != 1 or rej or name is None:
+                    bad.append(f"{prog}: {n} ragged dispatches, rejections {rej} (want 1, none)")
+                elif want_name is not None and want_name not in name:
+                    bad.append(f"{prog}: matched {name} (want {want_name})")
+                else:
+                    fired.append(name)
+            else:
+                if n != 0 or match or rej != [f"({expect})"]:
+                    bad.append(f"{prog}: {n} ragged dispatches, rejections {rej} (want 0, '{expect}')")
+                else:
+                    declined.append(f"{prog}: {expect}")
+        if bad:
+            return False, "; ".join(bad)[:700]
+        return True, (f"{len(fired)} programs, 1 ragged dispatch each ("
+                      + ", ".join(fired) + "); declined: "
+                      + "; ".join(declined))
+
+    return [("ragged spellings fire", both_fire),
+            ("ragged spellings agree", spellings_agree),
+            ("ragged spellings vs dense", fused_vs_dense),
+            ("ragged spellings vs CPU", matches_cpu),
+            ("ragged non-cumsum starts decline", mutants_decline),
+            ("ragged plain forms fire", plain_forms)]
 
 
 def _p45_cbuf_cadence(subprocess, pathlib, re):
@@ -14106,6 +14565,31 @@ def main():
               f"{_json.dumps([np.asarray(o).astype(np.float64).ravel().tolist() for o in outs])}",
               flush=True)
         return 0
+    if len(sys.argv) > 1 and sys.argv[1] == "--ragged-plain":
+        # The plain jitted lax.ragged_dot forms through the plugin, one
+        # program each; a marker on stderr (where the plugin narrates)
+        # opens each program's lines.
+        os.environ.setdefault("METALJAX_PLUGIN_PATH", str(_DEFAULT_DYLIB))
+        os.environ["JAX_PLATFORMS"] = "metal"
+        import jax
+        for _label, prog, fn, args, _tol, _expect in _ragged_plain_forms():
+            print(f"RGP-BEGIN {prog}", file=sys.stderr, flush=True)
+            np.asarray(jax.jit(fn)(*args))
+        return 0
+    if len(sys.argv) > 1 and sys.argv[1] == "--ragged-spellings":
+        # The two interval-start spellings (fixtures) and the mutants that
+        # must decline, through the plugin -- or on the CPU when the caller
+        # says so.  Answers to stdout, narration to stderr.
+        if os.environ.get("JAX_PLATFORMS") != "cpu":
+            os.environ.setdefault("METALJAX_PLUGIN_PATH", str(_DEFAULT_DYLIB))
+            os.environ["JAX_PLATFORMS"] = "metal"
+        import json as _json
+        for label, text, args in _ragged_spelling_modules():
+            outs = _run_module(text, args)
+            print(f"RGX {label}\t"
+                  f"{_json.dumps([np.asarray(o).astype(np.float64).ravel().tolist() for o in outs])}",
+                  flush=True)
+        return 0
     if len(sys.argv) > 1 and sys.argv[1] == "--proj-pack":
         # B6: the projection-pack forms, through jax on the plugin -- or on
         # the CPU when the caller says so.  Answers to stdout (one line per
@@ -14378,6 +14862,8 @@ def main():
                                              __import__("re"))
                          + _p44_ragged_decode(subprocess, pathlib,
                                               __import__("re"))
+                         + _p56_ragged_spellings(subprocess, pathlib,
+                                                 __import__("re"))
                          + _p45_cbuf_cadence(subprocess, pathlib,
                                              __import__("re"))
                          + _p25_cache_limit(subprocess, tempfile, pathlib,

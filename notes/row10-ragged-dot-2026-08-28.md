@@ -134,3 +134,95 @@ The pathology is gone; what remains is dispatch density, not a wrong path:
 
 Prefill (186 ms for 64 tokens ≈ 2.9 ms/token-in-batch) no longer resembles
 the decode cost — consistent with the launch-bound reading.
+
+## jax 0.12: the second spelling of the interval starts (2026-10-28)
+
+jax 0.12 rewrote `ragged_to_dense`'s starts from `concatenate([0],
+group_ends[:-1])` (0.11.2 lax.py) to `group_ends - gs` (0.12.0.1
+lax.py:7299).  The recognizer knew only the first, so under jax 0.12 every
+candidate was rejected ("the interval starts are not a shifted cumsum") and
+every `lax.ragged_dot` MoE ran the dense masked GEMM again -- correct
+answers, the 1948 ms/token class for row 10.  `MatchStarts` now accepts
+both: `subtract(ends, gs)` is proven by `sub.lhs == ends` (the same value
+the upper bound reads), `ends` being the inclusive cumsum `MatchCumsum`
+recognizes, and `sub.rhs` being THAT cumsum's own counts; integer
+arithmetic makes `ends[j] - gs[j] == ends[j-1]` exact, so the intervals
+are the concatenate form's.  Only the subtract is absorbed (the base emit
+reads `ends`).
+
+That equivalence of the STARTS survives wraparound; the emit's group
+index did not.  It read row i's group as `#(ends <= i)` over int32 bounds
+and the true row index, which is the dense mask only for non-decreasing
+ends that the int32 compare reads as the dense chain does -- and jax
+builds the iota and the cumsum in group_sizes' dtype, which may be any
+integer type, and lets the sizes be anything.  Two classes were silently
+wrong (both predate 0.12 -- the concatenate spelling had the same
+exposure in 0.11.x -- and the jax-0.12 fix made them live again):
+
+* *Other dtypes.*  int8 [100, 100] over 200 rows (ends [100, -56], the
+  dense iota wrapping with them) put rows 0..99 on expert 1; uint8/int16/
+  uint16 likewise past their ranges, oversized int8 sizes at any row
+  count; uint32 [10, 3e9] over 20 rows (reachable with x64 off: unsigned
+  bounds past INT32_MAX, no wrap) and int64 [2^31, 5] under x64 went
+  negative or truncated in the int32 cast.  MatchRoot now admits only
+  signed 32-bit bounds and row iota and DECLINES the rest by name
+  ("narrower than 32 bits", "unsigned", "wider than 32 bits") -- static,
+  no run-time cost; the dense chain is the CPU's answer bit for bit;
+  jax's bincount and maxtext are int32.
+* *int32 cumsums that wrap or step down.*  [2^31 - 1, 5] put every row on
+  group 1 (the dense chain: group 0), [5, 2^31 - 1] rows 0..4 on group 1
+  (dense: group 0, then zero rows -- group 1's interval straddles the
+  wrap and holds nothing), [5, -10, 3] every row on group 2.  The emit now
+  counts against the cumsum's running maximum, `cummax(ends)` -- one
+  [g]-element scan per base dispatch, nothing per row -- which picks each
+  row's FIRST member group: the dense answer exactly for every row that
+  lies in at most one interval (every partition, sizes past the rows, a
+  single wrap, negative sizes that never re-cover rows).  For
+  non-decreasing ends it is `ends` itself, so no existing answer moves.
+
+What remains is a row in TWO OR MORE intervals: the dense chain sums the
+groups, the gather takes the first.  It needs a later interval re-covering
+rows -- a negative size and a climb back ([6, -4, 2]: rows 2, 3 in groups
+0 and 2) or int32 sizes summing past 2^32 ([2^31 - 1, 2^31 - 1, 5]: rows
+0..2) -- never a partition or a bincount, and no static test excludes it;
+an exact answer would cost the dense GEMM or a host read of `ends` per
+dispatch.  Documented as deviation 2 (metal_ragged.cc), pinned by
+tests/test_ragged.py both as a strict xfail against the CPU and as the
+exact first-member answer on exactly the double-covered rows; the
+decision is Oleg's.  Also: with g = 1 jax's cumsum window carries no
+padding attribute, which `MatchCumsum` -- now part of the 0.12 starts
+proof -- read as a rejection; an absent padding is StableHLO's all-zero
+default, which is exactly [g - 1, 0] for one group, so it matches again
+(upstream lax/shape_poly/export `-k agged`: 9 rejections on jax 0.12, 8 of
+them lax_test's, 0 on 0.11.2, before this).  The same default admits the
+DECODE form at g = 1 (top-1 over one expert), now pinned too.
+
+Pinned by fixtures of both spellings (`tests/data/ragged_decode_
+{concat,subtract}_starts.mlir`, the same D1 program from jax 0.11.2 and
+0.12.0.1), execute_test's "ragged spellings" group and
+`tests/test_ragged.py` (incl. three non-cumsum mutants that must decline;
+a build that accepted any subtract fails all three), and the match
+DECISIONS on plain jitted `lax.ragged_dot` -- execute_test's "ragged plain
+forms fire" and `test_ragged_match_decisions`: one ragged dispatch per
+program (f32, bf16, f16, padded rows through an absorbed inline pad,
+uncovered tail, scanned stack, g = 1, sizes past the rows, wrapped and
+stepped-down int32 sizes), every non-int32 sizes dtype and mixed dtypes
+declining by name, and the g = 1 decode layer firing in the decode form
+(execute_test D10).  Values alone cannot pin this: a base form that
+stops matching still computes the right answer.  On jax 0.12 the
+execute_test ragged-decode dispatch drops match 0.11.2's in the decode arm
+(d1 -> 151, d3 -> 38, ...); the base arm carries the envelope's cummax, one
+small kernel per base dot or per shared `ends` in a compiled graph (d1 253
+-> 256, d3 72 -> 73).  The decode-arm answers were bit-identical to
+0.11.2's (measured before the envelope, which they never read); upstream
+`-k agged` (lax/shape_poly/export) matches 40 candidates as on 0.11.2; the
+tiny DeepSeek-V2 maxtext run fires 3 base ragged dispatches in prefill
+(g8m128M512) and 3 decode per generate step: 476 -> 428 dispatches/token,
+unchanged by the envelope (the decode form never reads `ends`), prefill
+432/434 -> 434/436 -- identical on the 0.11.2 arm, same output text.  A
+DeepSeek-V2-Lite-sized prefill dot ([512, 2048] x [64, 2048, 1408] bf16)
+measured 1.786-1.794 ms before the envelope and 1.794-1.797 ms after
+(interleaved, medians of 300; ~0.3 %, at the noise floor).  Row 10 itself
+(DeepSeek-V2-Lite, the ~105 GB protocol) was not re-measured here; the
+gate does that.  Logs: `~/.cache/metaljax-bench/logs/jax0120/ragged/`,
+`.../ragged-fix/` and `.../ragged/round3/`.

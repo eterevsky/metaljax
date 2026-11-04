@@ -690,16 +690,32 @@ bool Program::step_emit(const Entry& e,
       // w ([g, k, n], or the carried [L, g, k, n] stack when `stacked`),
       // ends [g] = cumsum(group_sizes), (layer index when `stacked`)].
       // m is the REAL row count (the absorbed pad's input); M >= m is the
-      // row count the root declared, and the dense semantics for the M - m
-      // padded rows — masked to zero everywhere — is an exact zero row, so
-      // the result is zero-padded.
+      // row count the root declared.  The M - m padded rows are zero rows
+      // of x -- whether or not the sizes cover them, the dense product is
+      // an exact zero row for finite weights (non-finite ones: deviation 1,
+      // metal_ragged.cc) -- so the result is zero-padded.
       //
-      // Row i belongs to group e iff ends[e-1] <= i < ends[e]; the group
-      // index is #(ends <= i), which is nondecreasing in i whatever `ends`
-      // holds — so `sorted_indices` below is a structural fact, not an
-      // assumption about the data.  A row at or past ends[g-1] is in no
-      // group (the dense mask zeroes it everywhere), so its gather — clamped
-      // to the last group — is discarded by `valid`.
+      // The dense mask puts row i in group e iff ends[e-1] <= i < ends[e]
+      // (ends[-1] = 0; signed int32 compares -- MatchRoot admits si32
+      // bounds only -- over a cumsum that may WRAP or step down: jax lets
+      // group_sizes be anything).  The group index read here is
+      // eid = #(E <= i) over the ENVELOPE E[j] = max(ends[0..j]), one
+      // [g]-element cummax per dispatch: if some ends[e] > i, the first
+      // such e has every earlier bound (and 0) <= i, so it holds row i, and
+      // it is exactly #(E <= i); if none does, no group holds row i and
+      // eid = g.  So the gather takes row i's FIRST member group -- the
+      // dense answer for every row in at most one interval (partitions,
+      // sizes past the rows, a cumsum that wraps past 2^31 - 1 without
+      // climbing back over the rows, negative sizes that do not re-cover
+      // rows).  A row in TWO intervals is the
+      // documented deviation (metal_ragged.cc, the file comment); the bare
+      // #(ends <= i) this replaces was wrong on wrapped and stepped-down
+      // ends too (int32 [2^31 - 1, 5] put every row on group 1).  For
+      // non-decreasing ends -- every bincount -- E == ends: same bits.
+      // eid is nondecreasing in i whatever `ends` holds, so
+      // `sorted_indices` below is a structural fact, not an assumption
+      // about the data.  A row in no group (eid = g) is discarded by
+      // `valid` after its gather, clamped to the last group.
       //
       // The DECODE form (metal_ragged.cc, "the decode form"): trailing
       // attrs [form, nopad]; ins [x0 | x, w, rhs_idx] with `rhs_idx` the
@@ -752,9 +768,12 @@ bool Program::step_emit(const Entry& e,
         env[e.outs[0]] = y;
         break;
       }
-      mx::array ends =
+      // The envelope (above).  The bounds are int32 already (MatchRoot);
+      // the astype is a no-op kept for safety.
+      mx::array ends = mx::cummax(
           mx::reshape(mx::astype(in(2), mx::int32),
-                      mx::Shape{1, static_cast<mx::ShapeElem>(g)});
+                      mx::Shape{1, static_cast<mx::ShapeElem>(g)}),
+          1, /*reverse=*/false, /*inclusive=*/true);
       mx::array row = mx::reshape(
           mx::arange(static_cast<double>(m), mx::int32),
           mx::Shape{static_cast<mx::ShapeElem>(m), 1});

@@ -10,42 +10,95 @@ intervals a cumsum of `group_sizes` defines, and contracted against the
 whole [g, k, n] weight stack over BOTH g and k.  Semantically each row is
 multiplied by ITS group's [k, n] matrix; the dense form merely reaches that
 by computing every row against every group and zeroing the g - 1
-non-members.  maxtext's sparse MoE path (`sparse_matmul=true`, the only
-non-Pallas option) runs three of these per expert layer, padded to the
-ragged tiling — for DeepSeek-V2-Lite decode that is a [64, 512, 2048] x
-[64, 2048, 1408] GEMM per dot for 6 real rows and 6 live experts, a ~910x
-FLOP inflation that made row 10 measure 1948 ms/token (20.8 ms per dot of
-which 18 ms is the GEMM itself; see
+non-members.  The interval starts come in two spellings, both accepted
+(MatchStarts): jax <= 0.11 shifts the cumsum, `concatenate([0],
+ends[:-1])`; jax 0.12 takes the sizes back off it, `ends - group_sizes` --
+the same intervals exactly (integer arithmetic).  An unknown spelling runs
+the dense GEMM again, silently: that is how jax 0.12 cost row 10 its fast
+path (execute_test's "ragged spellings" pins both).  maxtext's sparse MoE
+path (`sparse_matmul=true`, the only non-Pallas option) runs three of these
+per expert layer, padded to the ragged tiling — for DeepSeek-V2-Lite decode
+that is a [64, 512, 2048] x [64, 2048, 1408] GEMM per dot for 6 real rows
+and 6 live experts, a ~910x FLOP inflation that made row 10 measure 1948
+ms/token (20.8 ms per dot of which 18 ms is the GEMM itself; see
 ~/.cache/metaljax-bench/logs/row10-opt/).
 
 The rewrite emits the row-vs-own-group form literally: one `gather_mm`
 (kRaggedDot, runtime/emits.cc) over the real rows, group index per row
-recovered from the same cumsum the mask was built from.  Rows the dense
-mask zeroes everywhere — the tiling pad, and anything at or past
-cumsum[-1] — come back as exact zero rows, which is what the dense form
-computes for them.
+recovered from the same cumsum the mask was built from.  Rows in no
+group's interval (anything at or past cumsum[-1], with every partition)
+come back as exact zero rows, which is what the dense mask makes of them;
+so do the tiling pad's rows, zero rows of x whether or not the sizes
+cover them.
+
+THE GROUP OF A ROW.  The dense mask puts row i in group j iff
+ends[j-1] <= i < ends[j] (ends[-1] = 0), compared in the bounds' dtype --
+signed int32 here (below) -- over a cumsum that may WRAP or step down: jax
+accepts any group_sizes.  The emit reads row i's group as
+eid = #(E <= i) over the envelope E[j] = max(ends[0..j]) (one cummax over
+the g bounds per dispatch, never per row), and returns a zero row when
+eid = g.  If some ends[j] > i, the first such j has every earlier bound
+(and 0) <= i, so j holds row i, and #(E <= i) is exactly j; if none
+does, no group holds row i, and eid = g.  So the gather takes each row's
+FIRST member group, which IS the dense answer for every row that lies in
+at most one interval: every partition; sizes covering more rows than
+there are (the excess holds no rows); an int32 cumsum wrapping past
+2^31 - 1 (the group whose interval straddles the wrap holds no rows in
+either form -- int32 [2^31 - 1, 5] is all group 0, [5, 2^31 - 1] is
+rows 0..4 in group 0 and zero rows after); negative sizes that never
+re-cover a row.  For non-decreasing ends -- every bincount -- E is ends
+and nothing changes.  (Before the envelope, `#(ends <= i)` put every row
+of [2^31 - 1, 5] on group 1.)
+
+THE BOUNDS' DTYPE.  jax builds the row iota AND the cumsum in
+group_sizes' dtype, any integer type (lax.py's dtype rule); the emit
+compares as signed int32 against the true row index.  Only si32 makes
+those the same compare, so MatchRoot DECLINES every other width or
+signedness, statically: at 8 or 16 bits a VALID partition of more rows
+than the type holds wraps -- int8 [100, 100] over 200 rows gives ends
+[100, -56] and the dense iota wraps with it -- and oversized sizes wrap at
+any row count; uint32 bounds compare unsigned and pass INT32_MAX without
+wrapping (uint32 [10, 3e9] over 20 rows, reachable with x64 off); 64-bit
+bounds (x64, exported artifacts) exceed int32 likewise.  The dense chain
+then runs as written and matches the CPU bit for bit.  jax's bincount and
+maxtext's group sizes are int32, which loses nothing.  (The envelope in
+the bounds' own dtype, clamped to M before an int32 cast, would admit
+uint32 and 64-bit exactly up to the residual below; declining is exact
+for every input instead.)
 
 No runtime verification is needed; the equivalence is structural.  Two
 documented deviations, both defensible as implementing `ragged_dot`'s own
 contract rather than the fallback's accidents:
 
-  * A non-finite value in a NEVER-SELECTED group's weights: the dense form
-    multiplies it by zero (0 * NaN = NaN) and pollutes the sum; the gather
-    never reads it.  `ragged_dot` semantics never reads it either.
-  * `group_sizes` whose cumsum is not a partition of the rows (negative
-    sizes — nothing a bincount produces): the dense form SUMS every group
-    whose interval covers a row; the gather takes the first.  jax documents
-    group_sizes as group sizes, and the TPU lowering (chlo.ragged_dot)
-    assumes the same partition.
+  * A non-finite weight: the dense form multiplies it by the zeros of
+    every row it masks away (0 * inf = NaN) -- every NON-member row,
+    whether or not the group has rows of its own -- and by the tiling
+    pad's zero rows the sizes put INSIDE the group, and pollutes their
+    sums; the gather reads a group's matrix for its own real rows only,
+    and pads exact zeros.  `ragged_dot` semantics never mixes a row with
+    another group's weights either.
+  * A row in TWO OR MORE intervals: the dense form SUMS those groups'
+    products, the gather takes the first.  That needs a later interval to
+    re-cover rows an earlier one covered: a negative size followed by a
+    climb back over them (int32 [6, -4, 2]: rows 2 and 3 are in groups 0
+    and 2), or int32 sizes summing past 2^32, so that the cumsum wraps
+    past zero and climbs over the rows again (three or more groups:
+    [2^31 - 1, 2^31 - 1, 5] puts rows 0..2 in groups 0 and 2).
+    Neither is a partition of any row count, nothing a bincount produces;
+    jax documents group_sizes as group sizes, and the TPU lowering
+    (chlo.ragged_dot) assumes the same partition.  No static test
+    excludes it, and an exact answer would cost the dense GEMM or a host
+    read of `ends` per dispatch; tests/test_ragged.py pins it as a strict
+    xfail.
 
 A half-matched pattern lowers as ORDINARY ops: every rejection below is a
 `Bail`, and the consequence is the correct slow program — never a wrong
 fused one (the recognizer file rule, metal_recognize.h).
 
 THE DECODE FORM (row 10 rewrite 1, `MatchDecode`).  At one-token decode the
-base emit spends ~8 non-gemv kernels per dot recovering the group index
-from `ends` (arange, compare, sum, minimum, where) and padding the [m, n]
-result to the tiling its only readers slice straight back; the row
+base emit spends ~9 non-gemv kernels per dot recovering the group index
+from `ends` (cummax, arange, compare, sum, minimum, where) and padding the
+[m, n] result to the tiling its only readers slice straight back; the row
 permutation the graph already computes holds the same information.  The
 proof, all structural:
 
@@ -53,10 +106,12 @@ proof, all structural:
     add) of a bincount (scatter-add of ones onto zeros[g]) of an id vector
     V[m], whose provenance — the index result of a top-k over ONE row, or
     a sort by an iota / an in-range constant — bounds every id to [0, g).
-    Then every row is in some group, `#(ends <= i)` is the i-th smallest
-    id, and `take(V, perm)` for `perm` = the stable ascending argsort of V
-    (the permutation that sorted the rows) IS that vector: the base emit's
-    `eid`, entry for entry.  The base `valid` mask is then all-true.
+    Then `ends` is non-decreasing (the base emit's envelope is `ends`
+    itself) and ends at m, so every row is in exactly one group,
+    `#(ends <= i)` is the i-th smallest id, and `take(V, perm)` for
+    `perm` = the stable ascending argsort of V (the permutation that
+    sorted the rows) IS that vector: the base emit's `eid`, entry for
+    entry.  The base `valid` mask is then all-true.
     `perm` must be `sort(V, iota[m]).result1` exactly — the payload the
     IOTA (or the [0..m) constant the ingest folds it into), never merely
     an in-range constant: `sort(V, [1, 0])` permutes its payload, not the
@@ -94,6 +149,7 @@ Licensed under the Apache License, Version 2.0.
 #include <cstdlib>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -263,12 +319,49 @@ OneCompare MatchCompare(mlir::Value v, std::vector<mlir::Operation*>* ops) {
   return out;
 }
 
-// starts = concatenate([0], ends[:-1]): the shifted cumsum.  Verifies the
-// zero head and that the tail is a [0 : g-1] slice of the SAME `ends`.
+mlir::Value MatchCumsum(mlir::Value ends, int64_t g, mlir::ModuleOp module,
+                        std::vector<mlir::Operation*>* ops);
+
+// The interval starts, in either spelling jax's dense fallback has used.
+//
+//   * jax <= 0.11 (and every artifact exported by one):
+//     starts = concatenate([0], ends[:-1]), the shifted cumsum.  Verifies
+//     the zero head and that the tail is a [0 : g-1] slice of the SAME
+//     `ends`.
+//   * jax 0.12 (`group_starts = group_ends - gs`, lax.py):
+//     starts = subtract(ends, gs), where `ends` is the inclusive cumsum
+//     (MatchCumsum: reduce_window, window g, pad [g-1, 0], add from zero)
+//     of the SAME `gs` the subtract takes back off.  Then starts[0] =
+//     gs[0] - gs[0] = 0 and starts[j] = ends[j-1] for j > 0 -- exactly, not
+//     approximately: the bounds are integers (the mask compares them with
+//     the integer row iota), integer addition is associative modulo 2^w,
+//     so whatever order the window adds in, subtracting gs[j] back off
+//     ends[j] recovers ends[j-1] bit for bit.  The intervals are the
+//     concatenate form's, interval for interval, wrapped or not.  What
+//     the emit makes of wrapped or stepped-down ends is the file
+//     comment's business ("the group of a row"), and why only si32
+//     bounds are admitted ("the bounds' dtype").
+//
+// Only the start-side ops are absorbed (the concatenate, its slice and zero
+// head; or the subtract): the base emit reads `ends`, so the cumsum stays
+// lowered (the decode form proves and absorbs it on its own, MatchDecode).
 void MatchStarts(mlir::Value starts, mlir::Value ends, int64_t g,
-                 std::vector<mlir::Operation*>* ops) {
-  auto cat = mlir::dyn_cast_or_null<mlir::stablehlo::ConcatenateOp>(
-      DefOf(starts, "the interval starts"));
+                 mlir::ModuleOp module, std::vector<mlir::Operation*>* ops) {
+  mlir::Operation* def = DefOf(starts, "the interval starts");
+  if (auto sub = mlir::dyn_cast<mlir::stablehlo::SubtractOp>(def)) {
+    if (sub.getLhs() != ends)
+      Bail("the interval starts subtract from something other than the ends");
+    if (!mlir::isa<mlir::IntegerType>(ElemOf(ends)))
+      Bail("the interval bounds are not integers");
+    // The proof only: the cumsum is NOT absorbed here (the emit reads it).
+    std::vector<mlir::Operation*> proof;
+    mlir::Value counts = MatchCumsum(ends, g, module, &proof);
+    if (sub.getRhs() != counts)
+      Bail("the interval starts do not subtract the cumsum's own counts");
+    ops->push_back(sub);
+    return;
+  }
+  auto cat = mlir::dyn_cast<mlir::stablehlo::ConcatenateOp>(def);
   if (!cat || cat.getDimension() != 0 || cat.getNumOperands() != 2)
     Bail("the interval starts are not a shifted cumsum");
   mlir::Value head = cat.getOperand(0), tail = cat.getOperand(1);
@@ -544,10 +637,17 @@ mlir::Value MatchCumsum(mlir::Value ends, int64_t g, mlir::ModuleOp module,
   if (!all_ones(rw.getWindowStrides()) || !all_ones(rw.getBaseDilations()) ||
       !all_ones(rw.getWindowDilations()))
     Bail("the cumsum window is strided or dilated");
-  auto pad = rw.getPadding();
-  if (!pad) Bail("the cumsum window has no padding");
-  auto pv = pad->getValues<int64_t>();
-  std::vector<int64_t> pads(pv.begin(), pv.end());
+  // An absent padding attribute is StableHLO's default, all zeros -- the
+  // way the module arrives for g == 1, whose [g - 1, 0] IS [0, 0] (as
+  // `all_ones` reads absent strides and dilations).  The check below then
+  // admits exactly that case, for both callers: the jax-0.12 starts proof
+  // (MatchStarts) and the decode form's (MatchDecode -- a top-1 over one
+  // expert fires it; tests/test_ragged.py and execute_test's D10 pin it).
+  std::vector<int64_t> pads = {0, 0};
+  if (auto pad = rw.getPadding()) {
+    auto pv = pad->getValues<int64_t>();
+    pads.assign(pv.begin(), pv.end());
+  }
   if (pads.size() != 2 || pads[0] != g - 1 || pads[1] != 0)
     Bail("the cumsum window padding is not [g - 1, 0]");
   if (rw.getInitValues().size() != 1 ||
@@ -1038,7 +1138,8 @@ void MatchDecode(RaggedMatch* m, mlir::ModuleOp module) {
                          m->nopad ? " nopad" : "");
 }
 
-std::unique_ptr<RaggedMatch> MatchRoot(mlir::Operation* op) {
+std::unique_ptr<RaggedMatch> MatchRoot(mlir::Operation* op,
+                                       mlir::ModuleOp module) {
   auto dot = mlir::dyn_cast<mlir::stablehlo::DotGeneralOp>(op);
   if (!dot) Bail("not a dot_general");
   mlir::stablehlo::DotDimensionNumbersAttr dn = dot.getDotDimensionNumbers();
@@ -1112,7 +1213,34 @@ std::unique_ptr<RaggedMatch> MatchRoot(mlir::Operation* op) {
   mlir::Value ends = upper.bound;
   if (ShapeOf(ends) != std::vector<int64_t>{g})
     Bail("the interval ends have the wrong shape");
-  MatchStarts(lower.bound, ends, g, &ops);
+  // The emit compares the bounds with the true row index as SIGNED int32;
+  // the dense chain compares them in group_sizes' own dtype, which jax
+  // lets be any integer type (the file comment, "the bounds' dtype").
+  // Only si32 makes the two the same compare: narrower types wrap where
+  // the row index does not (int8 [100, 100] over 200 rows), uint32
+  // compares unsigned past INT32_MAX (uint32 [10, 3e9], no x64 needed),
+  // 64-bit bounds exceed int32 (x64, exported artifacts).  Static
+  // declines, free at run time; the dense chain runs and is the CPU's
+  // answer bit for bit.  The compares give the starts the iota's type;
+  // the ends are checked anyway.
+  auto signed_32 = [](mlir::Value v, const char* what) {
+    auto it = mlir::dyn_cast<mlir::IntegerType>(ElemOf(v));
+    if (!it) Bail(absl::StrCat(what, " are not integers"));
+    const std::string name = absl::StrCat(it.isUnsigned() ? "ui" : "i",
+                                          it.getWidth());
+    if (it.getWidth() < 32)
+      Bail(absl::StrCat(what, " are narrower than 32 bits (", name, ")"));
+    if (it.getWidth() > 32)
+      Bail(absl::StrCat(what, " are wider than 32 bits (", name, ")"));
+    if (it.isUnsigned())
+      Bail(absl::StrCat(what, " are unsigned (", name, ")"));
+  };
+  signed_32(lower.iota, "the row iota's values");
+  signed_32(ends, "the interval ends");
+  // The dense iota holds 0 .. M - 1 in int32 without wrapping.
+  if (M > std::numeric_limits<int32_t>::max())
+    Bail("more rows than int32 indexes");
+  MatchStarts(lower.bound, ends, g, module, &ops);
 
   // Optional tiling pad: x_padded = pad(x, 0, high=[M - m, 0]).
   mlir::Value x = xp;
@@ -1192,7 +1320,7 @@ void AnalyzeRagged(mlir::func::FuncOp fn, RewritePlan* plan) {
       const std::string name = OpName(&op);
       if (name == "stablehlo.dot_general" && !taken.contains(&op)) {
         try {
-          std::unique_ptr<RaggedMatch> m = MatchRoot(&op);
+          std::unique_ptr<RaggedMatch> m = MatchRoot(&op, module);
           try {
             MatchStacked(m.get(), module, call_sites);
           } catch (const Reject& e) {

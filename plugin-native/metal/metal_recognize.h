@@ -335,9 +335,9 @@ struct RaggedMatch {
   // token's, the rows' expert ids are proven in range, and the group index
   // per sorted row is then `take(ids, perm)` -- the ascending argsort of the
   // ids the graph already computes for the row permutation -- instead of
-  // the `#(ends <= i)` prefix recomputed per dot (arange, compare, sum,
-  // minimum, where, and a pad to the tiling that its readers slice
-  // straight back).  `decode` 1: the rows are ONE replicated activation
+  // the `#(cummax(ends) <= i)` prefix recomputed per dot (cummax, arange,
+  // compare, sum, minimum, where, and a pad to the tiling that its readers
+  // slice straight back).  `decode` 1: the rows are ONE replicated activation
   // (`x0`; jax's `repeat` + gather-by-perm at T = 1), and the gather chain
   // is absorbed -- the emit reads row 0 of `x0` for every dispatched row.
   // `decode` 2: real rows (the down projection reads the swiglu output).
