@@ -47,6 +47,8 @@
 
 #include "program.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -72,13 +74,25 @@ namespace metaljax {
 namespace {
 
 // The governor's own state. Guarded by `g_mu` on the slow path; the fast path
-// reads `g_last_ns` and `g_pressured` without it, which can cost one extra
-// sample under METALJAX_CONCURRENT_EXECUTE=1 and nothing else.
+// reads `g_last_ns`, `g_pressured` and the two allowance counters without it.
+// `governor_sample` publishes a sample's verdict and allowance BEFORE its
+// stamp (a release store the fast path pairs with an acquire load), so a
+// fast path that sees the new stamp sees the allowance that goes with it.
+// What is still inexact, and only under METALJAX_CONCURRENT_EXECUTE=1 (the
+// shipped configuration admits under the submission lock): an admit that
+// races a sample can be dropped from the count, at most one in-flight admit
+// per thread, and two threads can both take the sample a window asks for.
 std::mutex g_mu;
-uint64_t g_last_ns = 0;          // when the machine was last sampled
+std::atomic<uint64_t> g_last_ns{0};   // when the machine was last sampled
 MemSample g_sample;              // ...and what it said
-bool g_pressured = false;        // the cached verdict the ingest pacer asks
-bool g_squeezed = false;         // ...and the harder one the flush asks
+std::atomic<bool> g_pressured{false};   // the verdict the ingest pacer asks
+std::atomic<bool> g_squeezed{false};    // ...and the harder one the flush asks
+std::atomic<int64_t> g_headroom{0};   // bytes that sample leaves to a line
+std::atomic<int64_t> g_admitted{0};   // ...and bytes admitted since it
+// Which copy of the kernel's page counters the last reading got (only to
+// count the readings that brought a new one, `Stats::mem_samples_new`).
+// Under `g_mu`.
+uint64_t g_counters_sig = 0;
 uint64_t g_throttle_ns = 0;      // the ingest pacer's deadline (see below)
 uint64_t g_reclaim_ns = 0;       // when the ladder last reclaimed
 uint64_t g_sweep_ns = 0;         // ...and last swept the page cache
@@ -129,9 +143,121 @@ int memory_pressure_level() {
 // reclaimed by dropping a cache, and the same figure `mem_guard.sh` samples
 // as "system used" (it learned in 2026-08-03 that top's PhysMem includes the
 // file cache and false-tripped on a 60 GB checkpoint read).
+//
+// THOSE COUNTERS ARE RATE-LIMITED. For a process that is not an Apple
+// platform binary the kernel answers `host_statistics64` afresh only a few
+// times per one-second window -- XNU's `rate_limit_host_statistics`, 2 to 10
+// answers at random per window -- and every other call gets a byte-identical
+// copy of the last fresh answer. The window and the copy are MACHINE-wide:
+// two processes polling together get the same copies, and one of them can be
+// handed the other's answer from milliseconds earlier. Measured: a 1 ms
+// poll for 3 s saw 13 distinct answers, in bursts at 0.0, 1.0 and 2.0 s; a
+// 50 ms poll 1-3 per window; two 1 ms pollers the same 9-10 copies
+// (logs/jax0120/ingest/fix1/probe/hostrate-1ms.log, hsvssysctl.log,
+// shared-a.log, shared-b.log). So at the governor's 20 ms sample window most
+// readings get a copy up to a second old, and a load that moves gigabytes a
+// second would be invisible to the copy's `claimed` and `free` for that long.
+// `counters_sig` tells a copy from a new answer. `vm_stat` is a platform
+// binary and is NOT limited (twelve runs, twelve answers:
+// fix1/probe/vmstat-fresh.log), which is why the tests read it.
+//
+// SO THE GOVERNOR READS THEM LIVE. Three of the kernel's page counts are
+// also sysctls, which no rate limit applies to -- vm.page_free_count,
+// vm.page_pageable_external_count and vm.page_purgeable_count, the very
+// variables the copy is made of: on every fresh answer its `free_count -
+// speculative_count`, `external_page_count` and `purgeable_count` equal them
+// to the page, where copies had drifted from them by up to 3114, 10 and
+// 10217 pages within four idle seconds; 0.4 us a read through a cached MIB,
+// against 0.47 us for a `host_statistics64` call that gets a copy
+// (logs/jax0120/ingest/fix3/dev/livectr-idle.log). `free` and `file` are
+// those. `claimed` has no live counter: the wired count is not a sysctl, and
+// the anonymous one alone would be wrong -- a program WIRES the buffers it
+// runs on and unwires them after (4.2 GB went from anonymous to wired and
+// back across one 2 GB program, fix3/dev/vmk_jax.log), so wired from the
+// copy plus anonymous live would lose them for up to a second. What holds
+// still is the SUM: wired + anonymous + compressor + free + file-backed is
+// every page the kernel counts, and a page that changes state -- wired <->
+// anonymous, compressed, freed, faulted in, read ahead, swept -- moves inside
+// it. Measured, the sum stayed within 12 MB of where it started through a
+// 2 GB host array, a 2 GB transfer, that program, twenty GPU passes over it,
+// MLX's pool keeping and dropping them, a mapped file read and handed back
+// (fix3/dev/vmk_jax.log), an 8 GB uncached file read
+// (fix3/dev/vmk-fileread.jsonl), and a whole gemma-4-12B load and decode --
+// claimed 33 -> 61 GB, the wired count up to 30 GB and back -- within 8 MB
+// in any second (fix3/dev/vmk-model.jsonl). So
+//
+//     claimed = claimed(copy) - [(free + file + purgeable)(live)
+//                                - (free + file + purgeable)(copy)]
+//
+// -- the copy's claimed, moved by what the live counts say left or joined
+// the reclaimable side since it was taken. That is live whatever made the
+// memory resident: this process's transfers, packs and copies, its program
+// outputs and host arrays, other processes. What it cannot see is the sum's
+// own drift -- pages entering or leaving the states it counts between the
+// copy and the reading (pages in flight between queues, say): the few MB
+// above, in either direction, and reset by every fresh answer, a second at
+// most.
+// (Until this, the governor inferred what a copy had not seen from the bytes
+// it had admitted since, and could not tell whether a NEW copy already held
+// them: one big transfer and then small ones, within one transfer of a line,
+// ran a false hard-line reclaim in half of all trials
+// -- logs/jax0120/ingest/review3-semantics/residual2-3e721fd9.log,
+// residual-floor-3e721fd9.log.)
+//
+// Should the sysctls ever fail, the reading is the copy's alone (`live`
+// false), which is the overshoot class this replaced -- so it is said once
+// on stderr, whatever the debug settings.
+namespace {
+
+struct LiveCounts {
+  bool ok = false;
+  int mib[3][4] = {};
+  u_int len[3] = {};
+};
+
+const LiveCounts& live_counts() {
+  static const LiveCounts kLive = [] {
+    LiveCounts c;
+    const char* const names[3] = {"vm.page_free_count",
+                                  "vm.page_pageable_external_count",
+                                  "vm.page_purgeable_count"};
+    c.ok = true;
+    for (int i = 0; i < 3 && c.ok; i++) {
+      size_t n = 4;
+      c.ok = sysctlnametomib(names[i], c.mib[i], &n) == 0;
+      c.len[i] = static_cast<u_int>(n);
+    }
+    return c;
+  }();
+  return kLive;
+}
+
+// The three live counts, in pages: free, file-backed, purgeable.
+bool read_live(int64_t out[3]) {
+  const LiveCounts& c = live_counts();
+  if (!c.ok) return false;
+  for (int i = 0; i < 3; i++) {
+    uint64_t v = 0;   // the free and file-backed counts are 4 bytes wide
+    size_t len = sizeof(v);
+    if (sysctl(const_cast<int*>(c.mib[i]), c.len[i], &v, &len, nullptr, 0) !=
+            0 ||
+        (len != 4 && len != 8))
+      return false;
+    out[i] = len == 4 ? static_cast<int64_t>(static_cast<uint32_t>(v))
+                      : static_cast<int64_t>(v);
+  }
+  return true;
+}
+
+}  // namespace
+
 MemSample read_machine() {
   MemSample s;
-  vm_statistics64_data_t vm;
+  // Zeroed: the kernel fills only the words it has (62 of this SDK's 104,
+  // `count` on return), and the rest must not be stack garbage -- the
+  // signature below hashes what came back, and garbage would make every
+  // rate-limited copy look new (logs/jax0120/ingest/fix1/probe/hscount.log).
+  vm_statistics64_data_t vm{};
   mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
   vm_size_t page = 0;
   host_page_size(mach_host_self(), &page);
@@ -142,12 +268,49 @@ MemSample read_machine() {
     const int64_t anon =
         static_cast<int64_t>(vm.internal_page_count) -
         static_cast<int64_t>(vm.purgeable_count);
-    s.free = (static_cast<int64_t>(vm.free_count) -
-              static_cast<int64_t>(vm.speculative_count)) * p;
-    s.file = static_cast<int64_t>(vm.external_page_count) * p;
-    s.claimed = (static_cast<int64_t>(vm.wire_count) + (anon > 0 ? anon : 0) +
-                 static_cast<int64_t>(vm.compressor_page_count)) * p;
-    s.purgeable = static_cast<int64_t>(vm.purgeable_count) * p;
+    // The copy, in pages...
+    const int64_t claimed = static_cast<int64_t>(vm.wire_count) +
+                            (anon > 0 ? anon : 0) +
+                            static_cast<int64_t>(vm.compressor_page_count);
+    int64_t free = static_cast<int64_t>(vm.free_count) -
+                   static_cast<int64_t>(vm.speculative_count);
+    int64_t file = static_cast<int64_t>(vm.external_page_count);
+    int64_t purgeable = static_cast<int64_t>(vm.purgeable_count);
+    // ...and the live counts, read straight after it, with claimed moved by
+    // their motion since the copy (see above).
+    int64_t live[3];
+    int64_t now_claimed = claimed;
+    if (read_live(live)) {
+      now_claimed += (free + file + purgeable) - (live[0] + live[1] + live[2]);
+      if (now_claimed < 0) now_claimed = 0;
+      free = live[0];
+      file = live[1];
+      purgeable = live[2];
+      s.live = true;
+    } else {
+      static std::atomic<bool> said{false};
+      if (!said.exchange(true))
+        std::fprintf(stderr,
+                     "[metaljax-native] memory governor: the live page counts "
+                     "(vm.page_free_count and two more) are unreadable; "
+                     "METALJAX_MEM_SYS_MB and the free floor fall back to the "
+                     "kernel's rate-limited copy, which can be a second "
+                     "late\n");
+    }
+    s.free = free * p;
+    s.file = file * p;
+    s.claimed = now_claimed * p;
+    s.purgeable = purgeable * p;
+    s.copy_lag = (now_claimed - claimed) * p;
+    // FNV-1a over the answer -- the `count` words the kernel wrote, no
+    // more: two fresh answers differ (the cumulative fault and lookup
+    // counters alone move thousands of times a second), and a rate-limited
+    // copy is the same bytes.
+    uint64_t h = 1469598103934665603ull;
+    const auto* b = reinterpret_cast<const unsigned char*>(&vm);
+    const size_t n = std::min<size_t>(sizeof(vm), count * sizeof(integer_t));
+    for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 1099511628211ull;
+    s.counters_sig = h | 1;   // never 0, which means "no counters"
   }
   s.footprint = phys_footprint();
   s.total = machine_memory();
@@ -430,7 +593,12 @@ void meter(const char* tag, const MemSample& s, int64_t want,
              "G free=" + gb(s.free) + "G file=" + gb(s.file) +
              "G press=" + std::to_string(s.pressure) + " active=" +
              gb(static_cast<int64_t>(mx::get_active_memory())) + "G cache=" +
-             gb(static_cast<int64_t>(mx::get_cache_memory())) + "G" + suffix);
+             gb(static_cast<int64_t>(mx::get_cache_memory())) + "G" +
+             // ...and how far the live page counts moved `claimed` from the
+             // kernel's rate-limited copy (`read_machine`; "copy" when they
+             // could not be read).
+             (s.live ? " copy_lag=" + gb(s.copy_lag) + "G" : " copy") +
+             suffix);
 }
 
 // Reclaim what this process can, at most once every 250 ms: a governor that
@@ -673,6 +841,40 @@ bool being_squeezed(const MemSample& s) {
   return s.pressure > 1;
 }
 
+// A request this big always takes a fresh sample, and no fast-path
+// allowance is ever bigger.
+constexpr int64_t kForceSample = 256LL << 20;
+
+// The fast path's allowance on the strength of one sample: the distance from
+// `s` to the NEAREST line the slow path enforces -- the budget (against the
+// footprint), the ceiling (against claimed) and the soft line (free above
+// the floor) -- capped at kForceSample, which is also what it is when no
+// line is set.  Each term is the largest `want` that `over_hard_line` /
+// `under_pressure` still let through on that sample, so an admit that keeps
+// the bytes admitted since it within this is one the slow path would have
+// made too.  That holds for the machine lines only because `s`'s `claimed`
+// and `free` are the LIVE ones (`read_machine`); on the kernel's copy of the
+// counters, which can be a second old, it would not.  Negative past a line,
+// NOT clamped to zero: there even a `want` of 0 is the slow path's to
+// answer.  (The fourth input, the kernel's own pressure level, has no byte
+// distance; it is the `g_pressured` verdict the fast path checks first.)
+// The machine lines are shared and the allowance is not: N governed
+// processes loading at once against one METALJAX_MEM_SYS_MB can each spend
+// it on their own reading, so together they can pass that line by up to N
+// times one allowance (two processes of 16 MB puts: +168..+236 MB over
+// three runs, where the governor before the allowance and the live counts
+// ran +2.4..+2.5 GB past -- logs/jax0120/ingest/review4-semantics/
+// twoproc.log).
+int64_t headroom_of(const MemSample& s) {
+  int64_t room = kForceSample;
+  if (g_gov.budget > 0 && s.footprint > 0)
+    room = std::min(room, g_gov.budget - s.footprint);
+  if (g_gov.sys_ceiling > 0)
+    room = std::min(room, g_gov.sys_ceiling - s.claimed);
+  if (g_gov.free_floor > 0) room = std::min(room, s.free - g_gov.free_floor);
+  return room;
+}
+
 // Pace the caller so the reclaimer keeps up. The rate is CUMULATIVE, exactly
 // like the bench harness's BENCH_STREAM_THROTTLE_GBPS (which row 9 ran under
 // the night it panicked -- at 0.30 GB/s, from OUTSIDE the library, where it
@@ -712,6 +914,10 @@ bool is_oom(const std::exception& e) {
 bool governor_fits(int64_t want) {
   if (!g_gov.on) return true;
   const MemSample s = governor_sample(/*force=*/false);
+  // ...plus what `governor_admit` has let through since that sample, which
+  // the sample cannot have seen: the same view of the machine the fast path
+  // admits on (0 on a decode loop, which transfers nothing).
+  want += g_admitted.load(std::memory_order_relaxed);
   if (over_hard_line(s, want, nullptr)) return false;
   // The squeeze line with `want` applied, not the soft line: a warm page
   // cache keeps the free list under the floor on a machine that is not in
@@ -722,20 +928,39 @@ bool governor_fits(int64_t want) {
   return s.pressure <= 1;
 }
 
-bool governor_pressured() { return g_gov.on && g_pressured; }
-bool governor_squeezed() { return g_gov.on && g_squeezed; }
+bool governor_pressured() {
+  return g_gov.on && g_pressured.load(std::memory_order_relaxed);
+}
+bool governor_squeezed() {
+  return g_gov.on && g_squeezed.load(std::memory_order_relaxed);
+}
 
 MemSample governor_sample(bool force) {
   std::lock_guard<std::mutex> lock(g_mu);
   const uint64_t now = now_ns();
-  if (force || now - g_last_ns >= static_cast<uint64_t>(g_gov.sample_ns)) {
+  if (force || now - g_last_ns.load(std::memory_order_relaxed) >=
+                   static_cast<uint64_t>(g_gov.sample_ns)) {
     g_sample = read_machine();
-    g_last_ns = g_sample.stamp_ns;
-    g_pressured = under_pressure(g_sample, 0);
-    g_squeezed = being_squeezed(g_sample);
+    g_stats.mem_samples++;
+    if (g_sample.counters_sig != g_counters_sig) {
+      g_counters_sig = g_sample.counters_sig;
+      g_stats.mem_samples_new++;
+    }
+    g_pressured.store(under_pressure(g_sample, 0), std::memory_order_relaxed);
+    g_squeezed.store(being_squeezed(g_sample), std::memory_order_relaxed);
+    // The allowance starts over: this sample has seen every byte admitted
+    // before it -- the budget through the footprint, the machine lines
+    // through the live page counts (`read_machine`).  (Every caller holds
+    // the submission lock from its admit until its bytes are resident, so no
+    // admit is between the two when a sample is taken.)
+    g_headroom.store(headroom_of(g_sample), std::memory_order_relaxed);
+    g_admitted.store(0, std::memory_order_relaxed);
+    g_last_ns.store(g_sample.stamp_ns, std::memory_order_release);
   }
   return g_sample;
 }
+
+namespace {
 
 // The gate. Called before a transfer stages, at every hard flush, at every
 // loop sync point and at program entry.
@@ -754,16 +979,30 @@ MemSample governor_sample(bool force) {
 //   4. REFUSE   -- still past the hard line: throw, which the PJRT boundary
 //                  turns into RESOURCE_EXHAUSTED naming what was needed,
 //                  what was available and which variable moves the line.
-void governor_admit(int64_t want, MemWhere where) {
-  if (!g_gov.on) return;
-  const uint64_t now = now_ns();
-  // The fast path: two loads and a compare. Sampling every call would put a
-  // pair of syscalls (~4 us) on programs whose whole execute is 100 us.
-  if (!g_pressured && want < (256LL << 20) &&
-      now - g_last_ns < static_cast<uint64_t>(g_gov.sample_ns))
-    return;
-
-  MemSample s = governor_sample(/*force=*/want >= (256LL << 20));
+//
+// `admit_checked` is all four; `governor_admit` below puts the fast path in
+// front of it.
+void admit_checked(int64_t want, MemWhere where, bool force) {
+  MemSample s = governor_sample(force);
+  // A CACHED sample is judged together with what has been admitted since it
+  // was taken, which it cannot have seen (the pressured caller's case: it
+  // skips the fast path and arrives here inside the sample window).  If the
+  // two together reach a hard line, look again before acting on it -- a
+  // fresh sample has seen those bytes, and the ladder below is not cheap.
+  // This is what keeps a pressured load's hard-line check from lagging it by
+  // one admit: under the soft line every admit lands here, and the soft path
+  // below re-reads BEFORE the bytes it lets through exist, so without this
+  // the next admit would be judged on a sample short of them (up to one
+  // admit under 256 MB past the line).  It is not pinned by a test that
+  // fails without it -- at 16 MB pieces one piece is inside the precision
+  // bounds -- but its count (`Stats::mem_pending_rereads`, the `reread=` of
+  // the refusal's meter line and of the ingest-clear line) is asserted where
+  // it must fire: ingest_test.py case 7's paced-ceiling arm.
+  const int64_t pending = g_admitted.load(std::memory_order_relaxed);
+  if (pending > 0 && over_hard_line(s, want + pending, nullptr)) {
+    g_stats.mem_pending_rereads++;
+    s = governor_sample(/*force=*/true);
+  }
   std::string why;
   if (!over_hard_line(s, want, &why)) {
     if (!under_pressure(s, want)) return;
@@ -820,8 +1059,12 @@ void governor_admit(int64_t want, MemWhere where) {
   // which METALJAX_MEM_SYS_MB is read against -- ~1.0 s later. A tick is
   // cheap: a settle with nothing in flight commits one empty command buffer
   // and returns in ~0.1 ms, a clear of an empty pool is microseconds, the
-  // page-cache sweep limits itself to once a second, and a sample is two
-  // syscalls.
+  // page-cache sweep limits itself to once a second, and a sample is a few
+  // syscalls.  (A second is also how often the kernel lets this process read
+  // a fresh COPY of its page counters -- see `read_machine` -- so that wired
+  // count may simply not have been readable sooner; `claimed` is read
+  // through the live free count now, which shows a page back the moment it
+  // reaches the free list.)
   constexpr uint64_t kTickNs = 10ull * 1000 * 1000;
   while (now_ns() < deadline) {
     const uint64_t t_tick = now_ns();
@@ -851,7 +1094,10 @@ void governor_admit(int64_t want, MemWhere where) {
     }
   }
   g_stats.mem_refusals++;
-  meter("refused", s, want, stalled());
+  // ...with the count of re-reads the admits since a cached sample forced
+  // (see the top of this function), which ingest_test.py case 7 asserts.
+  meter("refused", s, want,
+        stalled() + " reread=" + std::to_string(g_stats.mem_pending_rereads));
   // What the process holds, split three ways: MLX's live arrays (what the
   // program really needs), MLX's buffer pool (retention -- and just cleared,
   // so a large number here would be a governor bug), and the rest of the
@@ -869,6 +1115,98 @@ void governor_admit(int64_t want, MemWhere where) {
       " GB in MLX's buffer cache, " + gb(other) + " GB other). "
       "Raise METALJAX_MEM_BUDGET_MB / METALJAX_MEM_SYS_MB to allow more "
       "(at the risk of paging the machine), or run a smaller model.");
+}
+
+}  // namespace
+
+// The fast path: a few loads, at most one atomic add and a compare.
+// Sampling every call would put a pair of syscalls (~4 us) on programs whose
+// whole execute is 100 us, so a call inside the sample window is answered
+// from the last sample -- but only for as many bytes as that sample has ROOM
+// for: the bytes admitted since it (`g_admitted`) plus this `want` must stay
+// within its headroom to the nearest line (`headroom_of`, at most
+// kForceSample).
+// Past that the call takes a fresh sample, which resets the count.
+//
+// The count is what a stale sample used to miss. Without it, every request
+// under 256 MB inside the 20 ms window was admitted on the last sample
+// alone, and once ingest became a memcpy (metal_client.cc StridedGather) a
+// window let hundreds of MB through: a loop of 16 MB device_puts under
+// METALJAX_MEM_BUDGET_MB=3072 ended 200-250 MB past the budget, where the
+// element-gather ingest and METALJAX_MEM_SAMPLE_US=0 both stopped at it
+// (logs/jax0120/layouts/review3-regr/overshoot.log, overshoot2.log;
+// ingest_test.py's "small pieces" case is the regression test).  The
+// machine lines needed one thing more: a fresh SAMPLE can still carry
+// kernel counters a second old, so the count alone let a load run gigabytes
+// past METALJAX_MEM_SYS_MB and the free floor
+// (logs/jax0120/ingest/review1-semantics/gov-probes3.log); reading the page
+// counts LIVE (`read_machine`) is that half -- ingest_test.py's "machine
+// lines" case its test, with the "no double count" case for the other
+// direction.
+//
+// It is CONSERVATIVE, and that is what makes it safe to read on behalf of
+// a program entry, a hard flush or a loop sync point, which ask with
+// `want` = 0 (a tape's peak is not knowable at entry): it counts bytes when
+// they are ADMITTED and never takes them back, so a buffer freed, donated or
+// churned since the sample still counts as newly resident. It can only
+// over-state what the sample has not seen, and the worst it costs one of
+// those callers is an early sample. What it does not count -- a running
+// program's own growth -- was never the fast path's to see; the flushes and
+// loop sync points check that against a fresh sample at the window's pace,
+// as before.
+void governor_admit(int64_t want, MemWhere where) {
+  if (!g_gov.on) return;
+  const uint64_t now = now_ns();
+  bool recount = false;
+  if (want < kForceSample &&
+      now - g_last_ns.load(std::memory_order_acquire) <
+          static_cast<uint64_t>(g_gov.sample_ns) &&
+      !g_pressured.load(std::memory_order_relaxed)) {
+    const int64_t before =
+        want > 0 ? g_admitted.fetch_add(want, std::memory_order_relaxed)
+                 : g_admitted.load(std::memory_order_relaxed);
+    if (before + want <= g_headroom.load(std::memory_order_relaxed)) return;
+    recount = true;   // the sample has no room left for this: look again
+  }
+  admit_checked(want, where, /*force=*/recount || want >= kForceSample);
+  // Admitted on a sample taken before its bytes exist: they are the first
+  // the next fast path has to count.
+  if (want > 0) g_admitted.fetch_add(want, std::memory_order_relaxed);
+}
+
+// What `governor_admit` let through is now resident.  A big one is read
+// again here, so that the cached sample -- the verdicts the pacer and the
+// flush's pool veto read without sampling (`governor_pressured`,
+// `governor_squeezed`), `governor_fits`, the next allowance -- describes the
+// machine WITH it, not the reading taken before its bytes existed, which
+// would otherwise stand for the rest of the sample window.  Bookkeeping
+// only: no line is checked, nothing is refused (the bytes are in).  One
+// reading (a few microseconds) per admit of 256 MB or more, which already
+// took one before it.
+//
+// (In the design this replaced, which inferred unseen growth from admitted
+// bytes, this reading also kept a big transfer from being counted twice: a
+// build without it refused a program entry, `want` 0, with 1.4 GB of real
+// room -- logs/jax0120/ingest/fix2/dev/case9-noresident.log.  The live page
+// counts cannot count anything twice.)
+//
+// Every admit of bytes reaches here:
+//   * a second copy of a value -- the stacked relayout and sibling packs
+//     (metal_stacked.cc), the projection packs (metal_proj.cc), a buffer
+//     laid out physically (metal_buffer.cc `MetalBuffer::Relaid`) and a
+//     copy to a fresh buffer (`MetalBuffer::CopyToMemorySpace`) -- through
+//     the one helper that admits, makes resident and then calls this
+//     (program.h `governed_copy`);
+//   * a host transfer (metal_client.cc `BufferFromHostBuffer`) directly,
+//     once its array is evaluated: its admit precedes the staging by a
+//     gather, a page-cache release and a decode with their own early
+//     returns, and what it admits is the transfer's PEAK, not the bytes left
+//     resident, so it does not fit the helper's shape.
+// The `want` = 0 admits (program entry, hard flushes, loop sync points) bring
+// no bytes of their own and have nothing to make resident.
+void governor_resident(int64_t bytes) {
+  if (!g_gov.on || bytes < kForceSample) return;
+  governor_sample(/*force=*/true);
 }
 
 }  // namespace metaljax

@@ -1045,10 +1045,6 @@ absl::Status BuildProjPacks(RewritePlan* plan, const PackContext& ctx) {
                                             static_cast<int>(m->n[i])});
         ws.push_back(m->nk ? mx::transpose(w) : w);
       }
-      // The no-panic contract: device memory held for the executable's
-      // life, admitted like a transfer of its size.  A refusal throws and
-      // is caught below -- the match is dropped, never RESOURCE_EXHAUSTED.
-      governor_admit(m->pack_bytes, MemWhere::kExecute);
       mx::array pk = mx::concatenate(ws, m->nk ? 0 : 1);
       // ...viewed at the rank the emit declares: [k_1, .., k_nc, n_total]
       // (or [n_total, k_1, .., k_nc]), a view of the contiguous pack.
@@ -1057,7 +1053,14 @@ absl::Status BuildProjPacks(RewritePlan* plan, const PackContext& ctx) {
       for (int64_t k : m->kdims) pshape.push_back(static_cast<int>(k));
       if (!m->nk) pshape.push_back(static_cast<int>(m->n_total));
       pk = mx::reshape(pk, pshape);
-      mx::eval(pk);
+      // The no-panic contract: device memory held for the executable's
+      // life, admitted like a transfer of its size before the eval that
+      // allocates it, and read again once resident (program.h
+      // `governed_copy`).  A refusal is caught below -- the match is
+      // dropped, never RESOURCE_EXHAUSTED.
+      if (std::optional<std::string> refused = governed_copy(
+              m->pack_bytes, MemWhere::kExecute, [&] { mx::eval(pk); }))
+        Bail(*refused);
       m->pack_slot = static_cast<int>(plan->packs.size());
       plan->packs.push_back(pk);
       for (int a : m->origin_args)

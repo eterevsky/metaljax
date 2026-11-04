@@ -1069,10 +1069,13 @@ absl::Status BuildStackedPacks(RewritePlan* plan, const PackContext& ctx) {
       if (static_cast<size_t>(src.ndim()) != perm.size())
         Bail("the argument's rank disagrees with the stack");
       // The no-panic contract: the pack is device memory held for the
-      // executable's life, admitted like a transfer of its size.
-      governor_admit(m->relayout_bytes, MemWhere::kExecute);
+      // executable's life, admitted like a transfer of its size, and read
+      // again once resident (program.h `governed_copy`).  A refusal declines
+      // the relayout, below.
       mx::array pk = mx::contiguous(mx::transpose(src, perm));
-      mx::eval(pk);
+      if (std::optional<std::string> refused = governed_copy(
+              m->relayout_bytes, MemWhere::kExecute, [&] { mx::eval(pk); }))
+        Bail(*refused);
       m->pack_slot = static_cast<int>(plan->packs.size());
       plan->packs.push_back(pk);
       args.insert(m->origin_arg);
@@ -1132,10 +1135,12 @@ absl::Status BuildStackedPacks(RewritePlan* plan, const PackContext& ctx) {
             mx::Strides{mem->sl, mem->sk, mem->sn}, /*offset=*/0));
       }
       // The no-panic contract: device memory held for the executable's life,
-      // admitted like a transfer of its size.
-      governor_admit(g->pack_bytes, MemWhere::kExecute);
+      // admitted like a transfer of its size, and read again once resident
+      // (program.h `governed_copy`).  A refusal declines the pack, below.
       mx::array pk = mx::contiguous(mx::concatenate(views, 2));
-      mx::eval(pk);
+      if (std::optional<std::string> refused = governed_copy(
+              g->pack_bytes, MemWhere::kExecute, [&] { mx::eval(pk); }))
+        Bail(*refused);
       g->pack_slot = static_cast<int>(plan->packs.size());
       plan->packs.push_back(pk);
       for (const auto& mem : g->members) args.insert(mem->origin_arg);

@@ -515,7 +515,16 @@ void ingest_account(int64_t bytes) {
                // argued on.
                " released=" + std::to_string(g_stats.pages_released >> 20) +
                "MB deactivated=" +
-               std::to_string(g_stats.pages_deactivated >> 20) + "MB");
+               std::to_string(g_stats.pages_deactivated >> 20) + "MB" +
+               // ...and the governor's machine readings so far: a load takes
+               // one per 256 MB it admits (memory.cc `governor_admit`), not
+               // one per transfer; `reread` counts the ones a pressured
+               // admit took because what was admitted since a cached sample
+               // reached a hard line (memory.cc `admit_checked`).
+               " gov_samples=" + std::to_string(g_stats.mem_samples) +
+               "(+new " + std::to_string(g_stats.mem_samples_new) +
+               ", reread " + std::to_string(g_stats.mem_pending_rereads) +
+               ")");
 }
 
 // The loop counter / branch index of a control-flow op, on the host. Reading

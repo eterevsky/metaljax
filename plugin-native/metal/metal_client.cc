@@ -6,6 +6,7 @@ Licensed under the Apache License, Version 2.0.
 #include "metal/metal_client.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -494,26 +495,80 @@ absl::StatusOr<xla::PjRtDevice*> MetalClient::LookupAddressableDevice(
 
 namespace {
 
-// Gather a strided host view into contiguous wire-format storage
-// (native/metaljax_native.cc's `strided_gather`).  Element at a time with an
-// odometer: a transfer happens once per buffer, the runs are usually
-// contiguous anyway, and `data` may sit in the MIDDLE of the host allocation
-// -- a flipped numpy view has negative strides and its logical [0,...,0] is
-// not its lowest address.
-void StridedGather(const char* base, char* dst, absl::Span<int64_t const> dims,
-                   absl::Span<int64_t const> strides, size_t item) {
-  int64_t total = 1;
-  for (int64_t d : dims) total *= d;
-  std::vector<int64_t> idx(dims.size(), 0);
-  for (int64_t n = 0; n < total; n++) {
-    int64_t off = 0;
-    for (size_t i = 0; i < dims.size(); i++) off += idx[i] * strides[i];
-    std::memcpy(dst + n * item, base + off, item);
-    for (size_t i = dims.size(); i-- > 0;) {
-      if (++idx[i] < dims[i]) break;
+// The odometer behind `StridedGather`: `runs` blocks of `run_bytes` each,
+// one per step of an odometer over the `outer` (leading) dims, packed back
+// to back into `dst`.  `kRun` is the run length when it is a compile-time
+// constant (an element gather: the copy is then one load and one store) and
+// 0 for a variable one.  The offset is carried, not recomputed: a step adds
+// the stride of the dim it advances, a wrap takes that dim's whole extent
+// back off.
+template <size_t kRun>
+void GatherRuns(const char* base, char* dst, absl::Span<int64_t const> dims,
+                absl::Span<int64_t const> strides, size_t outer, int64_t runs,
+                size_t run_bytes) {
+  const size_t len = kRun != 0 ? kRun : run_bytes;
+  std::vector<int64_t> idx(outer, 0);
+  int64_t off = 0;
+  for (int64_t n = 0; n < runs; n++) {
+    std::memcpy(dst + n * len, base + off, len);
+    for (size_t i = outer; i-- > 0;) {
+      if (++idx[i] < dims[i]) {
+        off += strides[i];
+        break;
+      }
+      off -= (dims[i] - 1) * strides[i];
       idx[i] = 0;
     }
   }
+}
+
+// Gather a strided host view into contiguous wire-format storage, in RUNS
+// (the retired native/ engine's element-at-a-time `strided_gather` was the
+// model, and this function's shape until jax 0.12): the innermost dims
+// whose strides are already dense (a size-1 dim's stride is irrelevant)
+// collapse into one block, copied with one memcpy, and only the outer dims
+// step an odometer (`GatherRuns`).  A dense row-major view -- what jax hands
+// over for almost every host array, explicit byte strides included -- is ONE
+// run, i.e. one memcpy; a row slice is a memcpy per row; only a view whose
+// innermost dim is itself strided (a transposed or `[:, ::2]` view) copies
+// element by element.  The element loop used to run for every transfer
+// (4 MB of f32 in ~2.4 ms, of int8 in ~7.5 ms, now ~0.09 ms for both), and
+// its speed moved +-5 % with code placement between builds whose loop was
+// byte-identical (logs/jax0120/layouts/timing/ab.jsonl,
+// layouts/round3/timing/ab.jsonl).  `base` may sit in the MIDDLE of the host
+// allocation -- a flipped numpy view has negative strides and its logical
+// [0,...,0] is not its lowest address -- which the runs handle like any
+// other stride.  Returns the run length in bytes (== the whole transfer for
+// a dense view).
+size_t StridedGather(const char* base, char* dst,
+                     absl::Span<int64_t const> dims,
+                     absl::Span<int64_t const> strides, size_t item) {
+  // The dense suffix: dims [outer, rank) form one contiguous block.
+  size_t outer = dims.size();
+  int64_t block = static_cast<int64_t>(item);
+  while (outer > 0) {
+    const size_t d = outer - 1;
+    if (dims[d] != 1 && strides[d] != block) break;
+    block *= dims[d];
+    outer--;
+  }
+  int64_t runs = 1;
+  for (size_t i = 0; i < outer; i++) runs *= dims[i];
+  const size_t run_bytes = static_cast<size_t>(block);
+  if (outer == 0) {
+    std::memcpy(dst, base, run_bytes);
+    return run_bytes;
+  }
+  switch (run_bytes) {
+    case 1: GatherRuns<1>(base, dst, dims, strides, outer, runs, 1); break;
+    case 2: GatherRuns<2>(base, dst, dims, strides, outer, runs, 2); break;
+    case 4: GatherRuns<4>(base, dst, dims, strides, outer, runs, 4); break;
+    case 8: GatherRuns<8>(base, dst, dims, strides, outer, runs, 8); break;
+    default:
+      GatherRuns<0>(base, dst, dims, strides, outer, runs, run_bytes);
+      break;
+  }
+  return run_bytes;
 }
 
 // A caller's layout as this backend can honour it: a dense PERMUTATION of a
@@ -653,6 +708,10 @@ MetalClient::BufferFromHostBuffer(
       memory_space != nullptr ? memory_space : memory_spaces_.front();
   auto wrap = [&](mx::array array) {
     array.eval();  // honestly ready before the buffer is handed out
+    // ...and the governor told: a big transfer is read again now that it is
+    // resident (runtime/memory.cc `governor_resident`, which names every
+    // admit site and why this one is not `governed_copy`).
+    governor_resident(static_cast<int64_t>(array.nbytes()));
     // Every transfer this plugin makes funnels through here, which is what
     // makes this the honest place to charge the ingest cadence (runtime.cc
     // `ingest_account`): the bytes counted are the ones the device is now
@@ -689,8 +748,24 @@ MetalClient::BufferFromHostBuffer(
   // reclaim storm.  Under pressure it paces the caller here instead; past the
   // hard line it throws, and the catch below is what makes that a
   // RESOURCE_EXHAUSTED status.
+  //
+  // What it is asked for is the transfer's PEAK: the staging block, plus --
+  // for an emulated grid, whose one-byte codes are decoded into a separate
+  // f16/f32 block before the staging one is freed -- that decoded block too.
+  // Admitting only the wire bytes undercounted an f8 transfer 2x for what
+  // stays resident and 3x at its peak (1 byte staged + 2 decoded), which the
+  // fast path's count then carried as headroom it did not have: an f8 load
+  // of 16 MB pieces ended 194 MB past the budget at a long sample window
+  // (logs/jax0120/ingest/review1-semantics/gov-probes.log).  The count
+  // over-states afterwards (the staging block is gone once the transfer
+  // returns), which only brings a sample forward.
+  const int64_t peak =
+      static_cast<int64_t>(nbytes) +
+      (wire->emulated >= 0
+           ? total * static_cast<int64_t>(wire->device.size())
+           : 0);
   try {
-    governor_admit(static_cast<int64_t>(nbytes), MemWhere::kIngest);
+    governor_admit(peak, MemWhere::kIngest);
   } catch (const std::exception& e) {
     if (on_done_with_host_buffer) std::move(on_done_with_host_buffer)();
     return absl::ResourceExhaustedError(e.what());
@@ -721,10 +796,36 @@ MetalClient::BufferFromHostBuffer(
     span_lo = src + lo;
     span_hi = src + hi;
   }
-  if (!byte_strides.has_value()) {
-    std::memcpy(stage, src, nbytes);
-  } else {
-    StridedGather(src, stage, dims, *byte_strides, item);
+  const size_t run_bytes =
+      byte_strides.has_value()
+          ? StridedGather(src, stage, dims, *byte_strides, item)
+          : (std::memcpy(stage, src, nbytes), nbytes);
+  if (kDebug) {
+    // What tests/test_ingest.py::test_ingest_copy_shape_is_the_one_taken
+    // reads: which copy shape the transfer took (one memcpy, a memcpy per
+    // run, or per element).  The first `kNarrated` transfers of each shape
+    // and then one line saying the rest go unsaid: a model load is thousands
+    // of transfers, nearly all of one shape, and which shape that is the
+    // first few already answer.
+    constexpr int64_t kNarrated = 16;
+    static std::atomic<int64_t> narrated[3];
+    static const char* const kShapes[3] = {"one memcpy", "run gather",
+                                           "element gather"};
+    const int shape = run_bytes == nbytes ? 0 : run_bytes == item ? 2 : 1;
+    const int64_t n = narrated[shape].fetch_add(1, std::memory_order_relaxed);
+    if (n < kNarrated) {
+      std::fprintf(stderr,
+                   "[metaljax-native] ingest %s %zu bytes: %s (%zu-byte "
+                   "runs)\n",
+                   xla::PrimitiveType_Name(type).c_str(), nbytes,
+                   kShapes[shape], run_bytes);
+    } else if (n == kNarrated) {
+      std::fprintf(stderr,
+                   "[metaljax-native] ingest: further %s transfers are not "
+                   "narrated\n",
+                   kShapes[shape]);
+    }
+    std::fflush(stderr);
   }
   // The copy is made, so the caller's pages have done their job.  If they are
   // a mapped checkpoint -- which `release_page_cache` establishes from the VM
@@ -759,8 +860,11 @@ MetalClient::BufferFromHostBuffer(
     const size_t item = wire->device.size();
     char* out = static_cast<char*>(std::malloc(
         static_cast<size_t>(total) * item));
+    // Every return from here on runs the callback, as the staging failure
+    // above does: the caller's host buffer is not ours to read any more.
     if (out == nullptr) {
       std::free(stage);
+      if (on_done_with_host_buffer) std::move(on_done_with_host_buffer)();
       return absl::ResourceExhaustedError("metaljax: could not stage a "
                                           "sub-byte host buffer");
     }
@@ -775,6 +879,7 @@ MetalClient::BufferFromHostBuffer(
       if (wire->device != mx::float32 && wire->device != mx::float16) {
         std::free(out);
         std::free(stage);
+        if (on_done_with_host_buffer) std::move(on_done_with_host_buffer)();
         return absl::InternalError("metaljax: a narrow float grid in an "
                                    "unexpected storage dtype");
       }
@@ -791,6 +896,7 @@ MetalClient::BufferFromHostBuffer(
       if (wire->device != mx::int8 && wire->device != mx::uint8) {
         std::free(out);
         std::free(stage);
+        if (on_done_with_host_buffer) std::move(on_done_with_host_buffer)();
         return absl::InternalError("metaljax: a sub-byte integer grid in an "
                                    "unexpected storage dtype");
       }

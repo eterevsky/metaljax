@@ -140,17 +140,18 @@ absl::StatusOr<mx::array> MetalBuffer::Relaid(
     perm[i] = static_cast<int>(minor_to_major[rank - 1 - i]);
   BindThread();
   SubmissionGuard submission = SubmissionLock();
-  // A second copy of the value comes into being, so the governor sees it
-  // first (the no-panic contract), as CopyToMemorySpace's does.
-  try {
-    governor_admit(static_cast<int64_t>(logical.nbytes()), MemWhere::kIngest);
-  } catch (const std::exception& e) {
-    return absl::ResourceExhaustedError(e.what());
-  }
   // `contiguous` short-circuits when the transpose only moves unit dims: the
   // bytes are then already in the layout's order, and sharing them is right.
   mx::array t = mx::contiguous(mx::transpose(logical, perm));
-  RETURN_IF_ERROR(Evaluated(t, "relaying a buffer out"));
+  // A second copy of the value comes into being, so the governor sees it
+  // first (the no-panic contract), as CopyToMemorySpace's does -- and again
+  // once it is resident (program.h `governed_copy`).
+  absl::Status made;
+  if (std::optional<std::string> refused = governed_copy(
+          static_cast<int64_t>(logical.nbytes()), MemWhere::kIngest,
+          [&] { made = Evaluated(t, "relaying a buffer out"); }))
+    return absl::ResourceExhaustedError(*refused);
+  RETURN_IF_ERROR(made);
   return t;
 }
 
@@ -464,13 +465,14 @@ absl::StatusOr<std::unique_ptr<xla::PjRtBuffer>> MetalBuffer::CopyToMemorySpace(
     // governor settles the device, which commits and waits on this thread's
     // MLX stream -- a stream another thread may be encoding into unless the
     // lock keeps it out (runtime/memory.cc `reclaim_hard`).
-    try {
-      governor_admit(static_cast<int64_t>(settled.nbytes()),
-                     MemWhere::kIngest);
-    } catch (const std::exception& e) {
-      return absl::ResourceExhaustedError(e.what());
-    }
-    fresh.eval();   // honestly ready, like every buffer this plugin hands out
+    // ...and once the copy is resident (`fresh.eval()`: honestly ready, like
+    // every buffer this plugin hands out), the governor is told so
+    // (program.h `governed_copy`).  What the eval throws is not a refusal and
+    // propagates as it always did.
+    if (std::optional<std::string> refused =
+            governed_copy(static_cast<int64_t>(settled.nbytes()),
+                          MemWhere::kIngest, [&] { fresh.eval(); }))
+      return absl::ResourceExhaustedError(*refused);
     // The second bulk-ingest entry: a loop of `device_put(x, may_alias=False)`
     // moves as many bytes as one of BufferFromHostBuffer, and unlike that one
     // it allocates through MLX -- so its garbage really does land in the

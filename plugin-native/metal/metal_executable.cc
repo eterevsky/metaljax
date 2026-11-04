@@ -539,10 +539,20 @@ MetalLoadedExecutable::RunOnce(
         absl::StrCat("metaljax-native: ", name_, " failed: ", e.what()));
   }
   if (kDebug) {
-    std::fprintf(stderr, "[metaljax-native] %s: %s %s\n", name_.c_str(),
-                 StatsDelta(before, g_stats).c_str(),
+    // ...and, LAST on the line (parsers read the fields before it as one
+    // run), the memory governor's machine readings (memory.cc
+    // `governor_sample`): the fast path admits inside a sample window
+    // without one, so a program entry normally takes none -- and `new` is
+    // how many brought a new copy of the kernel's rate-limited counters.
+    std::fprintf(stderr,
+                 "[metaljax-native] %s: %s %s gov_samples=%lld(+new %lld)\n",
+                 name_.c_str(), StatsDelta(before, g_stats).c_str(),
                  DispatchDelta(dispatch_before, DispatchSnapshotSettled())
-                     .c_str());
+                     .c_str(),
+                 static_cast<long long>(g_stats.mem_samples -
+                                        before.mem_samples),
+                 static_cast<long long>(g_stats.mem_samples_new -
+                                        before.mem_samples_new));
     std::fflush(stderr);
   }
 

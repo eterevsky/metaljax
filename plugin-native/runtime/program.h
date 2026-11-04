@@ -371,6 +371,12 @@ struct Stats {
   int64_t mem_stalls = 0;       // ladder step 3: waits that cleared
   int64_t mem_stall_ns = 0;     // ...time spent waiting (cleared or not)
   int64_t mem_refusals = 0;     // ladder step 4: clean OOM errors raised
+  int64_t mem_samples = 0;      // machine readings the governor took
+  int64_t mem_samples_new = 0;  // ...that brought a NEW copy of the kernel's
+                                // page counters (it rate-limits them)
+  int64_t mem_pending_rereads = 0;  // ...taken again because the bytes
+                                    // admitted since a cached one put a
+                                    // pressured want over a hard line
   // Past a hard line the governor settles the device before it clears
   // (memory.cc `reclaim_hard`): the time those settles took, and what the
   // clears after them handed back from MLX's pool.
@@ -563,6 +569,16 @@ struct MemSample {
   int64_t purgeable = 0;
   int pressure = 1;         // 1 normal, 2 warning, 4 critical
   uint64_t stamp_ns = 0;
+  // Which copy of the kernel's page counters this reading started from (a
+  // hash of host_statistics64's answer, 0 if it failed): the kernel
+  // rate-limits that call and hands back an identical cached copy, so an
+  // unchanged signature means "not a new answer" (memory.cc `read_machine`).
+  uint64_t counters_sig = 0;
+  // Whether `free`, `file` and `purgeable` are the LIVE counts and `claimed`
+  // the copy's moved by them (memory.cc `read_machine`), and by how much
+  // that moved `claimed` from the copy's own figure.
+  bool live = false;
+  int64_t copy_lag = 0;
 };
 
 struct MemGovernor {
@@ -593,6 +609,27 @@ MemSample governor_sample(bool force);   // ...the cached one
 bool governor_pressured();         // the cached verdict (the ingest pacer)
 bool governor_squeezed();          // ...the harder one (the flush's veto)
 void governor_admit(int64_t want, MemWhere where);
+// ...and the bytes it admitted are resident now: a big admit takes a reading
+// (bookkeeping only, never refuses; memory.cc `governor_resident`).
+void governor_resident(int64_t bytes);
+// A second copy of `bytes` coming into being -- a pack, a relayout, a copy to
+// a fresh buffer: `governor_admit` first, then `make` (which must leave the
+// bytes resident: it evaluates them), then `governor_resident`.  The refusal
+// comes back as its text, and then `make` never ran -- so a caller can turn
+// it into a status without also catching what `make` throws, which
+// propagates as it would have; nullopt when the copy was admitted and made.
+template <typename Make>
+std::optional<std::string> governed_copy(int64_t bytes, MemWhere where,
+                                         Make&& make) {
+  try {
+    governor_admit(bytes, where);
+  } catch (const std::exception& e) {
+    return std::string(e.what());
+  }
+  std::forward<Make>(make)();
+  governor_resident(bytes);
+  return std::nullopt;
+}
 // The question without the ladder: would `want` more resident bytes stay
 // under both hard lines and off the squeeze line RIGHT NOW? Reads the cached
 // sample; never reclaims, stalls or refuses -- for an OPTIMIZATION that has
