@@ -229,7 +229,12 @@ int main() {
         checked += 4;
       }
 
-      // A device copy keeps the layout and the value.
+      // A device copy keeps the layout and the value -- in storage of its
+      // OWN (jax's device_put(may_alias=False)): its external reference is
+      // another address than the source's, over the same physical bytes.
+      // MLX's `copy` handed back the source's storage, which this sees for
+      // the row-major orders (there the pointer IS the logical storage; any
+      // other order points at a relayout each buffer makes for itself).
       auto copied = buf->CopyToMemorySpace(memory);
       Check(copied.ok(), absl::StrCat(name, ": CopyToMemorySpace"));
       if (copied.ok()) {
@@ -243,7 +248,20 @@ int main() {
                   std::memcmp(lit.untyped_data(), phys.data(), phys.size()) ==
                       0,
               absl::StrCat(name, ": the copy's bytes: ", st.ToString()));
-        ++checked;
+        auto src_ref = buf->AcquireExternalReference();
+        auto copy_ref = (*copied)->AcquireExternalReference();
+        Check(src_ref.ok() && copy_ref.ok(),
+              absl::StrCat(name, ": the copy's external reference"));
+        if (src_ref.ok() && copy_ref.ok()) {
+          const void* p = (*copy_ref)->OpaqueDeviceMemoryDataPointer();
+          Check(p != (*src_ref)->OpaqueDeviceMemoryDataPointer(),
+                absl::StrCat(name, ": the copy shares the source's storage"));
+          // (the bytes are the wire's only where the storage is: c.raw)
+          Check(p != nullptr &&
+                    (!c.raw || std::memcmp(p, phys.data(), phys.size()) == 0),
+                absl::StrCat(name, ": the copy's external reference bytes"));
+        }
+        checked += 3;
       }
     }
   }
@@ -344,12 +362,42 @@ int main() {
                          kept - base, " bytes for ", nbytes, ")"));
       checked += 6;
 
+      // A COPY is a second resident copy of the value, in either memory
+      // space ("device" and "pinned_host" name one unified pool): MLX's
+      // live bytes grow by the buffer's size, and the copy reads back.  (A
+      // `copy_shared_buffer` "copy" grew them by nothing.)
+      ref.value().reset();
+      ref2.value().reset();
+      for (xla::PjRtMemorySpace* space : device->memory_spaces()) {
+        const int64_t a0 =
+            ActiveWhen([&](int64_t x) { return x <= base + slack; });
+        auto copy = buf->CopyToMemorySpace(space);
+        Check(copy.ok(), absl::StrCat("memory: CopyToMemorySpace(",
+                                      space->kind(), ")"));
+        if (!copy.ok()) continue;
+        const int64_t a1 = ActiveWhen(
+            [&](int64_t x) { return x >= a0 + nbytes - slack; });
+        Check(a1 - a0 >= nbytes - slack && a1 - a0 <= nbytes + slack,
+              absl::StrCat("memory: a copy to ", space->kind(), " holds ",
+                           a1 - a0, " new bytes for ", nbytes));
+        Check((*copy)->memory_space() == space,
+              absl::StrCat("memory: the copy is on ",
+                           (*copy)->memory_space()->kind()));
+        xla::Literal back(
+            xla::ShapeUtil::MakeShapeWithDenseLayout(xla::F32, bdims, col));
+        st = Await((*copy)->ToLiteral(&back));
+        Check(st.ok() && std::memcmp(back.untyped_data(), phys.data(),
+                                     phys.size()) == 0,
+              absl::StrCat("memory: the copy to ", space->kind(),
+                           " reads back: ", st.ToString()));
+        checked += 3;
+      }
+
       // The GOVERNOR (the no-panic contract): a relayout is a second copy of
       // the value, admitted before it is made.  Under a budget the process
       // is already over, it is refused as RESOURCE_EXHAUSTED -- a status,
       // not an abort -- and the buffer stays usable once the budget is back.
-      ref.value().reset();
-      ref2.value().reset();
+      // So is a copy (CopyToMemorySpace).
       auto fresh = client->BufferFromHostBuffer(
           host.data(), xla::F32, bdims, std::nullopt,
           xla::PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
@@ -368,6 +416,7 @@ int main() {
         std::vector<uint8_t> part(64);
         absl::Status raw_refused =
             Await((*fresh)->CopyRawToHost(part.data(), 0, 64));
+        auto copy_refused = (*fresh)->CopyToMemorySpace(memory);
         metaljax::g_gov = saved;
         Check(absl::IsResourceExhausted(refused) &&
                   refused.message().find("METALJAX_MEM_BUDGET_MB") !=
@@ -380,12 +429,18 @@ int main() {
         Check(absl::IsResourceExhausted(raw_refused),
               "governor: CopyRawToHost's relayout under a 1 MB budget: " +
                   raw_refused.ToString());
+        Check(!copy_refused.ok() &&
+                  absl::IsResourceExhausted(copy_refused.status()) &&
+                  copy_refused.status().message().find(
+                      "METALJAX_MEM_BUDGET_MB") != std::string::npos,
+              "governor: CopyToMemorySpace under a 1 MB budget: " +
+                  copy_refused.status().ToString());
         absl::Status after = Await((*fresh)->ToLiteral(&lit));
         Check(after.ok() && std::memcmp(lit.untyped_data(), phys.data(),
                                         phys.size()) == 0,
               "governor: the buffer reads back once the budget is restored: " +
                   after.ToString());
-        checked += 4;
+        checked += 5;
       }
     }
   }
@@ -475,8 +530,10 @@ int main() {
   // here at Metal's live-buffer cap, which a long-running worker meets -- is
   // RESOURCE_EXHAUSTED from every byte exit, not an exception through the C
   // API (which aborts the process): a relayout (ToLiteral, CopyRawToHost,
-  // the external reference) and Settled's gather of a VIEW (a broadcast, as
-  // every jnp.ones is).  Once buffers are free again both read back.
+  // the external reference), Settled's gather of a VIEW (a broadcast, as
+  // every jnp.ones is) and a copy (CopyToMemorySpace, whose select needs a
+  // buffer for its condition before it needs one for the value).  Once
+  // buffers are free again both read back.
   {
     namespace mx = mlx::core;
     const std::vector<uint8_t> host = HostValues(xla::F32, 4, n);
@@ -514,6 +571,9 @@ int main() {
       auto pointer = (*laid)->AcquireExternalReference();
       xla::Literal vlit(xla::ShapeUtil::MakeShape(xla::F32, vdims));
       const absl::Status gathered = Await(view->ToLiteral(&vlit));
+      auto copied_at_cap = (*laid)->CopyToMemorySpace(memory);
+      const absl::Status copy_st = copied_at_cap.status();
+      copied_at_cap = absl::CancelledError("released");
       const size_t filled = fill.size();
       fill.clear();
       mx::clear_cache();
@@ -538,6 +598,8 @@ int main() {
       Check(exhausted(gathered),
             "limit: Settled's gather of a view at the cap: " +
                 gathered.ToString());
+      Check(exhausted(copy_st),
+            "limit: CopyToMemorySpace at the cap: " + copy_st.ToString());
       const absl::Status after = Await((*laid)->ToLiteral(&lit));
       const std::vector<uint8_t> phys = Physical(host, dims, col, 4);
       Check(after.ok() && std::memcmp(lit.untyped_data(), phys.data(),
@@ -548,7 +610,7 @@ int main() {
       for (int64_t i = 0; twos && i < 64 * 64; i++)
         twos = vlit.data<float>()[i] == 2.5f;
       Check(twos, "limit: the view reads back after: " + vafter.ToString());
-      checked += 7;
+      checked += 8;
     }
   }
 

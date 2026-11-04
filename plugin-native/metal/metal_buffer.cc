@@ -59,10 +59,13 @@ namespace {
 // governor refusal are RESOURCE_EXHAUSTED -- the machine saying no, the
 // no-panic contract's acceptable outcome -- and anything else is INTERNAL.
 // MLX already gives its cache back before it raises the limit (allocator.cpp
-// malloc), so there is nothing to clear and retry here.
-absl::Status Evaluated(mx::array& a, const char* what) {
+// malloc), so there is nothing to clear and retry here.  `Attempted` is the
+// same for any MLX work `f` does (building a graph can allocate too: a
+// scalar constant's one-element buffer).
+template <typename F>
+absl::Status Attempted(const char* what, F&& f) {
   try {
-    a.eval();
+    std::forward<F>(f)();
   } catch (const std::exception& e) {
     const std::string msg = e.what();
     if (is_resource_limit(e) || is_oom(e) ||
@@ -73,6 +76,10 @@ absl::Status Evaluated(mx::array& a, const char* what) {
     return absl::InternalError(absl::StrCat("metaljax: ", what, ": ", msg));
   }
   return absl::OkStatus();
+}
+
+absl::Status Evaluated(mx::array& a, const char* what) {
+  return Attempted(what, [&] { a.eval(); });
 }
 
 }  // namespace
@@ -440,21 +447,50 @@ MetalBuffer::ReleaseDeviceMemoryOwnership(
 
 absl::StatusOr<std::unique_ptr<xla::PjRtBuffer>> MetalBuffer::CopyToMemorySpace(
     xla::PjRtMemorySpace* dst_memory_space) {
-  // Unified memory: this client has exactly ONE memory space, so there is no
-  // space to cross -- but there is still a copy to make.  jax asks for this
-  // whenever it wants a buffer that provably shares nothing with the source
-  // (`jax.device_put(x, may_alias=False)`, and the donating device_put, which
-  // deletes the source right afterwards), so a handle on the same storage
-  // would be the wrong answer, not a fast one.  `mx::copy` is the one that
-  // really allocates: `contiguous`/`astype` short-circuit on an array that is
-  // already both.
+  // A REAL copy, always: new storage holding the same bits.  Unified memory
+  // means no space is ever crossed physically (the client's two spaces,
+  // "device" and "pinned_host", name one pool: metal_client.h), but this is
+  // the call that makes a buffer of its own, and nothing in it says when
+  // sharing would do.  What reaches it (jaxlib's IFRT, pjrt_array.cc
+  // `CopySinglePjRtBuffer`, through the C API's PJRT_Buffer_CopyToMemory,
+  // which carries no copy semantics):
+  //   * the SAME space only for ArrayCopySemantics::kAlwaysCopy --
+  //     `jax.device_put(x, may_alias=False)`, with or without a device or a
+  //     sharding.  Its whole promise is a buffer that shares nothing with
+  //     `x`; IFRT answers kReuseInput and kDonateInput there itself, with
+  //     the source's own buffer, and never calls this.
+  //   * the OTHER space (device <-> pinned_host) for every semantics: the
+  //     default device_put, may_alias=False -- and donate=True, which IFRT
+  //     then refuses as Unimplemented after this returns ("Donation across
+  //     different memory kinds"), dropping the copy.  So no donating
+  //     device_put ever ends here with its source freed.
+  // XLA:CPU makes a fresh buffer on every one of these routes (measured
+  // against jax 0.12.0.1, logs/jax0120/noalias/consequences-cpu.log), so
+  // a handle on the source's storage is the wrong answer, not a fast one:
+  // it handed `unsafe_buffer_pointer` the source's address for a buffer
+  // jax holds as distinct, let a donated identity return a live,
+  // NON-donated argument's storage, and let a raw-pointer writer of the
+  // copy change the source.
+  //
+  // `mx::copy` is NOT a copy: MLX evaluates it as `copy_shared_buffer`
+  // (backend/common/common.cpp `Copy::eval`), and `contiguous`/`astype`
+  // short-circuit the same way on an array that is already dense and of the
+  // dtype.  `fresh_copy` (runtime/dtypes.cc) is a select between two
+  // handles on the value, on unsigned-integer views of a float's bits: the
+  // select's two operands are one array, so it can never donate either one
+  // (MLX donates an input only when it holds the input's ONLY reference)
+  // and always writes a new buffer, and an integer select moves bits --
+  // -0, NaN signs and payloads, signalling NaNs, the wide storage of an
+  // emulated grid and of a sub-byte int survive it.  Settled() is the
+  // LOGICAL value, so a laid-out buffer's copy relays its own physical bytes
+  // when a pointer reader first asks (Physical), never sharing the source's.
   if (dst_memory_space != nullptr && dst_memory_space->client() != client_) {
     return absl::UnimplementedError(
         "metaljax: copies to another client's memory space are not "
         "supported.");
   }
   ASSIGN_OR_RETURN(mx::array settled, Settled());
-  mx::array fresh = mx::copy(settled);   // lazy: nothing allocated yet
+  std::optional<mx::array> fresh;
   {
     BindThread();
     SubmissionGuard submission = SubmissionLock();
@@ -465,24 +501,33 @@ absl::StatusOr<std::unique_ptr<xla::PjRtBuffer>> MetalBuffer::CopyToMemorySpace(
     // governor settles the device, which commits and waits on this thread's
     // MLX stream -- a stream another thread may be encoding into unless the
     // lock keeps it out (runtime/memory.cc `reclaim_hard`).
-    // ...and once the copy is resident (`fresh.eval()`: honestly ready, like
+    // ...and once the copy is resident (evaluated: honestly ready, like
     // every buffer this plugin hands out), the governor is told so
-    // (program.h `governed_copy`).  What the eval throws is not a refusal and
-    // propagates as it always did.
-    if (std::optional<std::string> refused =
-            governed_copy(static_cast<int64_t>(settled.nbytes()),
-                          MemWhere::kIngest, [&] { fresh.eval(); }))
+    // (program.h `governed_copy`).  The copy really allocates, so what MLX
+    // throws -- Metal's live-buffer limit, an allocation it could not make,
+    // in the eval or already in building the select (its condition is a
+    // one-element buffer) -- becomes a status here (`Attempted`) instead of
+    // an exception crossing the C API.
+    absl::Status made;
+    if (std::optional<std::string> refused = governed_copy(
+            static_cast<int64_t>(settled.nbytes()), MemWhere::kIngest, [&] {
+              made = Attempted("copying a buffer", [&] {
+                fresh = fresh_copy(settled);
+                fresh->eval();
+              });
+            }))
       return absl::ResourceExhaustedError(*refused);
+    RETURN_IF_ERROR(made);
     // The second bulk-ingest entry: a loop of `device_put(x, may_alias=False)`
     // moves as many bytes as one of BufferFromHostBuffer, and unlike that one
     // it allocates through MLX -- so its garbage really does land in the
     // buffer cache the ingest cadence clears (runtime.cc `ingest_account`).
-    ingest_account(static_cast<int64_t>(fresh.nbytes()));
+    ingest_account(static_cast<int64_t>(fresh->nbytes()));
   }
   return std::make_unique<MetalBuffer>(
       client_,
       dst_memory_space != nullptr ? dst_memory_space : memory_space_, device_,
-      shape_, std::move(fresh));
+      shape_, *std::move(fresh));
 }
 
 void MetalBuffer::CopyToRemoteDevice(

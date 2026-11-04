@@ -613,11 +613,14 @@ void governor_admit(int64_t want, MemWhere where);
 // (bookkeeping only, never refuses; memory.cc `governor_resident`).
 void governor_resident(int64_t bytes);
 // A second copy of `bytes` coming into being -- a pack, a relayout, a copy to
-// a fresh buffer: `governor_admit` first, then `make` (which must leave the
-// bytes resident: it evaluates them), then `governor_resident`.  The refusal
-// comes back as its text, and then `make` never ran -- so a caller can turn
-// it into a status without also catching what `make` throws, which
-// propagates as it would have; nullopt when the copy was admitted and made.
+// a fresh buffer: `governor_admit` first, then `make` (which evaluates the
+// bytes, leaving them resident -- or reports its own failure in a status of
+// its own, as Relaid and CopyToMemorySpace do; the admitted bytes then
+// over-state until the next reading, bookkeeping only), then
+// `governor_resident`.  The refusal comes back as its text, and then `make`
+// never ran -- so a caller can turn it into a status without also catching
+// what `make` throws, which propagates as it would have; nullopt when the
+// copy was admitted and made.
 template <typename Make>
 std::optional<std::string> governed_copy(int64_t bytes, MemWhere where,
                                          Make&& make) {

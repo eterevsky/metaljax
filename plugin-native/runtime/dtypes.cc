@@ -344,10 +344,13 @@ mx::array scatter_add_wide(const mx::array& a,
 // complex values are moved as the unsigned integers of their width -- `view`
 // of a same-size dtype shares the buffer (no copy, no kernel), and an integer
 // select is a move. Same kernel, same bytes, same cost; only which
-// instantiation runs changes.
+// instantiation runs changes. bool too: a bool select normalises every
+// nonzero byte to 1, and numpy holds any byte in a bool (a 0/255 mask read
+// with np.fromfile), which XLA:CPU's copies keep.
 mx::array bitwise_where(const mx::array& cond, const mx::array& a) {
   const mx::Dtype dt = a.dtype();
-  if (!is_float(dt) && !is_complex(dt)) return mx::where(cond, a, a);
+  if (!is_float(dt) && !is_complex(dt) && dt != mx::bool_)
+    return mx::where(cond, a, a);
   mx::Dtype bits = mx::uint32;
   switch (dt.size()) {
     case 1: bits = mx::uint8; break;
@@ -370,7 +373,13 @@ mx::array bitwise_where(const mx::array& cond, const mx::array& a) {
 // copy an execute makes goes through here: a forwarded parameter (the
 // identity jit jax's device_put into an explicit Format runs), two outputs
 // that are one array, a donation a call takes back, and an output reading a
-// held constant.
+// held constant -- and so does the buffer copy outside any execute
+// (`MetalBuffer::CopyToMemorySpace`: device_put(may_alias=False), the
+// memory-kind moves). It can never write in place: its two value operands
+// are ONE array, so neither is ever the sole holder MLX's donation needs
+// (backend/common/ternary.h `maybe_donate`, array.h `is_donatable`), and the
+// condition is a broadcast scalar -- never a row-contiguous donor, and the
+// all-scalar path always allocates.
 mx::array fresh_copy(const mx::array& a) {
   return bitwise_where(mx::array(true), a);
 }
