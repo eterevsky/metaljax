@@ -9,6 +9,7 @@ Licensed under the Apache License, Version 2.0.
 #include <string>
 
 #include "mlx/mlx.h"
+#include "program.h"
 
 namespace metaljax {
 
@@ -25,14 +26,76 @@ void BindThread() {
   (void)bound;
 }
 
-std::unique_lock<std::recursive_mutex> SubmissionLock() {
-  static std::recursive_mutex mu;
+void SubmissionMutex::lock() {
+  const std::thread::id me = std::this_thread::get_id();
+  // Only the owner ever stores its own id here, and it clears it before it
+  // lets go -- so reading our own id means we hold the lock.
+  if (owner_.load(std::memory_order_relaxed) == me) {
+    ++depth_;
+    return;
+  }
+  mu_.lock();
+  owner_.store(me, std::memory_order_relaxed);
+  depth_ = 1;
+}
+
+void SubmissionMutex::unlock() {
+  if (--depth_ > 0) return;
+  owner_.store(std::thread::id(), std::memory_order_relaxed);
+  mu_.unlock();
+}
+
+int SubmissionMutex::release_all() {
+  if (owner_.load(std::memory_order_relaxed) != std::this_thread::get_id())
+    return 0;
+  const int levels = depth_;
+  depth_ = 0;
+  owner_.store(std::thread::id(), std::memory_order_relaxed);
+  mu_.unlock();
+  return levels;
+}
+
+void SubmissionMutex::reacquire(int levels) {
+  if (levels <= 0) return;
+  mu_.lock();
+  owner_.store(std::this_thread::get_id(), std::memory_order_relaxed);
+  depth_ = levels;
+}
+
+namespace {
+
+SubmissionMutex& TheSubmissionMutex() {
+  static SubmissionMutex* mu = new SubmissionMutex();   // never destroyed
+  return *mu;
+}
+
+bool SubmissionConcurrent() {
   static const bool concurrent = [] {
     const char* v = std::getenv("METALJAX_CONCURRENT_EXECUTE");
     return v != nullptr && std::string(v) == "1";
   }();
-  if (concurrent) return std::unique_lock<std::recursive_mutex>();
-  return std::unique_lock<std::recursive_mutex>(mu);
+  return concurrent;
+}
+
+// The runtime's yield hooks (runtime/program.h `SubmissionYield`).  Under
+// METALJAX_CONCURRENT_EXECUTE=1 no thread ever holds the mutex, so
+// `release_all` finds nothing and the yield is a no-op.
+const bool kYieldInstalled = [] {
+  g_submission_yield.release = [] {
+    return TheSubmissionMutex().release_all();
+  };
+  g_submission_yield.reacquire = [](int levels) {
+    TheSubmissionMutex().reacquire(levels);
+  };
+  return true;
+}();
+
+}  // namespace
+
+SubmissionGuard SubmissionLock() {
+  (void)kYieldInstalled;
+  if (SubmissionConcurrent()) return SubmissionGuard();
+  return SubmissionGuard(TheSubmissionMutex());
 }
 
 }  // namespace metaljax

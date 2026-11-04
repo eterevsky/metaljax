@@ -606,7 +606,9 @@ class BodyRunner {
   std::optional<std::vector<mx::array>> step(
       const std::vector<mx::array>& vals) {
     bool resource_limit = false;
+    bool no_rerun = false;
     std::exception_ptr err;
+    const int64_t callbacks = host_callbacks_entered();
     try {
       std::vector<mx::array> flat(vals);
       flat.insert(flat.end(), caps_.begin(), caps_.end());
@@ -629,12 +631,24 @@ class BodyRunner {
       return out;
     } catch (const std::exception& ex) {
       if (is_oom(ex)) throw;   // the governor's refusal: see run_recovering
+      // An iteration in which a host callback ran is never run again: its
+      // effects have happened (program.h `host_callbacks_entered`).
+      no_rerun = host_callbacks_entered() != callbacks;
       resource_limit = is_resource_limit(ex);
       err = std::current_exception();
     }
     // Recovery OUTSIDE the handler: the failed attempt's arrays must be
     // gone before anything tries to allocate again (the C++ analogue of
     // the traceback that pins a failed trace's buffers in Python).
+    if (no_rerun) {
+      // ...but the cache is still cleared after Metal's limit, as
+      // run_recovering's no-rerun arm does, and for its reason.
+      if (resource_limit) {
+        gc_collect();
+        mx::clear_cache();
+      }
+      std::rethrow_exception(err);
+    }
     if (resource_limit) {
       debug_print("Metal buffer limit hit in while body; clearing cache "
                   "and retrying");
@@ -1059,11 +1073,15 @@ void Program::run_while(const Entry& e,
       K = std::max<int64_t>(1, std::min<int64_t>(trip, kmax));
     if (K > 1) {
       bool failed = false;
+      const int64_t callbacks = host_callbacks_entered();
       try {
         vals = run_chunked(body, ins, body_caps, trip, K, cost, start,
                            static_cast<int>(k),
                            ins[static_cast<size_t>(k)].dtype(), body_bytes);
       } catch (const std::exception& ex) {
+        // A chunkable body is pure (the lowering's gate), so no callback can
+        // have run; were one ever to, the redo below would run it again.
+        if (host_callbacks_entered() != callbacks) throw;
         // MLX's compiler can reject big fused traces ("Too many
         // inputs/outputs fused..."). Fall back to single-step replays,
         // from the ORIGINAL carries -- a failed chunk changed nothing.

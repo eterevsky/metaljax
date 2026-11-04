@@ -172,7 +172,7 @@ class MetalLoadedExecutable final : public xla::PjRtLoadedExecutable {
   // a later call hands over different weights, up to a bound past which
   // repacking costs more than the chain it replaces (Stage 1 qmm.py
   // `_MAX_REPACKS`).
-  const std::shared_ptr<const LoweredProgram>& Tape(
+  std::shared_ptr<const LoweredProgram> Tape(
       const std::vector<mlx::core::array>& inputs) const;
 
   // How many times the packs have been rebuilt, and whether to stop trying.

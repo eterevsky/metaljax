@@ -20,20 +20,43 @@
 //      function object;
 //   4. a dynamic while runs its regions the RIGHT NUMBER OF TIMES -- the one
 //      property the pipelined loop can break, and only for a region that
-//      leaves the tape, which is why it is stated here (P8.5).
+//      leaves the tape, which is why it is stated here (P8.5);
+//   5. a host call runs with the plugin's submission lock YIELDED, a thread
+//      waiting on a busy program yields it too, and a host call re-entering
+//      its own program is an error (0.12.0: holding the lock across the
+//      embedder's GIL-taking callback deadlocked jax processes).  A broken
+//      yield shows as this test hanging into bazel's timeout;
+//   6. once a host CALLBACK has run, no recovery runs the program or the
+//      loop body again (through 0.11.9 and the first 0.12.0 drafts, a
+//      "Resource limit" failure -- Metal's, or only those words in a
+//      callback's error text -- ran the program up to 3 times and a loop
+//      body up to 4, repeating every callback in them), a callback's
+//      failure is never classified as a resource limit or a governor
+//      refusal, whatever its text says, and Metal's limit that is NOT
+//      retried still leaves MLX's buffer cache cleared;
+//   7. a program run from inside a host callback keeps its own list of
+//      unproven msl plans and leaves the caller's alone (a nested run used
+//      to clear the outer run's, whose kernels then went unproven to an
+//      async submission).
 
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include "host_callback.h"
+#include "metal/metal_stream.h"
 #include "program.h"
 
 namespace {
@@ -42,6 +65,28 @@ namespace mx = mlx::core;
 using metaljax::Program;
 
 int g_failures = 0;
+
+// Cases 5 and 6's embedder: a C trampoline, like the plugin's ctypes one,
+// that runs whatever the case puts here and reports `g_test_rc` (with
+// `g_test_error` as its message when that is not 0).
+std::function<void()> g_test_callback;
+int32_t g_test_rc = 0;
+std::string g_test_error;
+
+int32_t TestTrampoline(int32_t, int32_t, const metaljax::MetaljaxHostBuffer*,
+                       int32_t, const metaljax::MetaljaxHostBuffer*,
+                       char* error, int32_t error_len) {
+  if (g_test_callback) g_test_callback();
+  if (g_test_rc != 0 && error_len > 0)
+    std::snprintf(error, static_cast<size_t>(error_len), "%s",
+                  g_test_error.c_str());
+  return g_test_rc;
+}
+
+// What MLX's allocator says at Metal's live-buffer cap (the text the
+// runtime's `is_resource_limit` looks for).
+const char kMetalLimit[] =
+    "[metal::malloc] Resource limit (499000) exceeded.";
 
 void check(bool ok, const std::string& what) {
   std::printf("%s %s\n", ok ? "  ok  " : "  FAIL", what.c_str());
@@ -277,6 +322,306 @@ int main() {
             "dynamic while (" + what + "): ran " +
                 std::string(variant == 1 ? "pipelined" : "serial"));
     }
+  }
+
+  // 5. the submission lock around host CALLBACKS (runtime/host_callback.cc;
+  //    the yield hooks are installed by metal_stream.cc).  Driven through
+  //    MakeHostCallback and a C trampoline, as the plugin's bridge is.
+  {
+    auto p = std::make_shared<Program>(/*num_slots=*/2, /*num_args=*/1);
+    const std::thread::id main_id = std::this_thread::get_id();
+    bool reentry_raised = false, other_took_lock = false;
+    bool waiter_yielded = false;
+    std::string reentry_message;
+    std::atomic<int> waiter_phase{0};
+    std::thread waiter;
+    g_test_callback = [&] {
+      if (std::this_thread::get_id() != main_id) return;  // the waiter's run
+      // (a) a callback calling the program it runs in: an error, not a hang
+      try {
+        p->run({mx::array(0)});
+      } catch (const std::exception& e) {
+        reentry_raised = true;
+        reentry_message = e.what();
+      }
+      // (b) the lock is yielded: another thread takes it (hangs otherwise)
+      std::thread other([&] {
+        metaljax::SubmissionGuard g = metaljax::SubmissionLock();
+        other_took_lock = true;
+      });
+      other.join();
+      // (c) a thread that holds the lock and waits for THIS program yields
+      //     it while it waits (hangs otherwise: it would keep the lock this
+      //     run needs back, waiting for a run that cannot finish)
+      waiter = std::thread([&] {
+        metaljax::BindThread();
+        metaljax::SubmissionGuard g = metaljax::SubmissionLock();
+        waiter_phase = 1;
+        p->run({mx::array(0)});
+      });
+      while (waiter_phase.load() == 0)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      std::thread third([&] {
+        metaljax::SubmissionGuard g = metaljax::SubmissionLock();
+        waiter_yielded = true;
+      });
+      third.join();
+    };
+    metaljax::SetCallbackTrampoline(&TestTrampoline);
+    metaljax::HostFn fn = metaljax::MakeHostCallback(
+        /*index=*/1, {metaljax::kHostInt32}, /*results=*/{});
+    p->add(opcode("metaljax.host_call"), {0}, {}, {}, std::nullopt, {}, {}, 0,
+           {}, nullptr, fn);
+    p->add(opcode("stablehlo.constant"), {}, {1}, {}, mx::array(7), {}, {}, 4,
+           {}, nullptr, {});
+    p->set_outputs({1}, {});
+    std::vector<mx::array> outs;
+    {
+      metaljax::SubmissionGuard g = metaljax::SubmissionLock();
+      outs = p->run({mx::array(0)});
+    }
+    if (waiter.joinable()) waiter.join();
+    outs[0].eval();
+    check(outs[0].item<int>() == 7, "callback program: ran to its result");
+    check(reentry_raised &&
+              reentry_message.find("re-entrantly") != std::string::npos,
+          "a callback re-entering its program raises (" + reentry_message +
+              ")");
+    check(other_took_lock, "a callback runs with the submission lock yielded");
+    check(waiter_yielded,
+          "a thread waiting on a busy program yields the submission lock");
+  }
+
+  // 6. no recovery reruns a program, or a loop body, once a host CALLBACK in
+  //    it has run (program.h `host_callbacks_entered`), and a callback's
+  //    failure is never a resource limit or a governor refusal.  `metal_`
+  //    is a raw host entry (not a callback: host LAPACK's kind) that fails
+  //    with Metal's own buffer-limit text, the failure the ladders retry.
+  {
+    metaljax::SetCallbackTrampoline(&TestTrampoline);
+    int callbacks = 0;
+    g_test_callback = [&callbacks] { callbacks++; };
+    g_test_rc = 0;
+    g_test_error.clear();
+    const int host = opcode("metaljax.host_call");
+    auto callback = [] {
+      return metaljax::MakeHostCallback(/*index=*/1, {metaljax::kHostInt32},
+                                        /*results=*/{});
+    };
+    // fails with Metal's limit while `fail(carry)`, counting its runs
+    auto metal_limit = [](int& runs, std::function<bool(int)> fail) {
+      return metaljax::HostFn(
+          [&runs, fail](const std::vector<mx::array>& in)
+              -> std::vector<mx::array> {
+            runs++;
+            mx::array c = in[0];
+            c.eval();
+            if (fail(c.item<int>())) throw std::runtime_error(kMetalLimit);
+            return {};
+          });
+    };
+    // Leaves a 4 MiB buffer in MLX's cache, the bytes `cleared` looks for.
+    constexpr size_t kSeed = size_t{4} << 20;
+    auto seed_cache = [] {
+      {
+        // arange, not zeros: a zeros is one element broadcast
+        mx::array big = mx::arange(0.0, static_cast<double>(1 << 20), 1.0,
+                                   mx::float32);
+        big.eval();
+      }
+      // The command buffer's completion handler drops its reference to the
+      // buffer on Metal's own thread, a moment after eval returns.
+      mx::synchronize();
+      for (int i = 0; i < 500 && mx::get_cache_memory() < kSeed; i++)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      return mx::get_cache_memory() >= kSeed;
+    };
+    // The seeded buffer is gone (a failed run's own small arrays may land in
+    // the cache after the clear; 4 MiB of them cannot).
+    auto cleared = [] { return mx::get_cache_memory() < kSeed; };
+    auto run_expecting_error = [](Program& p, std::string* what) {
+      try {
+        std::vector<mx::array> outs = p.run({mx::array(0)});
+        for (mx::array& o : outs) o.eval();
+      } catch (const std::exception& e) {
+        *what = e.what();
+        return true;
+      }
+      return false;
+    };
+
+    // (a) Metal's limit AFTER a callback: one run, the error stands.
+    {
+      callbacks = 0;
+      int metal_runs = 0;
+      const int64_t retries = metaljax::g_stats.limit_retries;
+      Program p(/*num_slots=*/1, /*num_args=*/1);
+      p.add(host, {0}, {}, {}, std::nullopt, {}, {}, 0, {}, nullptr,
+            callback());
+      p.add(host, {0}, {}, {}, std::nullopt, {}, {}, 0, {}, nullptr,
+            metal_limit(metal_runs, [](int) { return true; }));
+      p.set_outputs({0}, {});
+      std::string what;
+      const bool seeded = seed_cache();
+      const bool raised = run_expecting_error(p, &what);
+      check(raised && what.find("Resource limit") != std::string::npos,
+            "limit after a callback: the error reaches the caller");
+      check(callbacks == 1 && metal_runs == 1 &&
+                metaljax::g_stats.limit_retries == retries,
+            "limit after a callback: no rerun (callback ran " +
+                std::to_string(callbacks) + "x, want 1)");
+      check(seeded && cleared(),
+            "limit after a callback: MLX's cache was cleared all the same (" +
+                std::to_string(mx::get_cache_memory()) + " bytes cached)");
+    }
+
+    // (b) ...and BEFORE any callback the ladder still retries: nothing has
+    //     happened to the world yet.
+    {
+      callbacks = 0;
+      int metal_runs = 0;
+      Program p(/*num_slots=*/1, /*num_args=*/1);
+      p.add(host, {0}, {}, {}, std::nullopt, {}, {}, 0, {}, nullptr,
+            metal_limit(metal_runs, [&metal_runs](int) {
+              return metal_runs == 1;   // the first run only
+            }));
+      p.add(host, {0}, {}, {}, std::nullopt, {}, {}, 0, {}, nullptr,
+            callback());
+      p.set_outputs({0}, {});
+      std::string what;
+      const bool raised = run_expecting_error(p, &what);
+      check(!raised && metal_runs == 2 && callbacks == 1,
+            "limit before any callback: retried once, callback ran once (" +
+                std::to_string(callbacks) + "x)");
+    }
+
+    // (c) a callback that FAILS with "Resource limit", or the governor's
+    //     words, in its text (a Python traceback quotes source lines and
+    //     chained causes): a callback failure, run once, never classified
+    //     as either.
+    for (const char* words :
+         {"    raise ValueError(\"quota\")  # Resource limit\n"
+          "ValueError: quota",
+          "ValueError: metaljax out of memory (the user's own words)"}) {
+      callbacks = 0;
+      g_test_rc = 1;
+      g_test_error =
+          std::string("Traceback (most recent call last):\n") + words;
+      Program p(/*num_slots=*/1, /*num_args=*/1);
+      p.add(host, {0}, {}, {}, std::nullopt, {}, {}, 0, {}, nullptr,
+            callback());
+      p.set_outputs({0}, {});
+      std::string what;
+      const bool raised = run_expecting_error(p, &what);
+      const std::runtime_error as_thrown(what);
+      const std::string tail = g_test_error.substr(g_test_error.rfind('\n'));
+      check(raised && callbacks == 1 &&
+                what.find(tail) != std::string::npos,
+            "a failing callback (" + tail.substr(1, 40) + "): one run (" +
+                std::to_string(callbacks) + "x, want 1)");
+      check(what.rfind(metaljax::kHostCallbackFailed, 0) == 0 &&
+                metaljax::is_host_callback_error(as_thrown) &&
+                !metaljax::is_resource_limit(as_thrown) &&
+                !metaljax::is_oom(as_thrown),
+            "a failing callback is neither a resource limit nor an OOM");
+    }
+    g_test_rc = 0;
+    g_test_error.clear();
+
+    // (d) a dynamic while whose body runs a callback, then hits Metal's
+    //     limit at carry 2: three iterations' callbacks, no retried step.
+    {
+      callbacks = 0;
+      int metal_runs = 0;
+      auto cond = std::make_shared<Program>(/*num_slots=*/3, /*num_args=*/1);
+      cond->add(opcode("stablehlo.constant"), {}, {1}, {}, mx::array(5), {},
+                {}, 4, {}, nullptr, {});
+      cond->add(opcode("stablehlo.compare"), {0, 1}, {2}, {2}, std::nullopt,
+                {1}, {}, 1, {}, nullptr, {});
+      cond->set_outputs({2}, {});
+      auto body = std::make_shared<Program>(/*num_slots=*/3, /*num_args=*/1);
+      body->add(host, {0}, {}, {}, std::nullopt, {}, {}, 0, {}, nullptr,
+                callback());
+      body->add(host, {0}, {}, {}, std::nullopt, {}, {}, 0, {}, nullptr,
+                metal_limit(metal_runs, [](int c) { return c == 2; }));
+      body->add(opcode("stablehlo.constant"), {}, {1}, {}, mx::array(1), {},
+                {}, 4, {}, nullptr, {});
+      body->add(opcode("stablehlo.add"), {0, 1}, {2}, {}, std::nullopt, {1},
+                {}, 4, {}, nullptr, {});
+      body->set_outputs({2}, {});
+      Program p(/*num_slots=*/2, /*num_args=*/1);
+      p.add(opcode("stablehlo.while"), {0}, {1},
+            {1, 0, 0, 0, 0, 0, 0, 1, 1, 0, 1, 1}, std::nullopt, {},
+            {cond, body}, 4, {}, nullptr, {});
+      p.set_outputs({1}, {});
+      std::string what;
+      const bool seeded = seed_cache();
+      const bool raised = run_expecting_error(p, &what);
+      check(raised && what.find("Resource limit") != std::string::npos,
+            "while body: the limit reaches the caller");
+      check(callbacks == 3 && metal_runs == 3,
+            "while body: each iteration's callback ran once (" +
+                std::to_string(callbacks) + " callbacks, want 3)");
+      check(seeded && cleared(),
+            "while body: MLX's cache was cleared all the same (" +
+                std::to_string(mx::get_cache_memory()) + " bytes cached)");
+    }
+    g_test_callback = nullptr;
+  }
+
+  // 7. a run from inside a host callback (a DIFFERENT program, the same
+  //    thread) and the outer run's unproven msl plans.  The outer list is
+  //    stood in for by a sentinel the callback puts there itself and takes
+  //    away again before the outer run settles -- it is never dereferenced.
+  {
+    metaljax::SetCallbackTrampoline(&TestTrampoline);
+    alignas(8) static char sentinel_storage[8];
+    auto* const sentinel =
+        reinterpret_cast<metaljax::MslPlan*>(sentinel_storage);
+    int64_t inner_saw = -1;
+    bool outer_kept = false, inner_ran = false;
+    auto inner = std::make_shared<Program>(/*num_slots=*/2, /*num_args=*/1);
+    inner->add(opcode("metaljax.host_call"), {0}, {}, {}, std::nullopt, {},
+               {}, 0, {}, nullptr,
+               metaljax::HostFn([&inner_saw](const std::vector<mx::array>&)
+                                    -> std::vector<mx::array> {
+                 inner_saw =
+                     static_cast<int64_t>(metaljax::t_msl_pending.size());
+                 return {};
+               }));
+    inner->add(opcode("stablehlo.constant"), {}, {1}, {}, mx::array(3), {},
+               {}, 4, {}, nullptr, {});
+    inner->set_outputs({1}, {});
+    g_test_callback = [&] {
+      metaljax::t_msl_pending.push_back(sentinel);
+      std::vector<mx::array> got = inner->run({mx::array(0)});
+      got[0].eval();
+      inner_ran = got[0].item<int>() == 3;
+      outer_kept = metaljax::t_msl_pending.size() == 1 &&
+                   metaljax::t_msl_pending[0] == sentinel;
+      metaljax::t_msl_pending.clear();   // never seen by the outer settle
+    };
+    g_test_rc = 0;
+    Program p(/*num_slots=*/2, /*num_args=*/1);
+    p.add(opcode("metaljax.host_call"), {0}, {}, {}, std::nullopt, {}, {}, 0,
+          {}, nullptr,
+          metaljax::MakeHostCallback(/*index=*/1, {metaljax::kHostInt32},
+                                     /*results=*/{}));
+    p.add(opcode("stablehlo.constant"), {}, {1}, {}, mx::array(7), {}, {}, 4,
+          {}, nullptr, {});
+    p.set_outputs({1}, {});
+    std::vector<mx::array> outs = p.run({mx::array(0)});
+    outs[0].eval();
+    g_test_callback = nullptr;
+    check(inner_ran && outs[0].item<int>() == 7,
+          "nested run: both programs ran to their results");
+    check(inner_saw == 0,
+          "nested run: the inner run starts with an empty msl list (saw " +
+              std::to_string(inner_saw) + ")");
+    check(outer_kept,
+          "nested run: the outer run's msl list survives the inner run");
+    check(metaljax::t_msl_pending.empty(),
+          "nested run: nothing is left pending after the outer run");
   }
 
   if (g_failures == 0) {

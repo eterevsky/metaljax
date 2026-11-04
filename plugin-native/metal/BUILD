@@ -47,7 +47,10 @@ cc_library(
     name = "metal_stream",
     srcs = ["metal_stream.cc"],
     hdrs = ["metal_stream.h"],
-    deps = ["@mlx"],
+    deps = [
+        "//runtime",
+        "@mlx",
+    ],
 )
 
 cc_library(
@@ -322,6 +325,7 @@ cc_test(
     srcs = ["runtime_gil_free_test.cc"],
     tags = ["local"],
     deps = [
+        ":metal_stream",
         "//runtime",
         "@mlx",
     ],

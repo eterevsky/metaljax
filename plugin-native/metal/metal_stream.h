@@ -8,7 +8,9 @@ Licensed under the Apache License, Version 2.0.
 #ifndef METALJAX_PLUGIN_NATIVE_METAL_METAL_STREAM_H_
 #define METALJAX_PLUGIN_NATIVE_METAL_METAL_STREAM_H_
 
+#include <atomic>
 #include <mutex>
+#include <thread>
 
 namespace metaljax {
 
@@ -43,13 +45,44 @@ void BindThread();
 // MLX fix lands; a returned lock that owns nothing is that flag, not an
 // error.
 //
-// RECURSIVE, since P13: a host callback runs the USER's Python in the middle
-// of an execute that holds this lock, and that Python may perfectly well
-// touch a metal array -- a `device_put`, or another jitted call.  Same-thread
-// re-entry is not the concurrency this lock exists to prevent (it is exactly
-// what a single-threaded process does anyway, one submission after another),
-// and a plain mutex would answer it with a deadlock.
-std::unique_lock<std::recursive_mutex> SubmissionLock();
+// RECURSIVE, since P13: same-thread re-entry is not the concurrency this lock
+// exists to prevent (it is exactly what a single-threaded process does
+// anyway, one submission after another), and a plain mutex would answer it
+// with a deadlock.
+//
+// YIELDABLE, since 0.12.0: a host callback runs the USER's Python in the
+// middle of an execute, under the GIL -- and a thread that holds the GIL may
+// be blocked on this lock (jaxlib keeps the GIL through the PJRT read when it
+// converts a metal array to numpy).  Holding the lock across the callback
+// was an ABBA deadlock between the two (callbacks on several threads plus a
+// concurrent `np.asarray` hung the process), so the runtime gives up EVERY
+// level this thread holds for the callback's duration and takes them back
+// after (runtime/program.h `SubmissionYield`, whose hooks this file
+// installs); a thread waiting for another thread's run of the same program
+// yields it the same way.  Nothing in a yielded stretch evaluates MLX on the
+// yielding thread except through an entry point that takes the lock itself,
+// so the guarantee above -- one thread in MLX evaluation at a time -- stands.
+// What no longer holds is ONE PROGRAM IN FLIGHT: another thread may run a
+// whole program while a run is paused in a callback with its intermediates
+// live (what that means for the memory governor: runtime/memory.cc, THE
+// STREAM -- a bounded refusal at worst, never a wedge).
+class SubmissionMutex {
+ public:
+  void lock();
+  void unlock();
+  // Give up every level the calling thread holds; how many (0 if none).
+  int release_all();
+  // Take `levels` back (a `release_all` result) and block until able to.
+  void reacquire(int levels);
+
+ private:
+  std::mutex mu_;
+  std::atomic<std::thread::id> owner_{};
+  int depth_ = 0;   // read and written by the owner only
+};
+
+using SubmissionGuard = std::unique_lock<SubmissionMutex>;
+SubmissionGuard SubmissionLock();
 
 }  // namespace metaljax
 

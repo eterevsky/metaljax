@@ -36,6 +36,8 @@ int64_t g_ingested_since_clear = 0;
 }  // namespace
 
 bool is_resource_limit(const std::exception& e) {
+  // A host callback's text is the user's, not Metal's (program.h).
+  if (is_host_callback_error(e)) return false;
   return std::string(e.what()).find("Resource limit") != std::string::npos;
 }
 

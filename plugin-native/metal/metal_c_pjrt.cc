@@ -71,9 +71,13 @@ const PJRT_Api* GetPjrtApi() { return metaljax::GetMetalPjrtApi(); }
 // `backend_config` indexes a registry of Python callables that lives where the
 // lowerings are registered (src/jax_plugins/metal/__init__.py).  That module
 // installs a ctypes callback here, so the GIL is taken by ctypes for the
-// duration of one user callback and nowhere else in this plugin.  Installed
-// before any program is compiled; a callback program lowered without one
-// declines by name (runtime/host_callback.h).
+// duration of one user callback and nowhere else in this plugin -- and never
+// while this thread holds the submission lock: the handler yields it around
+// the call (runtime/host_callback.cc), because a thread that holds the GIL
+// may be waiting on that lock, and the two taken in opposite orders on two
+// threads hung the process (metal/metal_stream.h).  Installed before any
+// program is compiled; a callback program lowered without one declines by
+// name (runtime/host_callback.h).
 extern "C" void metaljax_native_set_callback_trampoline(void* fn) {
   metaljax::SetCallbackTrampoline(
       reinterpret_cast<metaljax::CallbackTrampoline>(fn));

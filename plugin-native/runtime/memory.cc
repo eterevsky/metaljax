@@ -521,6 +521,17 @@ void reclaim(const char* why) {
 // METALJAX_CONCURRENT_EXECUTE=1 that lock owns nothing, so the governor does
 // not commit -- it only polls, bounded, for what is already committed to
 // finish -- and a stall tick picks up whatever completes later.
+//
+// The lock means ONE THREAD IN MLX, not one PROGRAM in flight (0.12.0): a run
+// paused inside a host callback has yielded it (program.h `SubmissionYield`),
+// so another thread can be admitted and run a whole program while the paused
+// run's intermediates stay live.  The admission sees those transients in the
+// sample like any other process memory, and a thread stalled at a hard line
+// keeps the lock for up to METALJAX_MEM_STALL_MS -- during which the paused
+// run cannot take it back to finish and release its own.  So under pressure,
+// with callbacks on several threads, the stall can end in a refusal that
+// strict per-program serialization would have avoided by waiting.  Bounded
+// either way: a clean RESOURCE_EXHAUSTED, never a wedge.
 
 // The flag `SubmissionLock` reads (metal_stream.cc), read the same way.
 bool submission_serialized() {
@@ -690,6 +701,10 @@ void pace(int64_t want) {
 }  // namespace
 
 bool is_oom(const std::exception& e) {
+  // A host callback's text is the user's (program.h): a callback that fails
+  // because a program IT ran was refused is still a failed callback --
+  // INTERNAL, as on XLA:CPU, not this run's RESOURCE_EXHAUSTED.
+  if (is_host_callback_error(e)) return false;
   return std::string(e.what()).find("metaljax out of memory") !=
          std::string::npos;
 }

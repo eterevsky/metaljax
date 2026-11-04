@@ -20,6 +20,7 @@
 #define METALJAX_HOST_CALLBACK_H_
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "program.h"
@@ -45,12 +46,35 @@ enum MetaljaxHostDtype : int32_t {
   kHostBfloat16 = 10,
   kHostFloat32 = 11,
   kHostComplex64 = 12,
+  // The EMULATED grids (runtime/dtypes.cc).  The buffer holds each element's
+  // VALUE in the grid's wider STORAGE dtype -- float16 for the f8/f6/f4
+  // grids except E8M0FNU (float32), int8 for i4/i2, uint8 for ui4/ui2 --
+  // which is the device's own representation; the code names the LOGICAL
+  // type, which is what the embedder hands the user (as XLA:CPU does, one
+  // element per byte).  Every value is on its grid, so the conversion either
+  // way is exact.
+  kHostFloat8E4M3FN = 13,
+  kHostFloat8E5M2 = 14,
+  kHostFloat8E4M3 = 15,
+  kHostFloat8E3M4 = 16,
+  kHostFloat8E8M0FNU = 17,
+  kHostFloat8E4M3B11FNUZ = 18,
+  kHostFloat8E5M2FNUZ = 19,
+  kHostFloat8E4M3FNUZ = 20,
+  kHostFloat6E2M3FN = 21,
+  kHostFloat6E3M2FN = 22,
+  kHostFloat4E2M1FN = 23,
+  kHostInt4 = 24,
+  kHostUint4 = 25,
+  kHostInt2 = 26,
+  kHostUint2 = 27,
 };
 
 // One host-side buffer: row-major, contiguous, `rank` dimensions.  The memory
 // belongs to the CALLER for the duration of the call — an input is the
 // operand's own (evaluated, unified-memory) storage and an output is a staging
-// block the handler is about to hand to MLX.
+// block the handler is about to hand to MLX.  An embedder that lets the user
+// keep an input past the call must copy it.
 struct MetaljaxHostBuffer {
   void* data;
   int32_t dtype;   // MetaljaxHostDtype
@@ -73,17 +97,27 @@ using CallbackTrampoline = int32_t (*)(int32_t index, int32_t nin,
 void SetCallbackTrampoline(CallbackTrampoline fn);
 bool HasCallbackTrampoline();
 
-// One declared result of a callback, read off the custom call's result type.
+// The ABI code for a value of tape element type `element` (the MLIR name,
+// "f32", "i4", "f8E4M3FN") held on the device as `storage`, or -1 when the
+// ABI cannot carry it.
+int32_t HostDtypeCode(const std::string& element, mx::Dtype storage);
+
+// One declared result of a callback, read off the custom call's result type:
+// its shape, its device (storage) dtype, and its ABI code.
 struct CallbackSpec {
   std::vector<int64_t> shape;
   mx::Dtype dtype;
+  int32_t host_dtype;
 };
 
-// The handler for one call site.  Throws `std::invalid_argument` at BIND time
-// for anything this file cannot carry (no trampoline, a dtype outside the ABI
-// above), so the plugin declines the program by name instead of failing at
-// execute.
-HostFn MakeHostCallback(int32_t index, std::vector<CallbackSpec> results);
+// The handler for one call site.  `operands` are the ABI codes of the
+// operands, in order (the arrays themselves only arrive at run time, and an
+// emulated operand's code is not recoverable from its storage dtype).
+// Throws `std::invalid_argument` at BIND time for anything this file cannot
+// carry (no trampoline, a code outside the ABI above), so the plugin declines
+// the program by name instead of failing at execute.
+HostFn MakeHostCallback(int32_t index, std::vector<int32_t> operands,
+                        std::vector<CallbackSpec> results);
 
 }  // namespace metaljax
 

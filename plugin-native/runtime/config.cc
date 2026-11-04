@@ -13,6 +13,7 @@ namespace metaljax {
 Config g_cfg;
 Stats g_stats;
 std::function<void()> g_gc_hook;
+SubmissionYieldHooks g_submission_yield;
 
 // StableHLO name -> opcode. Several names may share an opcode (chlo.erf is
 // stablehlo.erf's handler verbatim). The emulated-dtype regrid the Python

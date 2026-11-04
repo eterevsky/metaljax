@@ -191,8 +191,47 @@ std::vector<mx::array> Program::run(std::vector<mx::array> inputs) {
     // this (bindings.cc releases the GIL around it): nothing below needs
     // one, and a waiter on `lock_` that held the GIL would deadlock
     // against the recovery paths, which reacquire it through g_gc_hook.
-    std::lock_guard<std::mutex> guard(lock_);
-    t_msl_pending.clear();
+    //
+    // A thread that finds the program busy waits WITHOUT the embedder's
+    // submission lock (program.h `SubmissionYield`): the run it waits for may
+    // be inside a host callback, which yields that lock and needs it back to
+    // finish.  The busy thread may also be this one -- a callback that calls
+    // the program it was called from -- and that wait would never end, so it
+    // is an error instead.  jax.jit rarely gets here (inside a callback jax
+    // runs under default_device(cpu), so a recursive jit call compiles and
+    // runs a SECOND executable), but an AOT `Compiled` object called from its
+    // own callback does: XLA:CPU runs that re-entrantly, metal raises.  A
+    // documented divergence (tests/test_callbacks.py pins it): one run's
+    // state -- the env, the compiled-graph cache -- is not re-entrant.
+    const std::thread::id me = std::this_thread::get_id();
+    std::unique_lock<std::mutex> guard(lock_, std::try_to_lock);
+    if (!guard.owns_lock()) {
+      if (run_owner_.load(std::memory_order_relaxed) == me)
+        throw std::runtime_error(
+            "metaljax: a host callback called the program that is running "
+            "it; one program cannot run re-entrantly (call a different "
+            "function from the callback)");
+      SubmissionYield yielded;
+      guard.lock();
+    }
+    run_owner_.store(me, std::memory_order_relaxed);
+    struct ClearOwner {
+      std::atomic<std::thread::id>& owner;
+      ~ClearOwner() {
+        owner.store(std::thread::id(), std::memory_order_relaxed);
+      }
+    } clear_owner{run_owner_};
+    // This run's own list of unproven msl plans, the caller's kept aside and
+    // put back on the way out (also by a throw).  A run reached from a host
+    // callback -- a different program, on the same thread -- would otherwise
+    // clear the list of the run it was called from, whose settle_msl would
+    // then never prove the kernels it traced and leave them to an async
+    // submission: the path that aborts the process on a build failure.
+    struct KeepPending {
+      std::vector<MslPlan*> outer;
+      KeepPending() { outer.swap(t_msl_pending); }
+      ~KeepPending() { t_msl_pending.swap(outer); }
+    } keep_pending;
     outs = run_recovering(inputs);
     settle_msl(inputs, outs);
     for (int i : copies_) {
@@ -361,7 +400,9 @@ std::vector<mx::array> Program::run_recovering(
   for (int attempt = 0;; attempt++) {
     bool used_compiled = compile_ && !compile_disabled_;
     bool resource_limit = false;
+    bool no_rerun = false;
     std::exception_ptr err;
+    const int64_t callbacks = host_callbacks_entered();
     try {
       std::vector<mx::array> outs = call(inputs, false);
       // A compiled call only BUILDS the graph: MLX generates the fused
@@ -391,10 +432,28 @@ std::vector<mx::array> Program::run_recovering(
       // the same answer more slowly. It leaves immediately, keeping the
       // program's compiled path -- the next call may well fit.
       if (is_oom(ex)) throw;
+      // Nor is a run in which a host callback has already run: whatever the
+      // failure (a callback's own, or Metal's buffer limit after it), a rerun
+      // would run the user's Python a second time -- an ordered io_callback
+      // writing twice, a print printed twice.  XLA:CPU never reruns; the
+      // error stands (program.h `host_callbacks_entered`).
+      no_rerun = host_callbacks_entered() != callbacks;
       resource_limit = is_resource_limit(ex);
       err = std::current_exception();
     }
     // Outside the handler, holding none of the failed attempt's arrays.
+    if (no_rerun) {
+      // The error stands, but Metal's buffer limit still gets the cache
+      // cleared, as every rung below does: MLX's cache is bounded by BYTES
+      // and the limit counts BUFFERS, so nothing else between executes would
+      // free them, and the caller's next call -- the next step of a worker
+      // that logs the error and carries on -- would meet the same limit.
+      if (resource_limit) {
+        gc_collect();
+        mx::clear_cache();
+      }
+      std::rethrow_exception(err);
+    }
     if (used_compiled) {
       // Whatever went wrong, the compiled graph is what was running:
       // MLX's compiler rejects some traces outright, and buffer

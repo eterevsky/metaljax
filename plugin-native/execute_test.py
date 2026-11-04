@@ -9567,15 +9567,15 @@ def _p26_callee_sdpa(subprocess, tempfile, pathlib, re):
              the_discount_reaches_the_compile_gate)]
 
 
-def _p13_contracts(jax, jnp):
+def _p13_callback_contracts(jax, jnp):
+    """The host-callback contracts.  They run in a CHILD with the CPU backend
+    listed too (`--callback-contracts`, JAX_PLATFORMS=metal,cpu): every jax
+    callback impl device_puts its operands onto a local CPU device, as on any
+    backend, and this test's own process sees the metal platform alone (which
+    is what stops a case comparing metal against itself).  Recording into a
+    list says more about ORDER than captured text would."""
     import jax.experimental   # io_callback
 
-    # `jax.debug.print` itself cannot be exercised here: its impl device_puts
-    # the operands onto a local CPU device, and this process sees the metal
-    # platform alone (which is what stops a case comparing metal against
-    # itself).  `io_callback` reaches the same `metaljax_callback` custom call
-    # by the same lowering, and recording into a list says more about ORDER
-    # than captured text would.
     def callbacks_run_in_order():
         """The callback trampoline, in the tape's order.
 
@@ -9644,6 +9644,293 @@ def _p13_contracts(jax, jnp):
             return "deliberate" in msg, f"raised {msg.splitlines()[0][:70]}"
         return False, "no error raised"
 
+    def failing_callback_runs_once():
+        """A callback's error text is the user's whole traceback, and the
+        runtime's recovery ladders look for Metal's "Resource limit" in error
+        text: a callback failure must never read as one, and no program or
+        loop body runs again once a callback in it has run (round 2 ran this
+        loop's callbacks 36 times where XLA:CPU runs them 6).  The pure
+        callback reads the io one's result and the next io the carry, so the
+        count does not depend on the order XLA:CPU schedules them in."""
+        import logging
+        from jax.experimental import io_callback
+        jax_log = logging.getLogger("jax._src.callback")
+        level = jax_log.level
+        jax_log.setLevel(logging.CRITICAL)   # jax logs every failed callback
+        counts = {}
+        for plat in ("metal", "cpu"):
+            log = []
+
+            def bad(a, log=log):
+                log.append(int(a))
+                if int(a) == 2:
+                    raise ValueError("quota")  # Resource limit
+                return np.asarray(a, np.float32)
+
+            def io(a, _, log=log):
+                log.append(-1)
+                return np.asarray(a, np.int32)
+
+            def step(i, c, bad=bad, io=io):
+                j = io_callback(io, jax.ShapeDtypeStruct((), jnp.int32), i, c,
+                                ordered=True)
+                return c + jax.pure_callback(
+                    bad, jax.ShapeDtypeStruct((), jnp.float32), j)
+
+            with jax.default_device(jax.devices(plat)[0]):
+                try:
+                    np.asarray(jax.jit(lambda c: jax.lax.fori_loop(
+                        0, 4, step, c))(jnp.float32(0)))
+                except BaseException:  # noqa: BLE001 - the expected failure
+                    pass
+                jax.effects_barrier()
+            counts[plat] = len(log)
+        jax_log.setLevel(level)
+        return counts["metal"] == counts["cpu"] == 6, f"calls {counts}"
+
+    def callback_sees_cpu_arrays():
+        """What jax's callback impls hand the user on every backend: a CPU
+        jax.Array (committed, by device_put), under default_device(cpu) and
+        with the dispatching thread's concrete and abstract mesh cleared --
+        not a numpy view of the plugin's buffer."""
+        from jax._src import mesh as mesh_lib
+        seen = []
+
+        def host(v):
+            y = jnp.asarray(v) + 1.0
+            seen.append((type(v).__name__,
+                         sorted(d.platform for d in v.devices()),
+                         v.committed,
+                         jax.sharding.get_abstract_mesh().empty,
+                         mesh_lib.get_concrete_mesh().empty,
+                         sorted(d.platform for d in y.devices())))
+            return np.asarray(y)
+
+        mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("x",))
+        with jax.set_mesh(mesh):
+            out = np.asarray(jax.jit(lambda v: jax.pure_callback(
+                host, jax.ShapeDtypeStruct((4,), np.float32), v))(
+                    jnp.arange(4, dtype=jnp.float32)))
+        want = [("ArrayImpl", ["cpu"], True, True, True, ["cpu"])]
+        ok = seen == want and np.array_equal(out, np.arange(4) + 1.0)
+        return ok, f"saw {seen}"
+
+    def kept_arguments_survive():
+        """A callback may keep its argument; the plugin's buffer is recycled
+        once the call returns, so the argument must be an owned copy (the
+        numpy views of 0.11.9 read [7.0, 7.0, 7.0] here)."""
+        kept = []
+        f = jax.jit(lambda v: (jax.debug.callback(kept.append, v), v + 1)[1])
+        for i in range(3):
+            np.asarray(f(jnp.full((256,), float(i), jnp.float32)))
+        jax.effects_barrier()
+        _ = [np.asarray(jnp.full((256,), 7.0) * k) for k in range(20)]
+        got = [float(np.asarray(a)[0]) for a in kept]
+        return got == [0.0, 1.0, 2.0], f"kept {got}"
+
+    def emulated_grids_cross():
+        """An int4 and an f8 operand reach the callback in their ml_dtypes
+        type (the device holds them as int8 / float16 values), and come back
+        the same way."""
+        import ml_dtypes
+        seen = []
+        for dt in (ml_dtypes.int4, ml_dtypes.float8_e4m3fn):
+            x = np.arange(8).astype(dt)
+            out = jax.jit(lambda v: jax.pure_callback(
+                lambda a: (seen.append(str(a.dtype)), np.asarray(a)[::-1])[1],
+                jax.ShapeDtypeStruct(v.shape, v.dtype), v))(x)
+            if str(out.dtype) != np.dtype(dt).name or not np.array_equal(
+                    np.asarray(out).astype(np.float32),
+                    x[::-1].astype(np.float32)):
+                return False, f"{np.dtype(dt).name}: got {np.asarray(out)}"
+        return seen == ["int4", "float8_e4m3fn"], f"saw {seen}"
+
+    def result_checks_are_jaxs():
+        """emit_python_callback's result checks, in jax's words."""
+        try:
+            np.asarray(jax.jit(lambda v: jax.pure_callback(
+                lambda a: np.ones(3, np.float32),
+                jax.ShapeDtypeStruct((4,), np.float32), v))(jnp.ones(4)))
+        except BaseException as exc:  # noqa: BLE001
+            msg = str(exc)
+            return ("Incorrect output shape for return value #0" in msg,
+                    msg.splitlines()[-1][:70])
+        return False, "a wrong-shaped result was accepted"
+
+    return [
+        ("callbacks run in order", callbacks_run_in_order),
+        ("ordered effects thread tokens", ordered_effects_thread_tokens),
+        ("pure_callback computes", pure_callback_values),
+        ("a callback's error propagates", callback_error_propagates),
+        ("a failing callback runs once", failing_callback_runs_once),
+        ("a callback sees CPU arrays", callback_sees_cpu_arrays),
+        ("kept callback arguments survive", kept_arguments_survive),
+        ("emulated grids cross callbacks", emulated_grids_cross),
+        ("callback results are checked", result_checks_are_jaxs),
+    ]
+
+
+def _p13_callbacks(jax, jnp, subprocess, pathlib):
+    """`_p13_callback_contracts`, run once in a child that also has the CPU
+    backend, each contract reported here under its own label."""
+    here = str(pathlib.Path(__file__).resolve())
+    cache = {}
+
+    def results():
+        if "out" not in cache:
+            child = dict(os.environ)
+            child["JAX_PLATFORMS"] = "metal,cpu"
+            try:
+                proc = subprocess.run([sys.executable, here,
+                                       "--callback-contracts"], env=child,
+                                      capture_output=True, text=True,
+                                      timeout=900)
+            except subprocess.TimeoutExpired:
+                cache["out"] = {None: "the contracts child hung (killed "
+                                      "after 900 s)"}
+                return cache["out"]
+            out = {}
+            for line in proc.stdout.splitlines():
+                if line.startswith("CBC "):
+                    label, ok, detail = line[4:].split("\t", 2)
+                    out[label] = (ok == "1", detail)
+            if not out:
+                tail = (proc.stderr or proc.stdout or "no output").strip()
+                out[None] = tail.splitlines()[-1][:110]
+            cache["out"] = out
+        return cache["out"]
+
+    def report(label):
+        def check():
+            out = results()
+            if label in out:
+                return out[label]
+            return False, f"child: {out.get(None, 'no report')}"
+        return check
+
+    labels = [label for label, _ in _p13_callback_contracts(jax, jnp)]
+
+    def hazard(mode, what):
+        """One `_callback_hazard` scenario in a grandchild (metal,cpu), under
+        a watchdog: the failure these guard against is a HANG, which no
+        in-process check can report."""
+        def check():
+            child = dict(os.environ)
+            child["JAX_PLATFORMS"] = "metal,cpu"
+            try:
+                proc = subprocess.run([sys.executable, here, mode], env=child,
+                                      capture_output=True, text=True,
+                                      timeout=180)
+            except subprocess.TimeoutExpired:
+                return False, f"hung (killed after 180 s): {what}"
+            for line in proc.stdout.splitlines():
+                if line.startswith("CBH "):
+                    ok, detail = line[4:].split("\t", 1)
+                    return ok == "1", detail
+            tail = (proc.stderr or proc.stdout or "no output").strip()
+            return False, f"child: {tail.splitlines()[-1][:100]}"
+        return check
+
+    def no_cpu_callbacks_raise_jaxs_error():
+        """THIS process lists metal alone, so the impls of pure_callback,
+        io_callback and debug.print have no CPU device to place the operands
+        on: each raises jax's own error naming the fix, as on any
+        accelerator listed without cpu (Oleg, 2026-11-02: no metal-only
+        fallback).  A callable that places nothing (checkify's runtime
+        check) still runs: tests/test_callbacks.py pins that."""
+        from jax.experimental import io_callback
+        out = jax.ShapeDtypeStruct((3,), np.float32)
+        x = jnp.arange(3, dtype=jnp.float32)
+        cases = {
+            "pure": lambda: np.asarray(jax.jit(
+                lambda v: jax.pure_callback(lambda a: a, out, v))(x)),
+            "io": lambda: np.asarray(jax.jit(
+                lambda v: io_callback(lambda a: a, out, v))(x)),
+            "debug.print": lambda: (np.asarray(jax.jit(
+                lambda v: (jax.debug.print("{v}", v=v), v)[1])(x)),
+                jax.effects_barrier()),
+        }
+        got = {}
+        for name, run in cases.items():
+            try:
+                run()
+                got[name] = "no error"
+            except BaseException as exc:  # noqa: BLE001
+                msg = str(exc)
+                got[name] = ("failed to find a local CPU device" in msg
+                             and "JAX_PLATFORMS" in msg)
+        return all(v is True for v in got.values()), f"{got}"
+
+    return [(label, report(label)) for label in labels] + [
+        ("callbacks on threads do not deadlock",
+         hazard("--callback-threads",
+                "the GIL / submission-lock deadlock")),
+        ("no-CPU callbacks raise jax's error",
+         no_cpu_callbacks_raise_jaxs_error),
+    ]
+
+
+def _callback_hazard(mode, jax, jnp):
+    """The scenario `_p13_callbacks` runs under a watchdog.
+
+    --callback-threads: host callbacks on eight threads at once while those
+    threads also read metal arrays back with float()/np.asarray -- which
+    jaxlib does with the GIL HELD.  Half the threads share one jitted
+    pure_callback (one executable: the program's run lock), half build their
+    own io_callback.  Until 0.12.0 the trampoline ran with the submission
+    lock held and took the GIL inside it, while the reader held the GIL and
+    waited on the lock: every run of this hung (frozen-0119main-c8577cab and
+    the builder's b133724d, 3 of 3 each).  (A callback calling its OWN
+    function is another matter: through jax.jit it compiles and runs a second
+    executable -- jax runs callbacks under default_device(cpu), a fresh cache
+    entry -- and works; through an AOT `Compiled` object it is the same
+    executable, which XLA:CPU runs re-entrantly and metal refuses with the
+    runtime's guard.  That documented divergence is pinned by
+    tests/test_callbacks.py::test_callback_calling_its_own_program, the
+    guard itself by //metal:runtime_gil_free_test case 5.)"""
+    import threading
+    from jax.experimental import io_callback
+    assert mode == "--callback-threads", mode
+    metal = jax.devices("metal")[0]
+    n_threads, iters = 8, 30
+    shared = jax.jit(lambda v: jax.pure_callback(
+        lambda a: np.asarray(a) + np.float32(1),
+        jax.ShapeDtypeStruct((), jnp.float32), v))
+    big = jax.device_put(np.arange(1 << 16, dtype=np.float32), metal)
+    bad, errors, done = [], [], [0]
+    lock = threading.Lock()
+
+    def worker(k):
+        try:
+            if k % 2 == 0:
+                g, add = shared, 1.0
+            else:
+                g = jax.jit(lambda v, k=k: io_callback(
+                    lambda a: np.asarray(a) + np.float32(k),
+                    jax.ShapeDtypeStruct((), jnp.float32), v))
+                add = float(k)
+            for i in range(iters):
+                got = float(g(jax.device_put(np.float32(i), metal)))
+                tail = float(np.asarray(big)[-1])
+                with lock:
+                    done[0] += 1
+                    if got != i + add or tail != float((1 << 16) - 1):
+                        bad.append((k, i, got, tail))
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(f"{type(exc).__name__}: {str(exc)[:80]}")
+
+    threads = [threading.Thread(target=worker, args=(k,), daemon=True)
+               for k in range(n_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    ok = not bad and not errors and done[0] == n_threads * iters
+    return ok, (f"{done[0]}/{n_threads * iters} calls, bad {bad[:2]}, "
+                f"errors {errors[:1]}")
+
+
+def _p13_contracts(jax, jnp):
     def donation_invalidates():
         """XLA's donation contract: a donated argument is gone afterwards, and
         an argument that is not donated is untouched."""
@@ -9784,10 +10071,6 @@ def _p13_contracts(jax, jnp):
             "a dense consumer read the broadcast wrongly"
 
     return [
-        ("callbacks run in order", callbacks_run_in_order),
-        ("ordered effects thread tokens", ordered_effects_thread_tokens),
-        ("pure_callback computes", pure_callback_values),
-        ("a callback's error propagates", callback_error_propagates),
         ("donation invalidates its input", donation_invalidates),
         ("double donation raises", double_donation_raises),
         ("buffer pointers are stable", buffer_pointer_is_stable),
@@ -14501,6 +14784,38 @@ def main():
                   f"{_json.dumps([_canonical(v)[1].ravel().tolist() for v in out])}",
                   flush=True)
         return 0
+    if len(sys.argv) > 1 and sys.argv[1] == "--callback-threads":
+        # One `_callback_hazard` scenario; the parent's timeout is the
+        # watchdog.  One line: CBH <ok> <detail>.
+        os.environ.setdefault("METALJAX_PLUGIN_PATH", str(_DEFAULT_DYLIB))
+        os.environ["JAX_PLATFORMS"] = "metal,cpu"
+        import jax
+        import jax.numpy as jnp
+        try:
+            ok, detail = _callback_hazard(sys.argv[1], jax, jnp)
+        except BaseException as exc:  # noqa: BLE001 - report it
+            ok, detail = False, (f"{type(exc).__name__}: "
+                                 f"{str(exc).splitlines()[0][:90]}")
+        detail = " ".join(str(detail).split())
+        print(f"CBH {int(bool(ok))}\t{detail}", flush=True)
+        os._exit(0)
+    if len(sys.argv) > 1 and sys.argv[1] == "--callback-contracts":
+        # The host-callback contracts, with the CPU backend listed after
+        # metal (metal stays the default): jax's callback impls place the
+        # operands on a local CPU device.  One line per contract.
+        os.environ.setdefault("METALJAX_PLUGIN_PATH", str(_DEFAULT_DYLIB))
+        os.environ["JAX_PLATFORMS"] = "metal,cpu"
+        import jax
+        import jax.numpy as jnp
+        for label, check in _p13_callback_contracts(jax, jnp):
+            try:
+                ok, detail = check()
+            except BaseException as exc:  # noqa: BLE001 - report it
+                ok, detail = False, (f"{type(exc).__name__}: "
+                                     f"{str(exc).splitlines()[0][:90]}")
+            detail = " ".join(str(detail).split())
+            print(f"CBC {label}\t{int(bool(ok))}\t{detail}", flush=True)
+        return 0
     if len(sys.argv) > 1 and sys.argv[1] == "--dynamic-while":
         # The two dynamic-trip while rows alone, so the parent can read one
         # serial/pipelined census per arm out of the narration, and compare
@@ -14960,7 +15275,8 @@ def main():
     if not ok:
         failures.append(label)
 
-    for label, check in _p13_contracts(jax, jnp):
+    for label, check in (_p13_callbacks(jax, jnp, subprocess, pathlib)
+                         + _p13_contracts(jax, jnp)):
         try:
             ok, detail = check()
         except BaseException as exc:  # noqa: BLE001 - report and continue

@@ -90,7 +90,21 @@ def initialize():
 # ctypes is what makes that safe: a CFUNCTYPE callback acquires the GIL for the
 # duration of the call and releases it after, so the GIL enters the native
 # engine only inside a user callback.
-_NATIVE_CALLBACKS: list = []
+#
+# The registry holds WEAK references.  The strong one is jax's own: the
+# lowering hands every callable to `module_context.add_host_callback`, exactly
+# as XLA:CPU's does, and jax keeps that list with the Lowered object and with
+# every executable compiled from it -- so a callable lives as long as some
+# program that can call it, and no longer (the registry used to keep every
+# callback ever lowered, and everything its closure held, for the life of the
+# process).
+#
+# Slot 0 is never handed out.  ctypes cannot report an exception that escapes
+# a CFUNCTYPE callback: it prints it and returns whatever the result register
+# holds, which on arm64 is the FIRST ARGUMENT -- the index.  The trampoline
+# catches everything, but if anything ever escaped it anyway, index 0 would
+# read as success (rc 0) with zero-filled results; from slot 1 on it cannot.
+_NATIVE_CALLBACKS: list = [lambda: None]
 # The ctypes callback object: freeing it would leave the dylib holding a
 # dangling function pointer.
 _NATIVE_TRAMPOLINE = None
@@ -112,12 +126,57 @@ _TRAMPOLINE_TYPE = ctypes.CFUNCTYPE(
 
 
 def _host_dtypes():
-    """`MetaljaxHostDtype` -> numpy, in the enum's order."""
+    """`MetaljaxHostDtype` -> (storage dtype, logical dtype), in the enum's
+    order.  The logical one is None for the plain types and set only for the
+    EMULATED grids (codes 13 on), whose buffer holds the VALUE in a wider
+    storage dtype -- the device's own representation (plugin-native/runtime/
+    dtypes.cc) -- while the callback sees the ml_dtypes type jax declared, as
+    XLA:CPU hands it over.  A grid this ml_dtypes lacks is left as its name,
+    and a buffer of it raises."""
     import ml_dtypes
     import numpy as np
-    return [np.bool_, np.int8, np.int16, np.int32, np.int64, np.uint8,
-            np.uint16, np.uint32, np.uint64, np.float16, ml_dtypes.bfloat16,
-            np.float32, np.complex64]
+    plain = [np.bool_, np.int8, np.int16, np.int32, np.int64, np.uint8,
+             np.uint16, np.uint32, np.uint64, np.float16, ml_dtypes.bfloat16,
+             np.float32, np.complex64]
+    table = [(np.dtype(t), None) for t in plain]
+    f16, f32 = np.dtype(np.float16), np.dtype(np.float32)
+    i8, u8 = np.dtype(np.int8), np.dtype(np.uint8)
+    for storage, name in [
+            (f16, "float8_e4m3fn"), (f16, "float8_e5m2"),
+            (f16, "float8_e4m3"), (f16, "float8_e3m4"),
+            (f32, "float8_e8m0fnu"), (f16, "float8_e4m3b11fnuz"),
+            (f16, "float8_e5m2fnuz"), (f16, "float8_e4m3fnuz"),
+            (f16, "float6_e2m3fn"), (f16, "float6_e3m2fn"),
+            (f16, "float4_e2m1fn"), (i8, "int4"), (u8, "uint4"),
+            (i8, "int2"), (u8, "uint2")]:
+        logical = getattr(ml_dtypes, name, None)
+        table.append((storage, name if logical is None
+                      else np.dtype(logical)))
+    return table
+
+
+def _callback_error_text(exc: BaseException, limit: int) -> bytes:
+    """The PJRT error text for a callback's exception: the whole formatted
+    traceback, as XLA:CPU reports it (its handler raises `CpuCallback error
+    calling callback: <traceback>`), cut to `limit` bytes from the FRONT when
+    it must be cut -- the exception itself is the last line."""
+    import traceback
+    te = traceback.TracebackException.from_exception(exc)
+    # The trampoline's own frame is the bridge, not the user's business; the
+    # traceback starts at the result-checking wrapper, which is where XLA:CPU's
+    # starts too (jax's `_wrapped_callback`).
+    te.stack = traceback.StackSummary.from_list(
+        [f for f in te.stack
+         if not (f.filename == __file__ and f.name == "trampoline")])
+    text = "".join(te.format()).rstrip("\n")
+    data = text.encode("utf-8", "replace")
+    if len(data) <= limit:
+        return data
+    marker = b"...\n"
+    keep = data[len(data) - max(limit - len(marker), 0):]
+    # never start inside a multi-byte character
+    keep = keep.decode("utf-8", "ignore").encode("utf-8")
+    return (marker + keep)[:limit]
 
 
 def _install_native_callbacks(path: Path):
@@ -127,8 +186,26 @@ def _install_native_callbacks(path: Path):
     it), which leaves the callback lowerings unregistered -- so jax refuses
     debug.print at TRACE time with its own message rather than the plugin
     failing at execute.
+
+    What crosses here is what XLA:CPU's `xla_ffi_python_cpu_callback`
+    handler (jaxlib/py_client_cpu.cc) does on its side of the same contract:
+    each operand becomes a read-only numpy array that OWNS its bytes (a
+    callback may keep its arguments -- `debug.callback(saved.append, x)` is
+    the common case -- and the plugin's buffers die when the call returns),
+    and each result, already checked against the declared types by the
+    lowering's wrapper, is copied into the plugin's staging buffer.  One copy
+    each way, as on CPU.  The copy is also what makes the next step free:
+    jax's callback impls device_put the operands onto the CPU device, and an
+    owned buffer is something the CPU client may alias instead of copying
+    again (it does at 64-byte alignment -- every allocation of 1 KiB and up).
+
+    The copies are ordinary pageable host memory, which the plugin's memory
+    governor does not count: a multi-GB operand briefly doubles its bytes on
+    the host, as it does on CPU.  Pageable memory swaps rather than wedging
+    the machine, so this is a cost, not a no-panic hazard.
     """
     global _NATIVE_TRAMPOLINE
+    import ml_dtypes
     import numpy as np
 
     try:
@@ -140,42 +217,143 @@ def _install_native_callbacks(path: Path):
 
     dtypes = _host_dtypes()
 
-    def view(buf):
-        """The numpy array over one host buffer -- a VIEW, never a copy: an
-        output is written through it."""
-        dt = np.dtype(dtypes[buf.dtype])
+    def layout(buf):
+        """(storage dtype, logical dtype or None for a plain type, shape,
+        element count) of one host buffer."""
+        storage, logical = dtypes[buf.dtype]
+        if isinstance(logical, str):
+            raise TypeError(
+                f"metaljax: a host callback buffer of {logical} needs an "
+                f"ml_dtypes that has it")
         shape = tuple(buf.dims[i] for i in range(buf.rank))
         n = 1
         for d in shape:
             n *= d
+        return storage, logical, shape, n
+
+    def view(buf, storage, shape, n):
+        """The numpy array over one host buffer, in its STORAGE dtype -- a
+        view, never a copy."""
+        raw = (ctypes.c_char * (n * storage.itemsize)).from_address(buf.data)
+        return np.frombuffer(raw, dtype=storage).reshape(shape)
+
+    # The f8 grids whose NaN carries a payload (IEEE-style: an all-ones
+    # exponent and ANY nonzero mantissa -- 6 NaN encodings of 256 in e5m2,
+    # 14 in e4m3, 30 in e3m4), by their mantissa width.  ml_dtypes' cast
+    # collapses every one of them to its canonical NaN (sign kept), in both
+    # directions, while the device's f16 storage carries the payload: the
+    # host transfer (metal_client.cc / metal_buffer.cc, through
+    # llvm::APFloat) puts an f8 NaN's mantissa in the TOP bits of the f16
+    # one and reads it back from there (quieting a signalling NaN on the
+    # way, which is the transfer's own loss: tests/test_callbacks.py
+    # test_f8_signalling_nans_cross_callbacks_bit_exact).  So for these
+    # three the bridge moves a NaN by its bits, on that same rule.  The
+    # other grids need nothing: e4m3fn has one NaN per sign, the FNUZ grids
+    # and e8m0fnu one NaN, f4/f6 none -- ml_dtypes' cast lands on it.
+    nan_mant = {np.dtype(getattr(ml_dtypes, k)): m for k, m in
+                (("float8_e5m2", 2), ("float8_e4m3", 3), ("float8_e3m4", 4))
+                if hasattr(ml_dtypes, k)}
+
+    def nan_from_storage(store, out, m):
+        """Overwrite `out`'s NaN elements with the f8 NaN whose sign and
+        mantissa are the f16 storage's sign and top `m` mantissa bits.  A
+        payload with none of those bits set (no transfer or callback writes
+        one; arithmetic could) becomes the quiet NaN rather than an
+        infinity, which is what the device-to-host transfer's
+        APFloat::convert makes of it too."""
+        h = store.view(np.uint16)
+        nan = (h & 0x7FFF) > 0x7C00
+        if not nan.any():
+            return
+        h = h[nan]
+        kept = (h & 0x3FF) >> (10 - m)
+        kept = np.where(kept == 0, 1 << (m - 1), kept)
+        exp = 0x7F & ~((1 << m) - 1)
+        out.view(np.uint8)[nan] = (((h >> 8) & 0x80) | exp | kept).astype(
+            np.uint8)
+
+    def nan_to_storage(value, store, m):
+        """The inverse: `value`'s f8 NaN elements into `store` as the f16
+        NaN with the same sign and the mantissa in its top bits -- bit for
+        bit, a signalling NaN staying signalling (the transfer from the
+        device quiets it, as IEEE conversion does; that is the transfer's
+        business, not this move's)."""
+        b = value.view(np.uint8)
+        nan = (b & 0x7F) > (0x7F & ~((1 << m) - 1))
+        if not nan.any():
+            return
+        b = b[nan].astype(np.uint16)
+        store.view(np.uint16)[nan] = (((b & 0x80) << 8) | 0x7C00
+                                      | ((b & ((1 << m) - 1)) << (10 - m)))
+
+    def operand(buf):
+        storage, logical, shape, n = layout(buf)
         if n == 0 or not buf.data:
-            return np.empty(shape, dt)
-        raw = np.ctypeslib.as_array(
-            ctypes.cast(buf.data, ctypes.POINTER(ctypes.c_ubyte)),
-            shape=(n * dt.itemsize,))
-        return raw.view(dt).reshape(shape)
+            out = np.empty(shape, storage if logical is None else logical)
+        elif logical is None:
+            out = view(buf, storage, shape, n).copy()
+        else:
+            # an emulated grid: the storage holds exact values, so the cast
+            # IS the decode (and is the copy) -- for every encoding but the
+            # payload-carrying f8 NaNs, which move by their bits.
+            store = view(buf, storage, shape, n)
+            # (a signalling NaN in the storage makes the cast raise numpy's
+            # "invalid value" warning; the bits below are what count)
+            with np.errstate(invalid="ignore"):
+                out = store.astype(logical)
+            m = nan_mant.get(logical)
+            if m is not None:
+                nan_from_storage(store, out, m)
+        out.flags.writeable = False
+        return out
+
+    def result(buf, value):
+        storage, logical, shape, n = layout(buf)
+        if n == 0 or not buf.data:
+            return
+        value = np.asarray(value)
+        if logical is not None:
+            # exact: the values are on-grid (and the f8 NaNs move by bits)
+            with np.errstate(invalid="ignore"):
+                store = value.astype(storage)
+            m = nan_mant.get(logical)
+            if m is not None and value.dtype == logical:
+                nan_to_storage(value, store, m)
+            value = store
+        view(buf, storage, shape, n)[...] = value
 
     def trampoline(index, nin, ins, nout, outs, error, error_len):
         try:
-            fn = _NATIVE_CALLBACKS[index]
-            outputs = fn(*[view(ins[i]) for i in range(nin)])
-            if outputs is None:
-                outputs = []
-            if not isinstance(outputs, (list, tuple)):
-                outputs = [outputs]
+            fn = _NATIVE_CALLBACKS[index]()
+            if fn is None:
+                raise RuntimeError(
+                    "metaljax: this program's host callback was released "
+                    "with the jax objects that lowered it")
+            outputs = fn(*[operand(ins[i]) for i in range(nin)])
             if len(outputs) != nout:
-                raise ValueError(
-                    f"callback returned {len(outputs)} values, "
-                    f"the program declares {nout}")
+                raise RuntimeError(
+                    f"Mismatched number of outputs from callback. "
+                    f"Expected: {nout}, Actual: {len(outputs)}")
             for i in range(nout):
-                dst = view(outs[i])
-                # The declared shape and dtype win.
-                dst[...] = np.asarray(outputs[i]).reshape(dst.shape)
+                result(outs[i], outputs[i])
             return 0
         except BaseException as e:   # noqa: BLE001 - it becomes a PJRT error
-            msg = f"{type(e).__name__}: {e}".encode()[:max(error_len - 1, 0)]
-            ctypes.memmove(error, msg, len(msg))
-            error[len(msg)] = b"\0"
+            # Nothing may escape from here (see _NATIVE_CALLBACKS): formatting
+            # a traceback reads source files and can itself fail.
+            room = max(error_len - 1, 0)
+            try:
+                msg = _callback_error_text(e, room)
+            except BaseException:   # noqa: BLE001
+                try:
+                    msg = f"{type(e).__name__}: {e}".encode(
+                        "utf-8", "replace")[:room]
+                except BaseException:   # noqa: BLE001
+                    msg = b"metaljax: host callback failed"[:room]
+            try:
+                ctypes.memmove(error, msg, len(msg))
+                error[len(msg)] = b"\0"
+            except BaseException:   # noqa: BLE001
+                pass
             return 1
 
     _NATIVE_TRAMPOLINE = _TRAMPOLINE_TYPE(trampoline)
@@ -183,9 +361,17 @@ def _install_native_callbacks(path: Path):
     setter.restype = None
     setter(ctypes.cast(_NATIVE_TRAMPOLINE, ctypes.c_void_p))
 
+    import threading
+    import weakref
+    lock = threading.Lock()
+
     def register(fn) -> int:
-        _NATIVE_CALLBACKS.append(fn)
-        return len(_NATIVE_CALLBACKS) - 1
+        # Under the lock: jax lowers on any thread, and two registrations
+        # interleaving between the append and the len() would hand both call
+        # sites ONE index -- one of them calling the other's callback.
+        with lock:
+            _NATIVE_CALLBACKS.append(weakref.ref(fn))
+            return len(_NATIVE_CALLBACKS) - 1
 
     return register
 
@@ -301,8 +487,15 @@ def _register_linalg_lowerings(callbacks=None, donation=True):
             # `callbacks` is the plugin's registrar, installed by
             # _install_native_callbacks; None (no bridge in the dylib)
             # leaves the callback lowerings unregistered so jax refuses
-            # debug.print at TRACE time with its own message.
-            _register_callback_lowerings(mlir, callbacks)
+            # debug.print at TRACE time with its own message.  Guarded on
+            # its own: the callback wiring reaches deeper into jax's
+            # internals than anything here, and a rename there must not
+            # also cost donation and the export registrations below.
+            try:
+                _register_callback_lowerings(mlir, callbacks)
+            except Exception as e:  # noqa: BLE001 - degrade to unsupported
+                logger.warning(
+                    "metaljax: callback lowering registration failed: %s", e)
 
         # Buffer donation: jax only sets up input-output aliasing for
         # platforms in this list. With metal added, donate_argnums marks
@@ -328,69 +521,239 @@ def _register_linalg_lowerings(callbacks=None, donation=True):
 
 
 def _register_callback_lowerings(mlir, register):
-    """jax.debug.print / debug_callback / pure_callback on metal: stash
-    the Python callable in this module's registry and emit a
-    metaljax_callback custom call with its index (we run in-process, so
-    whoever holds the registry can just call it)."""
-    from functools import partial
+    """jax's host callbacks on metal, by jax's OWN lowering rules.
+
+    Every one of them -- pure_callback, io_callback, debug.callback,
+    debug.print, checkify's runtime errors, and any third-party primitive
+    built the same way -- funnels into one function,
+    `jax._src.callback.emit_python_callback`, which wraps the rule's callable
+    in jax's result checks and emits XLA's FFI python-callback custom call.
+    That function refuses every platform outside cpu/cuda/rocm/tpu/oneapi, so
+    it is the one thing replaced here: for a metal module it emits a
+    `metaljax_callback` custom call whose backend_config indexes this
+    module's registry, and for any other platform it is jax's own.
+
+    Everything above that line stays jax's: `pure_callback_impl` /
+    `io_callback_impl` / `debug_callback_impl` hand the user CPU jax.Arrays,
+    clear the dispatching thread's concrete and abstract mesh (new in jax
+    0.12), run under `default_device(cpu)` and log a failing callback; the
+    rules compute the op sharding, the ordered-effect tokens and the effect
+    bookkeeping.  So a metal callback observes what a CPU one does, and
+    tracks jax as it changes -- where the hand-written rules this replaced
+    called the user's function directly with views of the plugin's buffers
+    (which a callback that KEPT its argument read after they were freed).
+
+    That includes jax's requirement of a CPU backend: with JAX_PLATFORMS=metal
+    alone (cpu not listed) pure_callback, io_callback, debug.callback and
+    debug.print -- whose impls place their operands on a CPU device -- raise
+    jax's own "failed to find a local CPU device ... JAX_PLATFORMS" error,
+    exactly as on any accelerator listed without cpu.  A callable that takes
+    the bridge's numpy arrays as they are, such as checkify's runtime check,
+    needs no CPU device and runs (as on a CUDA-only process).  There is
+    deliberately no metal-only fallback (Oleg, 2026-11-02); 0.11.9 ran
+    pure_callback/io_callback there on views of the plugin's buffers.
+    """
+    import numpy as np
+    from jax._src import callback as jcb
     from jax._src import debugging
+    from jax._src import dtypes as jdtypes
 
-    def emit_callback(ctx, args, callback, with_results=True):
-        idx = register(callback)
-        out_types = ([mlir.aval_to_ir_type(ctx.module_context, a)
-                      for a in ctx.avals_out] if with_results else [])
-        op = mlir.custom_call(
-            "metaljax_callback", result_types=out_types,
-            operands=list(args), backend_config=str(idx),
-            has_side_effect=True)
-        try:
-            if ctx.tokens_in:
-                ctx.set_tokens_out(ctx.tokens_in)
-        except Exception:
-            pass
-        return list(op.results)
-
-    def debug_cb_rule(ctx, *args, effect, partitioned, callback, **params):
-        # Route through the primitive's impl like jax's own lowering does:
-        # it device_puts the operands onto CPU, so the user callback sees
-        # jax Arrays (not raw numpy) exactly as on other backends.
-        def run(*flat_args):
-            debugging.debug_callback_p.impl(
-                *flat_args, effect=effect, partitioned=partitioned,
-                callback=callback, **params)
-            return ()
-        return emit_callback(ctx, args, run, with_results=False)
-
-    def debug_print_rule(ctx, *dyn_args, fmt, ordered, partitioned,
-                         in_tree, static_args, np_printoptions,
-                         has_placeholders, logging_record):
-        callback = partial(
-            debugging._format_print_callback, fmt, dict(np_printoptions),
-            has_placeholders, logging_record)
-        callback = debugging._make_flat_callback(
-            in_tree, callback, static_args)
-
-        def run(*flat_args):
-            debugging.debug_callback_p.impl(
-                *flat_args, effect=debugging.debug_effect,
-                partitioned=partitioned, callback=callback)
-            return ()
-        return emit_callback(ctx, dyn_args, run, with_results=False)
-
-    mlir.register_lowering(debugging.debug_callback_p, debug_cb_rule,
-                           platform="metal")
-    mlir.register_lowering(debugging.debug_print_p, debug_print_rule,
-                           platform="metal")
+    jax_emit = getattr(jcb.emit_python_callback, "_metaljax_wrapped",
+                       jcb.emit_python_callback)
     try:
-        from jax._src import callback as jcb
+        preplacer = _operand_preplacer()
+    except Exception as e:  # noqa: BLE001 - jax moved it; the saving goes
+        logger.warning("metaljax: callback operand pre-placement off: %s", e)
+        preplacer = lambda callback: None  # noqa: E731
 
-        def pure_cb_rule(ctx, *args, callback, sharding=None,
-                         vectorized=None, vmap_method=None, **params):
-            return emit_callback(ctx, args, callback)
+    def emit_python_callback(ctx, callback, token, operands, operand_avals,
+                             result_avals, *, has_side_effect,
+                             returns_token=True, partitioned=False,
+                             sharding=None, **kwargs):
+        platforms = tuple(ctx.module_context.platforms)
+        if "metal" not in platforms:
+            return jax_emit(ctx, callback, token, operands, operand_avals,
+                            result_avals, has_side_effect=has_side_effect,
+                            returns_token=returns_token,
+                            partitioned=partitioned, sharding=sharding,
+                            **kwargs)
+        # jax's own refusals, in jax's words.
+        if len(platforms) > 1:
+            raise NotImplementedError(
+                "multi-platform lowering for python_callback")
+        if partitioned and result_avals:
+            raise ValueError(
+                "Partitioned callback not supported with return values.")
+        result_avals = list(result_avals)
+        place = preplacer(callback)
 
-        mlir.register_lowering(jcb.pure_callback_p, pure_cb_rule,
-                               platform="metal")
-        mlir.register_lowering(jcb.io_callback_p, pure_cb_rule,
-                               platform="metal")
-    except Exception:
+        # emit_python_callback's `_wrapped_callback`, check for check: the
+        # same errors, raised by the same tests, in the same words.
+        def checked(*args):
+            out_vals = callback(*(place(args) if place else args))
+            if len(out_vals) != len(result_avals):
+                raise RuntimeError(
+                    "Mismatched number of outputs from callback. "
+                    "Expected: {}, Actual: {}".format(
+                        len(result_avals), len(out_vals)))
+            # Handle Python literals, and custom arrays, e.g., tf.Tensor.
+            out_vals = tuple(jdtypes.canonicalize_value(np.asarray(a))
+                             for a in out_vals)
+            for i, (out_val, out_aval) in enumerate(
+                    zip(out_vals, result_avals)):
+                if out_val.shape != out_aval.shape:
+                    raise RuntimeError(
+                        f"Incorrect output shape for return value #{i}: "
+                        f"Expected: {out_aval.shape}, "
+                        f"Actual: {out_val.shape}")
+                if out_val.dtype != out_aval.dtype:
+                    raise RuntimeError(
+                        f"Incorrect output dtype for return value #{i}: "
+                        f"Expected: {out_aval.dtype}, "
+                        f"Actual: {out_val.dtype}")
+            return out_vals
+
+        # The strong reference, where XLA:CPU keeps it: jax hands the module's
+        # host callbacks to compile, and the executable holds them.  This is
+        # also what makes jax treat the program as one with host callbacks
+        # everywhere else -- the python dispatch path with runtime tokens, and
+        # jax.export's refusal to serialize it -- as it does on CPU.
+        ctx.module_context.add_host_callback(checked)
+        if not has_side_effect and all(
+                isinstance(d, int) for a in result_avals for d in a.shape) \
+                and all(np.prod(a.shape) == 0 for a in result_avals):
+            # A pure call whose every result is EMPTY is dead code to XLA
+            # (its simplifier answers zero-element values with constants and
+            # DCE drops the call): XLA:CPU never runs such a callback, so
+            # neither does metal.
+            return ([mlir.ir_constant(np.zeros(a.shape, a.dtype))
+                     for a in result_avals], token, checked)
+        index = register(checked)
+
+        result_types = [mlir.aval_to_ir_type(ctx.module_context, a)
+                        for a in result_avals]
+        kw = {}
+        if any(not isinstance(d, int) for a in result_avals
+               for d in a.shape):
+            # symbolic dims (jax.export shape polymorphism), as for the
+            # linalg calls: declare result shapes for refinement
+            kw["result_shapes"] = [
+                mlir.eval_dynamic_shape_as_tensor(ctx, a.shape)
+                for a in result_avals]
+        op = mlir.custom_call(
+            "metaljax_callback", result_types=result_types,
+            operands=list(operands), backend_config=str(index),
+            has_side_effect=has_side_effect, **kw)
+        if sharding is not None:
+            mlir.set_sharding(ctx.module_context, op, sharding)
+        # The token is not threaded THROUGH the call: the plugin runs a
+        # program's side-effecting custom calls in program order, which is
+        # the ordering an ordered effect asks for, so the token that comes
+        # out is the one that went in.
+        return list(op.results), token, checked
+
+    emit_python_callback._metaljax_wrapped = jax_emit
+    jcb.emit_python_callback = emit_python_callback
+    # The public re-export (jax.interpreters.mlir.emit_python_callback) is a
+    # separate binding of the same function; third-party lowerings use it.
+    try:
+        import jax.interpreters.mlir as public_mlir
+        public_mlir.emit_python_callback = emit_python_callback
+    except Exception:  # noqa: BLE001 - jax moved it; the internal one stands
         pass
+
+    # pure_callback_p / io_callback_p: jax registers its rules for EVERY
+    # platform, and with emit_python_callback answering for metal they need
+    # nothing more.  The debug primitives' rules are registered per platform
+    # (cpu/gpu/tpu), so metal is added -- the same rules, not copies, which
+    # is what keeps a parameter jax adds to debug_print from breaking metal
+    # at trace time.
+    mlir.register_lowering(debugging.debug_callback_p,
+                           debugging.debug_callback_lowering,
+                           platform="metal")
+    mlir.register_lowering(debugging.debug_print_p,
+                           debugging.debug_print_lowering_rule,
+                           platform="metal")
+    # checkify's `check` primitive, likewise registered for cpu and gpu only:
+    # its rule raises jax's functionalization error for an unchecked `check`
+    # under jit, lowers `debug_check` to nothing, and under
+    # jax_xla_runtime_errors raises the failed check from a host callback.
+    try:
+        from jax._src import checkify
+        mlir.register_lowering(checkify.check_p, checkify.check_lowering_rule,
+                               platform="metal")
+    except Exception as e:  # noqa: BLE001 - jax moved it; jit refuses checks
+        logger.warning("metaljax: checkify lowering unavailable: %s", e)
+
+
+def _operand_preplacer():
+    """The lowering's operand hook: `preplacer(callback)` is None, or a
+    function the metal wrapper passes a bridge call's operands through.
+
+    jax's own lowering closures (pure_callback / io_callback /
+    debug.callback's `_callback`) hand their operands straight to a callback
+    impl, which device_puts them onto its CPU device -- ~10 us an operand, the
+    bulk of a small callback's cost, for numpy input.  Placing the bridge's
+    numpy copies there first with the C++ `batched_device_put` that jax's own
+    device_put ends in (~1.6 us) leaves jax a same-device device_put
+    (~5.6 us): the same committed CPU arrays over the same bytes (both alias
+    the copy), ~2.5 us cheaper an operand.  Only those closures get it --
+    found by code object, so a jax that renames them just loses the saving --
+    and only dtypes jax would not canonicalize; any other callable (a
+    third-party primitive's) keeps the numpy arrays XLA:CPU hands it, and any
+    failure falls back to them for good.  Nothing on the CPU backend's own
+    callback path is touched.  With no CPU backend there is nothing to place
+    on: the operands go to jax's impl as they are, and it raises its own
+    error.
+    """
+    import types
+
+    import numpy as np
+    from jax._src import callback as jcb
+    from jax._src import core
+    from jax._src import debugging
+    from jax._src import dtypes as jdtypes
+    from jax._src import sharding_impls
+    from jax._src import xla_bridge as xb
+    from jax._src.lib import xla_client as xc
+
+    codes = set()
+    for rule in (jcb.pure_callback_lowering, jcb.io_callback_lowering,
+                 debugging.debug_callback_lowering):
+        for c in getattr(getattr(rule, "__code__", None), "co_consts", ()):
+            if isinstance(c, types.CodeType) and c.co_name == "_callback":
+                codes.add(c)
+    state = {}
+
+    def place(args):
+        if state.get("off"):
+            return args
+        try:
+            out = []
+            for a in args:
+                if type(a) is np.ndarray and \
+                        jdtypes.canonicalize_dtype(a.dtype) == a.dtype:
+                    a = xc.batched_device_put(
+                        core.ShapedArray(a.shape, a.dtype), state["sharding"],
+                        [a], [state["cpu"]], True)
+                out.append(a)
+            return tuple(out)
+        except Exception as e:  # noqa: BLE001 - jax's own device_put stands
+            state["off"] = True
+            logger.warning("metaljax: callback operand pre-placement off: %s",
+                           e)
+            return args
+
+    def preplacer(callback):
+        if getattr(callback, "__code__", None) not in codes:
+            return None
+        if "cpu" not in state:   # jax's own pick: local_devices("cpu")[0]
+            try:
+                state["cpu"] = xb.local_devices(backend="cpu")[0]
+                state["sharding"] = sharding_impls.SingleDeviceSharding(
+                    state["cpu"])
+            except RuntimeError:
+                state["cpu"] = None
+        return place if state["cpu"] is not None else None
+
+    return preplacer

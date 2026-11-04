@@ -51,7 +51,7 @@ absl::StatusOr<mx::array> MetalBuffer::Settled() const {
     return absl::FailedPreconditionError("metaljax: buffer has been deleted.");
   }
   BindThread();
-  std::unique_lock<std::recursive_mutex> submission = SubmissionLock();
+  SubmissionGuard submission = SubmissionLock();
   // Settle the array ITSELF and build a `contiguous` only for a layout that
   // needs gathering.  Wrapping every result in a fresh `contiguous` node and
   // evaluating THAT costs a full round trip through the stream -- 20us,
@@ -312,7 +312,7 @@ absl::StatusOr<std::unique_ptr<xla::PjRtBuffer>> MetalBuffer::CopyToMemorySpace(
   mx::array fresh = mx::copy(settled);   // lazy: nothing allocated yet
   {
     BindThread();
-    std::unique_lock<std::recursive_mutex> submission = SubmissionLock();
+    SubmissionGuard submission = SubmissionLock();
     // The governor gates this bulk path too (the no-panic contract): a loop
     // of `device_put(x, may_alias=False)` moves a model's worth of bytes, and
     // the gate has to be BEFORE the eval that makes them resident.  INSIDE

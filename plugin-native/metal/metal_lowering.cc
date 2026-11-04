@@ -7639,10 +7639,15 @@ absl::Status Lowering::LowerHostLinalg(mlir::Operation* op, HostLinalg kind) {
   return absl::OkStatus();
 }
 
-// jax's host callbacks (`src/metaljax/ops/callbacks.py::_run_callback`).  What
-// the IR carries is an INDEX into the registry the lowerings keep, and the
-// declared result types; everything else is the embedder's, on the other side
-// of the C trampoline runtime/host_callback.h defines.
+// jax's host callbacks: the `metaljax_callback` custom call the loader's
+// `emit_python_callback` emits for metal (src/jax_plugins/metal/__init__.py),
+// the counterpart of XLA:CPU's FFI python-callback handler (see
+// runtime/host_callback.h).  What the IR carries is an INDEX into the registry
+// the loader keeps, and the declared operand and result types; everything
+// else is the embedder's, on the other side of the C trampoline
+// runtime/host_callback.h defines.  An element type the ABI has no code for
+// declines the program by name -- f64 and complex128 among them, as every
+// f64 program does (no tape dtype code; tests/test_f64_policy.py).
 absl::Status Lowering::LowerCallback(mlir::Operation* op) {
   int32_t index = 0;
   if (!absl::SimpleAtoi(BackendConfig(op), &index) || index < 0)
@@ -7652,37 +7657,46 @@ absl::Status Lowering::LowerCallback(mlir::Operation* op) {
   if (op->getAttr("indices_of_shape_operands"))
     return Decline("metaljax_callback with unrefined shape operands");
 
-  // The ABI carries VALUES, and an emulated element type's value lives in a
-  // wider storage dtype -- so a callback would see the storage where the
-  // Python engine hands the user `ml_dtypes`.  Declining is the honest answer
-  // (and no test in reach prints an f8).
-  auto plain = [&](mlir::Value v) -> absl::Status {
+  // The ABI carries VALUES, each with a code naming its type
+  // (runtime/host_callback.h).  An emulated element type (the f8/f6/f4 and
+  // sub-byte integer grids) crosses in its device STORAGE under its own
+  // LOGICAL code, and the embedder hands the user the ml_dtypes array, as
+  // XLA:CPU does.
+  auto code_of = [&](mlir::Value v) -> absl::StatusOr<int32_t> {
     RETURN_IF_ERROR(CheckValue(v));
-    std::optional<std::string> el = ElementName(v);
-    if (el.has_value() && EmulatedKindOfName(*el) >= 0)
-      return Decline(absl::StrCat("metaljax_callback on ", *el));
     if (IsToken(v)) return Decline("metaljax_callback on a token");
-    return absl::OkStatus();
+    auto t = mlir::cast<mlir::RankedTensorType>(v.getType());
+    std::optional<std::string> el = ElementName(v);
+    std::optional<mx::Dtype> storage = MxDtypeOf(t.getElementType());
+    const int32_t code = (el.has_value() && storage.has_value())
+                             ? HostDtypeCode(*el, *storage)
+                             : -1;
+    if (code < 0)
+      return Decline(absl::StrCat("metaljax_callback on ",
+                                  el.value_or("an unnamed element type")));
+    return code;
   };
 
   std::vector<CallbackSpec> results;
   for (mlir::Value r : op->getResults()) {
-    RETURN_IF_ERROR(plain(r));
+    ASSIGN_OR_RETURN(int32_t code, code_of(r));
     ASSIGN_OR_RETURN(std::vector<int64_t> dims, Dims(r));
     auto t = mlir::cast<mlir::RankedTensorType>(r.getType());
-    results.push_back(
-        CallbackSpec{std::move(dims), *MxDtypeOf(t.getElementType())});
+    results.push_back(CallbackSpec{std::move(dims),
+                                   *MxDtypeOf(t.getElementType()), code});
   }
   std::vector<int> ins;
+  std::vector<int32_t> in_codes;
   for (mlir::Value v : op->getOperands()) {
-    RETURN_IF_ERROR(plain(v));
+    ASSIGN_OR_RETURN(int32_t code, code_of(v));
     ASSIGN_OR_RETURN(int s, Slot(v));
     ins.push_back(s);
+    in_codes.push_back(code);
   }
 
   HostFn fn;
   try {
-    fn = MakeHostCallback(index, std::move(results));
+    fn = MakeHostCallback(index, std::move(in_codes), std::move(results));
   } catch (const std::exception& e) {
     return Decline(e.what());
   }

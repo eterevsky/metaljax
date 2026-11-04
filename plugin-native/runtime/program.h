@@ -67,6 +67,7 @@
 #define METALJAX_PROGRAM_H_
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -76,6 +77,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -391,6 +393,31 @@ extern Stats g_stats;
 
 bool is_resource_limit(const std::exception& e);
 
+// A host CALLBACK's failure (host_callback.cc): the embedder's handler raised,
+// and the message is `kHostCallbackFailed` followed by the embedder's text --
+// for jax, a whole Python traceback, source lines and chained causes
+// included, which may say anything at all ("Resource limit" in a comment, a
+// nested program's "metaljax out of memory").  So it is told apart FIRST, by
+// that prefix (no RTTI here; `is_resource_limit` and `is_oom` set the
+// precedent), and is never a resource limit nor a governor refusal whatever
+// it contains: XLA:CPU reports a failing callback as INTERNAL, and a retry
+// would run the user's Python again.
+extern const char kHostCallbackFailed[];
+bool is_host_callback_error(const std::exception& e);
+
+// How many host CALLBACKS this thread has entered (the embedder's trampoline,
+// host_callback.cc), counted BEFORE the call so that one that raised counts.
+// Every recovery that would run part of a program again -- `run_recovering`'s
+// rerun, a while body's retry (control.cc `BodyRunner`), a failed chunk's
+// single-step redo -- reads it before the attempt and does not retry once it
+// has moved: the callback's effects (a print, an io_callback's write, any side
+// effect of the user's Python) have already happened, and a rerun would
+// repeat them.  XLA:CPU never runs a program twice; settle_msl's `has_host`
+// rule is the same answer for a failed kernel.  A host LAPACK call is a
+// kHostCall too, but pure, and is not counted -- its programs keep their
+// retries.
+int64_t host_callbacks_entered();
+
 // Monotonic nanoseconds (steady_clock), for the METALJAX_TIMING counters.
 int64_t timing_now_ns();
 
@@ -421,6 +448,44 @@ mx::metal::DispatchStats DispatchSnapshotSettled();
 // cycles to break.
 extern std::function<void()> g_gc_hook;
 void gc_collect();                              // host.cc: runs the hook
+
+// The embedder's SUBMISSION lock, given up for the stretches of a run that
+// wait on something other than MLX (the plugin's `SubmissionLock`,
+// metal/metal_stream.h, serializes every MLX evaluation in the process).
+// Two such waits exist, and holding the lock across either is a deadlock:
+//   * a host callback (host_callback.cc): the embedder's handler takes the
+//     GIL, and a thread that holds the GIL -- jaxlib converting a device
+//     array to numpy holds it across the PJRT call -- may be waiting on the
+//     submission lock (lock-order GIL -> submission vs submission -> GIL);
+//   * `Program::run` waiting for ANOTHER thread's run of the same program,
+//     which may be inside such a callback and need the lock back to finish.
+// `release` gives up every level the calling thread holds and returns how
+// many (0: it held none, or the lock is off); `reacquire` takes that many
+// back.  Installed once, before any program runs; unset in an embedder with
+// no such lock, where yielding is a no-op.  Nothing in a yielded stretch may
+// evaluate MLX on this thread except through an entry point that takes the
+// lock itself.
+struct SubmissionYieldHooks {
+  int (*release)() = nullptr;
+  void (*reacquire)(int) = nullptr;
+};
+extern SubmissionYieldHooks g_submission_yield;
+
+class SubmissionYield {
+ public:
+  SubmissionYield()
+      : held_(g_submission_yield.release != nullptr
+                  ? g_submission_yield.release()
+                  : 0) {}
+  ~SubmissionYield() {
+    if (held_ > 0) g_submission_yield.reacquire(held_);
+  }
+  SubmissionYield(const SubmissionYield&) = delete;
+  SubmissionYield& operator=(const SubmissionYield&) = delete;
+
+ private:
+  int held_;
+};
 void trim_cache(int64_t bytes);   // bound MLX's pool without dumping it
 int64_t phys_footprint();         // this process's footprint, or -1
 
@@ -767,10 +832,13 @@ class Cursor {
 };
 
 // Plans this thread has traced into a compiled graph and never proven. The
-// list lives across the whole of one top-level Program::run, which settles
-// the call synchronously while it is non-empty; thread-local because a
-// trace happens on the calling thread and two threads may run different
-// executables at once.
+// list lives across the whole of one Program::run, which settles the call
+// synchronously while it is non-empty; thread-local because a trace happens
+// on the calling thread and two threads may run different executables at
+// once.  A run reached from inside another -- a host callback calling a
+// different program on the same thread -- starts an empty list of its own,
+// and the outer run gets its own back when the inner one returns or throws
+// (Program::run's `KeepPending`).
 extern thread_local std::vector<MslPlan*> t_msl_pending;
 
 // --------------------------------------------------------------------------
@@ -1001,6 +1069,12 @@ class Program {
   // for.
   bool reads_host() const;
 
+  // Whether anything in this program (or its regions) leaves the tape for a
+  // host call (a callback, or host LAPACK). Structure, not policy -- read off
+  // the tape, like reads_host. Public for METALJAX_VERIFY_COMPILE's second
+  // walk (metal_executable.cc), which must not run callbacks twice.
+  bool has_host() const;
+
   // The op-by-op walk. `in_trace` is threaded rather than stored: the same
   // Program is walked both ways (a counted loop unrolls its body into an
   // enclosing trace and replays it eagerly on the next call), and a stored
@@ -1086,10 +1160,6 @@ class Program {
   // engine underneath, that is what makes the ladder terminate (msl.cc).
   void disable_msl_deep();
 
-  // Whether anything in this program (or its regions) calls back into
-  // Python. Structure, not policy -- read off the tape, like reads_host.
-  bool has_host() const;
-
   // Drop every compiled graph here and in the regions (compile.cc).
   void drop_compiled_deep();
 
@@ -1158,7 +1228,18 @@ class Program {
   // waiter here holding the GIL would deadlock against the holder's recovery
   // paths, which reacquire it through `g_gc_hook`. bindings.cc does exactly
   // that.
+  //
+  // A waiter gives up the embedder's submission lock while it waits
+  // (`SubmissionYield`): the holder may be inside a host callback, which runs
+  // with that lock yielded and must take it back to finish.  `run_owner_`
+  // names the thread inside `run`, so that a callback re-entering the very
+  // program that called it -- the one wait that can never end -- is an error
+  // instead of a hang.  jax reaches it through an AOT `Compiled` object called
+  // from its own callback, which XLA:CPU runs re-entrantly (program.cc
+  // `run`: a documented divergence); a recursive jax.jit call compiles a
+  // second executable and never gets here.
   std::mutex lock_;
+  std::atomic<std::thread::id> run_owner_{};
 };
 
 // The registries a tape builder reads (config.cc, dtypes.cc): a name absent

@@ -541,7 +541,7 @@ MetalClient::BufferFromHostBuffer(
   }
 
   BindThread();
-  std::unique_lock<std::recursive_mutex> submission = SubmissionLock();
+  SubmissionGuard submission = SubmissionLock();
   mx::Shape shape;
   shape.reserve(dims.size());
   int64_t total = 1;

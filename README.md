@@ -158,9 +158,11 @@ libmlx_metaljax.dylib         ── our vendored, privately install-named
   process.
 - Registration happens through the `jax_plugins` namespace package
   (`src/jax_plugins/metal/`), at **priority −1**: CPU stays the default
-  backend unless you opt in via `JAX_PLATFORMS`. That module is also where
-  `jax.debug.print` / `pure_callback` callables live: the plugin calls back
-  into them through one C function pointer.
+  backend unless you opt in via `JAX_PLATFORMS`. That module also bridges
+  jax's host callbacks (`jax.debug.print`, `pure_callback`, `io_callback`):
+  it emits them through jax's own lowering rules, the executables own the
+  callables (as on CPU), and the plugin calls back through one C function
+  pointer.
 - Python appears nowhere on the execute path.
 - Before the first program runs, the plugin lowers what it can into fused
   forms: quantized matmuls, mixture-of-expert dispatches, softmax
@@ -276,11 +278,24 @@ individually examined and classified with evidence
 parity campaign and approved as-is; each carries evidence in
 `notes/jax-test-suite-2026-07.md`):
 
-- *Ordered-effect residue*: `buffer_callback` and `emit_python_callback`
-  are rejected by jax-side platform allowlists (`callback.py`,
-  `buffer_callback.py` hard-code cpu/cuda/rocm/tpu) — not reachable from
-  a plugin; verified passing on CPU because cpu is inside those
-  hard-coded lists. Ordered `debug.print`/`io_callback` work.
+- *Ordered-effect residue*: `buffer_callback` is rejected by a jax-side
+  platform allowlist (`buffer_callback.py` hard-codes cpu/cuda/rocm/oneapi)
+  and hands the callback XLA-runtime buffer objects a plugin cannot make —
+  not reachable from a plugin. (`emit_python_callback`, jax's other
+  allowlisted entry point, is answered for metal by the loader since 0.12.0,
+  so `pure_callback`/`io_callback`/`debug.*`/checkify run jax's own
+  lowering rules and hand the callback what CPU does: CPU `jax.Array`s,
+  an empty mesh, jax's result checks. That needs the CPU backend listed,
+  e.g. `JAX_PLATFORMS=metal,cpu`; with metal alone `pure_callback`,
+  `io_callback` and `debug.*` raise jax's own "failed to find a local CPU
+  device" error, as on any accelerator (checkify's runtime check needs no
+  CPU device and runs). Divergences: an AOT `Compiled` object called from
+  its own callback runs re-entrantly on CPU and raises on metal. And, from
+  jax's cache key rather than the plugin: a jit calling itself from its own
+  callback computes when the outer call runs under `default_device(metal)`
+  (the inner call, under the callback's `default_device(cpu)`, is a second
+  executable, as on any accelerator), while with the outer call under
+  `default_device(cpu)` jax raises "Recursively calling jit".)
 - *`testSincInfinities`, FD-reference gradient corners*: fail on the
   CPU backend too, or the test's finite-difference reference is
   numerically meaningless in f32 (documented with numbers).
@@ -312,8 +327,10 @@ single-device `pmap`/`shard_map` with the full collective set;
 `rbg`/`unsafe_rbg` PRNG implementations work); int4/uint4 and all
 float8 dtypes (emulated: exact values in wider storage, grid-quantized
 converts, 4-bit wraparound); host callbacks (`jax.debug.print`,
-`pure_callback`, `io_callback`); shape-polymorphic `jax.export` of all
-of the above; `popcnt`/`count_leading_zeros`; sparse (BCOO/BCSR)
+`pure_callback`, `io_callback`, checkify — the callback sees what it sees
+on CPU, CPU `jax.Array`s it may keep); shape-polymorphic `jax.export` of
+all of the above except the callbacks (which `jax.export` refuses on
+every backend); `popcnt`/`count_leading_zeros`; sparse (BCOO/BCSR)
 workloads.
 
 Unsupported constructs fail loudly at compile time with the op named —
@@ -328,8 +345,15 @@ Add `metaljax` to your dependencies (it declares `jax` itself):
 dependencies = ["metaljax"]
 ```
 
-and set `JAX_PLATFORMS=metal` (or
-`jax.config.update("jax_platforms", "metal")` before first use).
+and set `JAX_PLATFORMS=metal,cpu` (or
+`jax.config.update("jax_platforms", "metal,cpu")` before first use):
+metal is the default device, and host callbacks have the CPU device jax
+places their arguments on. `JAX_PLATFORMS=metal` alone works for
+everything else, but there host callbacks (`jax.debug.print`,
+`jax.debug.callback`, `pure_callback`, `io_callback`) raise jax's own
+"failed to find a local CPU device" error, as they do on any accelerator
+listed without cpu. (checkify's runtime errors place nothing on a device,
+so they work either way.)
 
 To develop against a local checkout instead, use a path source:
 
@@ -349,7 +373,7 @@ category in [`notes/env-flags.md`](notes/env-flags.md).
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `JAX_PLATFORMS` | *(unset)* | Set to `metal` (or `metal,cpu`) to select the backend; unset keeps CPU default. |
+| `JAX_PLATFORMS` | *(unset)* | Set to `metal,cpu` (or `metal`) to select the backend; unset keeps CPU default. Host callbacks need `cpu` listed. |
 | `METALJAX_PLUGIN_PATH` | *(auto)* | Override the path to `libmetal_pjrt_native.dylib` — how a measurement pins one specific build. |
 | `METALJAX_MATMUL_PRECISION` | `high` | Which MLX kernels the M5's GEMM / attention / quantized matmul may use. `high`: f32 stays off the neural accelerators (exact, ~1e-6 vs f64) while bf16/f16 and quantized matmuls use them. `highest`: the pre-accelerator arch pin, no accelerator kernels for any dtype. `default`: MLX's own default (accelerator f32, ~8e-4). |
 | `METALJAX_F64` | `error` | Metal has no float64. Default: f64 values pass **through** the device (stored as f32, bit-identical to CPU), but any op that **computes** in f64 fails at compile time naming the op. `downcast`: emulate all f64 in f32 (one warning) — the opt-in for e.g. optax AdamW's `beta**step` under `jax_enable_x64`. |

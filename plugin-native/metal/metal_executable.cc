@@ -162,7 +162,7 @@ MetalLoadedExecutable::MetalLoadedExecutable(
   devices_.push_back(device);
 }
 
-const std::shared_ptr<const LoweredProgram>& MetalLoadedExecutable::Tape(
+std::shared_ptr<const LoweredProgram> MetalLoadedExecutable::Tape(
     const std::vector<mx::array>& inputs) const {
   std::lock_guard<std::mutex> lock(fuse_mu_);
   if (fused_ != nullptr) {
@@ -311,7 +311,7 @@ MetalLoadedExecutable::RunOnce(
   }
   const int64_t t_entry = kTiming ? timing_now_ns() : 0;
   BindThread();
-  std::unique_lock<std::recursive_mutex> submission = SubmissionLock();
+  SubmissionGuard submission = SubmissionLock();
   const int64_t t_lock = kTiming ? timing_now_ns() : 0;
 
   // The governor's look at the machine before a program is entered (the
@@ -375,7 +375,11 @@ MetalLoadedExecutable::RunOnce(
   // Which tape runs, and the packed weights it takes after the caller's own
   // arguments (P17).  The packs are INPUTS rather than constants: mx::compile
   // bakes a captured constant by value, and a repack would then never be seen.
-  const std::shared_ptr<const LoweredProgram>& tape = Tape(inputs);
+  // A COPY of the pointer, not a reference to the member: a host callback in
+  // this run yields the submission lock (runtime/host_callback.cc), and
+  // another thread's `Tape` may retire `fused_` meanwhile -- the run in
+  // progress must keep the tape it started on alive.
+  const std::shared_ptr<const LoweredProgram> tape = Tape(inputs);
   for (const mx::array& pack : tape->packs) inputs.push_back(pack);
   const int64_t t_tape = kTiming ? timing_now_ns() : 0;
   int64_t t_run = 0, t_eval = 0, t_contig = 0;
@@ -453,7 +457,12 @@ MetalLoadedExecutable::RunOnce(
     // construction -- so the diagnostic that finds it lives here, next to the
     // one call that has both paths in reach.  Off by default and never taken
     // by a normal run; the sparse `spdot_general` pair was found with it.
-    if (kVerifyCompile) {
+    // Never for a program with host calls: the second walk would run its
+    // callbacks again (program.h `host_callbacks_entered`).  That skips the
+    // host-LAPACK programs too, which are pure and could be walked twice:
+    // `has_host` does not tell the two kinds of host entry apart, and a
+    // debug flag losing coverage of them is the cheaper side of that trade.
+    if (kVerifyCompile && !tape->program->has_host()) {
       std::vector<mx::array> eager = tape->program->interpret(kept, false);
       mx::eval(eager);
       for (size_t j = 0; j < outs.size() && j < eager.size(); j++) {
