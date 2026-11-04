@@ -20,6 +20,29 @@ cc_library(
     deps = ["@com_google_absl//absl/strings:string_view"],
 )
 
+# How a stablehlo.compare orders its operands (metal_compare.h): shared by
+# every reader of a compare -- the lowering's and msl_scan's.
+cc_library(
+    name = "metal_compare",
+    hdrs = ["metal_compare.h"],
+    deps = [
+        "@llvm-project//mlir:IR",
+        "@stablehlo//:stablehlo_ops",
+    ],
+)
+
+# Reading IR through the identity aliases the lowering binds to their
+# operands' slots (metal_alias.h): jax 0.12 wraps values in
+# sdy.sharding_constraint under an explicit mesh.
+cc_library(
+    name = "metal_alias",
+    hdrs = ["metal_alias.h"],
+    deps = [
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:IR",
+    ],
+)
+
 cc_library(
     name = "metal_stream",
     srcs = ["metal_stream.cc"],
@@ -95,6 +118,7 @@ cc_library(
     ],
     hdrs = ["metal_recognize.h"],
     deps = [
+        ":metal_compare",
         ":metal_dtypes",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
@@ -122,6 +146,8 @@ cc_library(
     ],
     hdrs = ["metal_msl.h"],
     deps = [
+        ":metal_alias",
+        ":metal_compare",
         ":metal_dtypes",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/strings",
@@ -144,6 +170,8 @@ cc_library(
     hdrs = ["metal_lowering.h"],
     local_defines = _UNQUALIFIED_STATUS_MACROS,
     deps = [
+        ":metal_alias",
+        ":metal_compare",
         ":metal_dtypes",
         ":metal_msl",
         ":metal_names",

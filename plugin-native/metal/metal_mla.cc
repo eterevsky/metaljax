@@ -77,6 +77,7 @@ Licensed under the Apache License, Version 2.0.
 
 #include "absl/strings/str_cat.h"
 #include "llvm/ADT/DenseSet.h"
+#include "metal/metal_compare.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "stablehlo/dialect/StablehloOps.h"
@@ -625,6 +626,10 @@ class Matcher {
     if (!ge ||
         ge.getComparisonDirection() != mlir::stablehlo::ComparisonDirection::GE)
       Bail("the mask gate is not a GE compare");
+    // The gate is checked against splat values below as an IEEE >=; a
+    // TOTALORDER GE orders -0 below +0 (metal_compare.h).
+    if (CompareOrderOf(ge) != CompareOrder::kPlain)
+      Bail("the mask gate is not an IEEE compare");
     ops.push_back(ge);
     std::optional<double> thresh = SplatOrBroadcastFloat(ge.getRhs(), &ops);
     if (!thresh.has_value()) Bail("the mask threshold is not a splat");

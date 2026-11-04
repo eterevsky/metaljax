@@ -39,6 +39,8 @@ Licensed under the Apache License, Version 2.0.
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/raw_ostream.h"
+#include "metal/metal_alias.h"
+#include "metal/metal_compare.h"
 #include "metal/metal_dtypes.h"
 #include "metal/metal_msl.h"
 #include "metal/metal_names.h"
@@ -72,6 +74,17 @@ absl::Status Decline(absl::string_view what) {
 absl::string_view View(llvm::StringRef s) {
   return absl::string_view(s.data(), s.size());
 }
+
+// Compare types (metal_compare.h).  `CompareOrderOf` is an allowlist: the
+// lowering runs the plain order (IEEE on floats) and, in `LowerCompare` and
+// the sort arms, TOTALORDER's integer keys; StableHLO 1.22's WEAKORDER (VHLO
+// 1.22.0, XLA d8679698: NaN == NaN above +inf, -0 == +0), and any type newer
+// than that header, is `kUnsupported`.  Declined, not implemented: Oleg's call
+// for the jax 0.12 move (jax never emits it).  `LowerModule` declines such a
+// compare anywhere in the module up front, so no reader -- including a future
+// recognizer that forgets to ask -- can run one as IEEE.  The arms below that
+// read a compare's DIRECTION without lowering it still ask for the order they
+// implement, because TOTALORDER is legal and they do not all implement it.
 
 const absl::flat_hash_map<std::string, int>& OpcodeTable() {
   static const auto* table = [] {
@@ -642,28 +655,26 @@ std::vector<mlir::Operation*> Cone(mlir::Value root, mlir::Block& block) {
   return out;
 }
 
-// The vocabulary of the two lexicographic comparators (`LowerSort`'s select
-// trees): a boolean decision tree over compares of the key pairs, plus the
-// float canonicalization and the complex part reads its compares are fed.
-//
-// ops/sort.py checked none of this -- it read the tree's argument
-// DEPENDENCIES and trusted the shape, because jax emits exactly two.  The
-// check exists because the arm's whole execution is inferred rather than
-// evaluated: an ascending lexicographic sort is what a tree of LT/EQ/NE
-// decisions means, and a tree holding a GT would be silently mis-ordered
-// rather than declined.  Anything outside the vocabulary is a decline, which
-// is loud.
+// The vocabulary of a lexicographic comparator tree (`LowerSort`'s select
+// trees): compares, the boolean ops that combine them, the selects and
+// constants of the float canonicalization, the complex part reads, and
+// identity aliases.  Checked over the tree's cone BEFORE the structural match
+// below (`MatchLexTree`), so that a tree which is plainly not a lexicographic
+// LT declines NAMING what it holds -- a GT decision, an arithmetic op --
+// rather than with a structural message.
 absl::Status SortTreeOpStatus(mlir::Operation* op) {
   const absl::string_view name = View(op->getName().getStringRef());
   if (auto cmp = mlir::dyn_cast<mlir::stablehlo::CompareOp>(op)) {
+    if (CompareOrderOf(cmp) == CompareOrder::kUnsupported)
+      return absl::InvalidArgumentError(
+          absl::StrCat("sort: ", CompareTypeSpelling(cmp)));
     const auto d = cmp.getComparisonDirection();
     if (d == mlir::stablehlo::ComparisonDirection::LT ||
         d == mlir::stablehlo::ComparisonDirection::EQ ||
         d == mlir::stablehlo::ComparisonDirection::NE)
       return absl::OkStatus();
-    // The ascending reading is the whole inference: a tree holding a GT (or
-    // a GE, or an LE) decides the other way somewhere, and running it as an
-    // ascending lexicographic sort would be silently wrong.
+    // A tree holding a GT (or a GE, or an LE) decides the other way
+    // somewhere: never an ascending lexicographic sort.
     return absl::InvalidArgumentError(absl::StrCat(
         "sort: comparator tree compares ",
         mlir::stablehlo::stringifyComparisonDirection(d).str()));
@@ -671,10 +682,323 @@ absl::Status SortTreeOpStatus(mlir::Operation* op) {
   if (name == "stablehlo.select" || name == "stablehlo.and" ||
       name == "stablehlo.or" || name == "stablehlo.not" ||
       name == "stablehlo.xor" || name == "stablehlo.real" ||
-      name == "stablehlo.imag" || name == "stablehlo.constant")
+      name == "stablehlo.imag" || name == "stablehlo.constant" ||
+      IsIdentityAlias(op))
     return absl::OkStatus();
   return absl::InvalidArgumentError(
       absl::StrCat("sort: comparator tree holds ", name));
+}
+
+// The one-element constant `v` is (aliases looked through), or null.
+mlir::DenseElementsAttr SplatAttr(mlir::Value v) {
+  auto c = mlir::dyn_cast_or_null<mlir::stablehlo::ConstantOp>(
+      PeelAliases(v).getDefiningOp());
+  if (!c) return nullptr;
+  auto a = mlir::dyn_cast<mlir::DenseElementsAttr>(c.getValue());
+  return a && a.getNumElements() == 1 ? a : nullptr;
+}
+
+// `init` is the identity of a max (`is_max`) or min reduction over `el`, the
+// value jax's argmax/argmin and max-pool lowerings start from: -inf (+inf),
+// the lowest (highest) finite value on a float grid without infinities, the
+// type's minimum (maximum) on integers.  Bitwise, so -0 is not +0.
+bool IsOrderIdentity(mlir::Value init, mlir::Type el, bool is_max) {
+  mlir::DenseElementsAttr a = SplatAttr(init);
+  if (!a) return false;
+  if (auto ft = mlir::dyn_cast<mlir::FloatType>(el)) {
+    const llvm::fltSemantics& sem = ft.getFloatSemantics();
+    // An unsigned grid (f8E8M0FNU) has no negative value to compare
+    // against, and APFloat must not be asked for one.
+    if (!llvm::APFloat::semanticsHasSignedRepr(sem)) return false;
+    const llvm::APFloat want =
+        llvm::APFloat::semanticsHasInf(sem)
+            ? llvm::APFloat::getInf(sem, /*Negative=*/is_max)
+            : llvm::APFloat::getLargest(sem, /*Negative=*/is_max);
+    return (*a.getValues<llvm::APFloat>().begin()).bitwiseIsEqual(want);
+  }
+  if (auto nt = mlir::dyn_cast<mlir::IntegerType>(el)) {
+    const unsigned w = nt.getWidth();
+    const llvm::APInt want =
+        nt.isUnsigned() ? (is_max ? llvm::APInt::getMinValue(w)
+                                  : llvm::APInt::getMaxValue(w))
+                        : (is_max ? llvm::APInt::getSignedMinValue(w)
+                                  : llvm::APInt::getSignedMaxValue(w));
+    return *a.getValues<llvm::APInt>().begin() == want;
+  }
+  return false;   // complex: not an ordered reduction
+}
+
+// jax's lexicographic comparator (`LowerSort`'s select trees): `lax.py`
+// `_sort_lt_comparator` over `_operands_to_keys`, which is
+//
+//   p = lt(x_last, y_last);  for each earlier key k:  p = or(lt(x_k, y_k),
+//                                                         and(eq(x_k, y_k), p))
+//
+// over the SUB-keys of the first `num_keys` operands -- an integer or bool
+// operand is its own sub-key, a float operand one canonicalized sub-key, a
+// complex operand two (its real part, then its imaginary part, each
+// canonicalized) -- where jax's float canonicalization
+// (`_canonicalize_float_for_sort`) is
+//
+//   select(ne(x, x), NaN, select(eq(x, 0), 0, x))       (FLOAT compares)
+//
+// and the decisions are TOTALORDER `lt_to_p`/`eq_to_p`.  ops/sort.py checked
+// none of this -- it read the tree's argument DEPENDENCIES and trusted the
+// shape, because jax emits exactly this -- but the arm never evaluates the
+// tree: `kLexSort` runs successive stable argsorts on keys `sort_key` builds,
+// so the tree must BE a lexicographic LT over the leading operands, checked
+// op for op, and its compares decide which key each sub-key gets:
+//
+//   * canonicalized and TOTALORDER: -0 == +0, one NaN above +inf -- kind 4
+//     (kind 3 for a complex key), what jax emits;
+//   * the raw argument under TOTALORDER (hand-written): -0 < +0 and NaN signs
+//     apart -- kind 1, raw totalOrder.  A complex key has no raw-totalOrder
+//     kind, so a raw TOTALORDER complex tree declines;
+//   * an IEEE (FLOAT / NOTYPE) decision: -0 == +0, NaN unordered -- the
+//     canonicalizing kind, as for a bare FLOAT comparator.
+//
+// A tree that compares GT somewhere, ORs its keys, decides on a transformed
+// key (an abs, a clamp) or on a non-leading operand is not this sort and
+// declines, loudly.  Identity aliases are looked through: under an explicit
+// mesh jax wraps every scalar of the comparator in `sdy.sharding_constraint`.
+struct LexKey {
+  bool canon = false;           // read through jax's canonicalization
+  CompareOrder order = CompareOrder::kPlain;
+};
+
+// One side of a decision: which comparator argument it reads, which part of
+// it (0 the value, 1 the real part, 2 the imaginary part), and whether through
+// jax's canonicalization.
+struct LexSide {
+  int64_t arg = -1;
+  int part = 0;
+  bool canon = false;
+  bool operator==(const LexSide& o) const {
+    return arg == o.arg && part == o.part && canon == o.canon;
+  }
+  bool operator!=(const LexSide& o) const { return !(*this == o); }
+};
+
+std::optional<llvm::APFloat> SplatFloat(mlir::Value v) {
+  mlir::DenseElementsAttr a = SplatAttr(v);
+  if (!a || !mlir::isa<mlir::FloatType>(a.getElementType()))
+    return std::nullopt;
+  return *a.getValues<llvm::APFloat>().begin();
+}
+
+std::optional<LexSide> ReadLexSide(mlir::Value v, mlir::Block& block) {
+  // The argument, or a part of it, read raw.
+  auto raw = [&](mlir::Value u) -> std::optional<LexSide> {
+    u = PeelAliases(u);
+    if (auto a = mlir::dyn_cast<mlir::BlockArgument>(u)) {
+      if (a.getOwner() != &block) return std::nullopt;
+      return LexSide{static_cast<int64_t>(a.getArgNumber()), 0, false};
+    }
+    mlir::Operation* d = u.getDefiningOp();
+    if (d == nullptr || d->getBlock() != &block || d->getNumOperands() != 1)
+      return std::nullopt;
+    const llvm::StringRef n = d->getName().getStringRef();
+    const int part = n == "stablehlo.real" ? 1 : n == "stablehlo.imag" ? 2 : 0;
+    if (part == 0) return std::nullopt;
+    auto a = mlir::dyn_cast<mlir::BlockArgument>(PeelAliases(d->getOperand(0)));
+    if (!a || a.getOwner() != &block) return std::nullopt;
+    return LexSide{static_cast<int64_t>(a.getArgNumber()), part, false};
+  };
+  if (std::optional<LexSide> r = raw(v)) return r;
+
+  // jax's canonicalization of a raw side `s`: the outer select replaces NaNs,
+  // the inner one zeros.
+  auto select_of = [&](mlir::Value u) -> mlir::Operation* {
+    mlir::Operation* d = PeelAliases(u).getDefiningOp();
+    if (d == nullptr || d->getBlock() != &block ||
+        d->getName().getStringRef() != "stablehlo.select" ||
+        d->getNumOperands() != 3)
+      return nullptr;
+    return d;
+  };
+  // `p` is `compare dir, a, b` in the plain order, `b` read by `other`.
+  auto plain_cmp = [&](mlir::Value p, mlir::stablehlo::ComparisonDirection dir)
+      -> mlir::stablehlo::CompareOp {
+    auto c = mlir::dyn_cast_or_null<mlir::stablehlo::CompareOp>(
+        PeelAliases(p).getDefiningOp());
+    if (!c || c->getBlock() != &block || c.getComparisonDirection() != dir ||
+        CompareOrderOf(c) != CompareOrder::kPlain)
+      return nullptr;
+    return c;
+  };
+  mlir::Operation* outer = select_of(v);
+  if (outer == nullptr) return std::nullopt;
+  mlir::Operation* inner = select_of(outer->getOperand(2));
+  if (inner == nullptr) return std::nullopt;
+  std::optional<LexSide> s = raw(inner->getOperand(2));
+  if (!s.has_value()) return std::nullopt;
+  auto ft = mlir::dyn_cast<mlir::FloatType>(
+      mlir::cast<mlir::ShapedType>(PeelAliases(inner->getOperand(2)).getType())
+          .getElementType());
+  if (!ft) return std::nullopt;
+  const llvm::fltSemantics& sem = ft.getFloatSemantics();
+  // Whether the grid has a -0 (and so a sign a NaN can carry): IEEE types and
+  // the FN ones do, the FNUZ ones and the unsigned f8E8M0FNU do not.
+  const bool signed_zero = llvm::APFloat::semanticsHasSignedRepr(sem) &&
+                           llvm::APFloat::semanticsHasZero(sem) &&
+                           llvm::APFloat::getZero(sem, true).isNegative();
+  // The NaN step: select(ne(s, s), NaN, inner).  A grid without NaNs never
+  // takes it (f4E2M1FN, where jax's NaN constant rounds to -0).  A NaN
+  // replacement must sit where kind 4 puts NaNs, above +inf: not a -NaN.
+  {
+    auto ne = plain_cmp(outer->getOperand(0),
+                        mlir::stablehlo::ComparisonDirection::NE);
+    if (!ne || raw(ne.getLhs()) != s || raw(ne.getRhs()) != s)
+      return std::nullopt;
+    if (llvm::APFloat::semanticsHasNaN(sem)) {
+      std::optional<llvm::APFloat> c = SplatFloat(outer->getOperand(1));
+      if (!c.has_value() || !c->isNaN() || (signed_zero && c->isNegative()))
+        return std::nullopt;
+    }
+  }
+  // The zero step: select(eq(s, z1), z2, s) -- every zero to one zero.  A
+  // NaN z1 never fires, which is right only on a grid WITHOUT a zero
+  // (f8E8M0FNU: jax's 0 rounds to its NaN, and there is nothing to merge);
+  // on any other grid a NaN z1 leaves -0 below +0 under TOTALORDER, which
+  // kind 4 would merge, so it is no canonicalization.  On a grid without -0
+  // an identity step (z1 == z2) loses nothing.
+  {
+    auto eq = plain_cmp(inner->getOperand(0),
+                        mlir::stablehlo::ComparisonDirection::EQ);
+    if (!eq) return std::nullopt;
+    mlir::Value zv;
+    if (raw(eq.getLhs()) == s) zv = eq.getRhs();
+    else if (raw(eq.getRhs()) == s) zv = eq.getLhs();
+    else return std::nullopt;
+    std::optional<llvm::APFloat> z1 = SplatFloat(zv);
+    std::optional<llvm::APFloat> z2 = SplatFloat(inner->getOperand(1));
+    if (!z1.has_value() || !z2.has_value()) return std::nullopt;
+    const bool ok =
+        (z1->isZero() && z2->isZero()) ||
+        (z1->isNaN() && !llvm::APFloat::semanticsHasZero(sem)) ||
+        (!signed_zero && z1->bitwiseIsEqual(*z2));
+    if (!ok) return std::nullopt;
+  }
+  s->canon = true;
+  return s;
+}
+
+absl::StatusOr<std::vector<LexKey>> MatchLexTree(mlir::Operation* sort,
+                                                 mlir::Block& block,
+                                                 mlir::Value root) {
+  using Dir = mlir::stablehlo::ComparisonDirection;
+  auto decline = [](absl::string_view why) {
+    return absl::InvalidArgumentError(absl::StrCat("sort: ", why));
+  };
+  auto cmp_of = [&](mlir::Value v) -> mlir::stablehlo::CompareOp {
+    auto c = mlir::dyn_cast_or_null<mlir::stablehlo::CompareOp>(
+        PeelAliases(v).getDefiningOp());
+    return c && c->getBlock() == &block ? c : nullptr;
+  };
+  auto op_of = [&](mlir::Value v, llvm::StringRef name) -> mlir::Operation* {
+    mlir::Operation* d = PeelAliases(v).getDefiningOp();
+    if (d == nullptr || d->getBlock() != &block ||
+        d->getName().getStringRef() != name || d->getNumOperands() != 2)
+      return nullptr;
+    return d;
+  };
+  // The decision levels, top (key 0) first: (lt, eq), eq null at the last.
+  std::vector<std::pair<mlir::stablehlo::CompareOp, mlir::stablehlo::CompareOp>>
+      levels;
+  mlir::Value node = root;
+  for (int guard = 0; guard < 4096; guard++) {
+    if (auto c = cmp_of(node)) {
+      if (c.getComparisonDirection() != Dir::LT)
+        return decline(absl::StrCat(
+            "comparator tree decides with ",
+            mlir::stablehlo::stringifyComparisonDirection(
+                c.getComparisonDirection()).str()));
+      levels.push_back({c, nullptr});
+      break;
+    }
+    mlir::Operation* o = op_of(node, "stablehlo.or");
+    if (o == nullptr)
+      return decline("comparator tree is not a lexicographic LT");
+    mlir::stablehlo::CompareOp lt;
+    mlir::Operation* a = nullptr;
+    for (int k = 0; k < 2 && !lt; k++) {
+      auto c = cmp_of(o->getOperand(k));
+      mlir::Operation* other = op_of(o->getOperand(1 - k), "stablehlo.and");
+      if (c && c.getComparisonDirection() == Dir::LT && other != nullptr) {
+        lt = c;
+        a = other;
+      }
+    }
+    if (!lt) return decline("comparator tree is not a lexicographic LT");
+    mlir::stablehlo::CompareOp eq;
+    for (int k = 0; k < 2 && !eq; k++) {
+      auto c = cmp_of(a->getOperand(k));
+      auto rest = cmp_of(a->getOperand(1 - k));
+      if (c && c.getComparisonDirection() == Dir::EQ &&
+          !(rest && rest.getComparisonDirection() == Dir::EQ)) {
+        eq = c;
+        node = a->getOperand(1 - k);
+      }
+    }
+    if (!eq) return decline("comparator tree is not a lexicographic LT");
+    levels.push_back({lt, eq});
+  }
+
+  // Map the levels onto the leading operands' sub-keys.
+  std::vector<LexKey> keys;
+  size_t lvl = 0;
+  const unsigned nargs = block.getNumArguments();
+  while (lvl < levels.size()) {
+    const int64_t j = static_cast<int64_t>(keys.size());
+    if (2 * j + 1 >= static_cast<int64_t>(nargs) ||
+        j >= static_cast<int64_t>(sort->getNumOperands()))
+      return decline("comparator tree decides on more keys than operands");
+    const mlir::Type el =
+        mlir::cast<mlir::ShapedType>(sort->getOperand(j).getType())
+            .getElementType();
+    const bool is_complex = mlir::isa<mlir::ComplexType>(el);
+    const bool is_float = mlir::isa<mlir::FloatType>(el);
+    const int parts = is_complex ? 2 : 1;
+    if (lvl + parts > levels.size())
+      return decline("comparator tree reads part of a complex key");
+    LexKey key;
+    for (int p = 0; p < parts; p++) {
+      auto [lt, eq] = levels[lvl + p];
+      std::optional<LexSide> l = ReadLexSide(lt.getLhs(), block);
+      std::optional<LexSide> r = ReadLexSide(lt.getRhs(), block);
+      const int part = is_complex ? p + 1 : 0;
+      if (!l.has_value() || !r.has_value() || l->arg != 2 * j ||
+          r->arg != 2 * j + 1 || l->part != part || r->part != part ||
+          l->canon != r->canon || (l->canon && !(is_float || is_complex)))
+        return decline(absl::StrCat(
+            "comparator tree does not decide key ", j,
+            " on its own (canonicalized) argument pair"));
+      if (eq) {
+        std::optional<LexSide> el2 = ReadLexSide(eq.getLhs(), block);
+        std::optional<LexSide> er2 = ReadLexSide(eq.getRhs(), block);
+        if (!el2.has_value() || !er2.has_value() ||
+            !((*el2 == *l && *er2 == *r) || (*el2 == *r && *er2 == *l)))
+          return decline(absl::StrCat(
+              "comparator tree ties key ", j, " on another pair"));
+      }
+      const CompareOrder o_lt = CompareOrderOf(lt);
+      const CompareOrder o_eq = eq ? CompareOrderOf(eq) : o_lt;
+      if (o_lt == CompareOrder::kUnsupported)
+        return decline(CompareTypeSpelling(lt));
+      if (o_eq == CompareOrder::kUnsupported)
+        return decline(CompareTypeSpelling(eq));
+      if (o_lt != o_eq)
+        return decline(absl::StrCat("comparator tree mixes orders on key ", j));
+      if (p > 0 && (l->canon != key.canon || o_lt != key.order))
+        return decline(absl::StrCat(
+            "comparator tree reads the parts of key ", j, " differently"));
+      key.canon = l->canon;
+      key.order = o_lt;
+    }
+    keys.push_back(key);
+    lvl += static_cast<size_t>(parts);
+  }
+  return keys;
 }
 
 // ops/sort.py `_serialize`: the canonical form of a value's def DAG with the
@@ -683,6 +1007,9 @@ absl::Status SortTreeOpStatus(mlir::Operation* op) {
 // asymmetric comparator is not a sort by a key and must not be treated as one.
 void SerializeKey(mlir::Value v, mlir::BlockArgument key, mlir::Block& block,
                   std::string* out) {
+  // An identity alias computes nothing (jax wraps every comparator scalar in
+  // `sdy.sharding_constraint` under an explicit mesh): read through it.
+  v = PeelAliases(v);
   if (auto arg = mlir::dyn_cast<mlir::BlockArgument>(v)) {
     absl::StrAppend(out, arg == key ? "KEY" : "OTHER_ARG");
     return;
@@ -1186,10 +1513,15 @@ bool UsesPacks(const RewritePlan* plan, mlir::ModuleOp module,
   return false;
 }
 
-// ops/control.py `_splat_int`: the value of a rank-0 constant as an integer,
-// or nothing.  Python reaches it through `int(...)` on the decoded numpy
-// scalar, so a float constant truncates rather than declining -- and a NaN or
-// an infinity raises there, which is this function's `nullopt`.
+// ops/control.py `_splat_int`: the value of a rank-0 INTEGER constant, or
+// nothing.  Python reached this through `int(...)` on the decoded numpy
+// scalar, which TRUNCATES a float -- and so did this port, which made a
+// float-counter while loop (`i < 2.5`, or `i += 1.5`) look counted with a
+// truncated bound or a step of 1, and the counted path, which never evaluates
+// the cond, ran the wrong number of iterations.  Every reader is integer-typed
+// now (`AnalyzeCounted` takes integer counters only, so its bound, step and
+// start share an integer type; dynamic_slice and dynamic_update_slice starts
+// are integers by the verifier), so a float constant is simply not one.
 std::optional<int64_t> SplatInt(mlir::Operation* op) {
   if (op == nullptr) return std::nullopt;
   auto cst = mlir::dyn_cast<mlir::stablehlo::ConstantOp>(op);
@@ -1206,14 +1538,6 @@ std::optional<int64_t> SplatInt(mlir::Operation* op) {
       return static_cast<int64_t>(v.getZExtValue());
     return v.getSExtValue();
   }
-  if (mlir::isa<mlir::FloatType>(el)) {
-    llvm::APFloat v = *dense.getValues<llvm::APFloat>().begin();
-    if (!v.isFinite()) return std::nullopt;
-    bool lost = false;
-    v.convert(llvm::APFloat::IEEEdouble(), llvm::APFloat::rmNearestTiesToEven,
-              &lost);
-    return static_cast<int64_t>(v.convertToDouble());
-  }
   return std::nullopt;
 }
 
@@ -1221,7 +1545,8 @@ std::optional<int64_t> SplatInt(mlir::Operation* op) {
 std::optional<int64_t> StaticStart(mlir::Operation* op, int64_t k) {
   if (k < 0 || k >= static_cast<int64_t>(op->getNumOperands()))
     return std::nullopt;
-  return SplatInt(op->getOperand(static_cast<unsigned>(k)).getDefiningOp());
+  return SplatInt(PeelShardingAliases(op->getOperand(static_cast<unsigned>(k)))
+                      .getDefiningOp());
 }
 
 // ops/control.py `_cond_has_effects`: a cond region with host-visible side
@@ -1278,15 +1603,34 @@ std::optional<Counted> AnalyzeCounted(LowerContext& ctx, mlir::Operation* op) {
     if (CondHasEffects(ctx, cond)) break;
     mlir::Operation* ret = cond.getTerminator();
     if (ret == nullptr || ret->getNumOperands() < 1) break;
+    // Sharding annotations are looked through (metal_alias.h): under an
+    // explicit mesh jax wraps the counter, the bound, the increment and the
+    // returned counter in `sdy.sharding_constraint`, and a scan that is not
+    // counted loses its kernel and syncs the host every iteration.
     auto cmp = mlir::dyn_cast_or_null<mlir::stablehlo::CompareOp>(
-        ret->getOperand(0).getDefiningOp());
+        PeelShardingAliases(ret->getOperand(0)).getDefiningOp());
     if (!cmp ||
         cmp.getComparisonDirection() != mlir::stablehlo::ComparisonDirection::LT)
       break;
-    auto lhs = mlir::dyn_cast<mlir::BlockArgument>(cmp->getOperand(0));
+    auto lhs = mlir::dyn_cast<mlir::BlockArgument>(
+        PeelShardingAliases(cmp->getOperand(0)));
     if (!lhs || lhs.getOwner() != &cond) break;
+    // An INTEGER counter (rank 0, not a bool).  The counted path runs
+    // `item_int(bound) - item_int(start)` iterations and never evaluates the
+    // cond, which is that loop only when the counter's arithmetic is exact
+    // integer arithmetic.  A float counter is not -- a non-integral bound or
+    // start truncates, a carried or captured bound is not even visible here,
+    // and past 2^24 (f32; 2^11 f16, 2^8 bf16) `i + 1` stops moving -- so it
+    // takes the dynamic path, which evaluates the cond every iteration.  jax's
+    // scan and fori_loop counters are integers.
+    {
+      auto ct = mlir::dyn_cast<mlir::RankedTensorType>(lhs.getType());
+      auto el = ct ? mlir::dyn_cast<mlir::IntegerType>(ct.getElementType())
+                   : nullptr;
+      if (!ct || ct.getRank() != 0 || !el || el.getWidth() == 1) break;
+    }
     const int64_t k = lhs.getArgNumber();
-    mlir::Value rhs = cmp->getOperand(1);
+    mlir::Value rhs = PeelShardingAliases(cmp->getOperand(1));
     mlir::Block& body = op->getRegion(1).front();
     mlir::Operation* body_ret = body.getTerminator();
     if (body_ret == nullptr) break;
@@ -1295,7 +1639,8 @@ std::optional<Counted> AnalyzeCounted(LowerContext& ctx, mlir::Operation* op) {
     found.k = k;
     bool have_bound = false;
     if (mlir::Operation* def = rhs.getDefiningOp()) {
-      // Defined by an op: only a rank-0 integer constant is a bound.
+      // Defined by an op: only a rank-0 integer constant is a bound (the
+      // compare's operands share the counter's integer element type).
       std::optional<int64_t> n = SplatInt(def);
       if (n.has_value()) {
         found.kind = Counted::kStatic;
@@ -1308,7 +1653,8 @@ std::optional<Counted> AnalyzeCounted(LowerContext& ctx, mlir::Operation* op) {
         // the body forwards it unchanged.
         const unsigned j = ra.getArgNumber();
         if (j < body_ret->getNumOperands() && j < body.getNumArguments() &&
-            body_ret->getOperand(j) == body.getArgument(j)) {
+            PeelShardingAliases(body_ret->getOperand(j)) ==
+                body.getArgument(j)) {
           found.kind = Counted::kCarry;
           found.n = j;
           have_bound = true;
@@ -1327,15 +1673,16 @@ std::optional<Counted> AnalyzeCounted(LowerContext& ctx, mlir::Operation* op) {
         k >= static_cast<int64_t>(body_ret->getNumOperands()))
       break;
     mlir::Operation* add =
-        body_ret->getOperand(static_cast<unsigned>(k)).getDefiningOp();
+        PeelShardingAliases(body_ret->getOperand(static_cast<unsigned>(k)))
+            .getDefiningOp();
     if (add == nullptr || add->getName().getStringRef() != "stablehlo.add" ||
         add->getNumOperands() != 2)
       break;
     const mlir::Value barg = body.getArgument(static_cast<unsigned>(k));
     bool ok = false;
     for (int swap = 0; swap < 2; swap++) {
-      const mlir::Value x = add->getOperand(swap);
-      const mlir::Value y = add->getOperand(1 - swap);
+      const mlir::Value x = PeelShardingAliases(add->getOperand(swap));
+      const mlir::Value y = PeelShardingAliases(add->getOperand(1 - swap));
       if (x == barg && SplatInt(y.getDefiningOp()) == std::optional<int64_t>(1))
         ok = true;
     }
@@ -1467,8 +1814,13 @@ Combiner ScatterCombiner(mlir::Operation* op) {
   if (op->getNumRegions() != 1 || op->getRegion(0).getBlocks().size() != 1)
     return Combiner::kBad;
   mlir::Block& block = op->getRegion(0).front();
+  // The body's ops with its identity aliases left out, and every value read
+  // through them (metal_alias.h): under `jax.set_mesh` jax wraps a scatter
+  // body's arguments and result in `sdy.sharding_constraint`, and
+  // `x.at[i].add(u)` must still be the add method, not a computed body.
   std::vector<mlir::Operation*> body;
-  for (mlir::Operation& o : block) body.push_back(&o);
+  for (mlir::Operation& o : block)
+    if (!IsIdentityAlias(&o)) body.push_back(&o);
   const std::vector<mlir::Value> args(block.getArguments().begin(),
                                       block.getArguments().end());
   auto is_return = [](mlir::Operation* o) {
@@ -1478,11 +1830,13 @@ Combiner ScatterCombiner(mlir::Operation* op) {
     // `return %update`: an assignment.  Returning anything else (the OPERAND,
     // say) is a body this opcode cannot express.
     if (body[0]->getNumOperands() == 1 && args.size() == 2 &&
-        body[0]->getOperand(0) == args[1])
+        PeelAliases(body[0]->getOperand(0)) == args[1])
       return Combiner::kSet;
     return Combiner::kNonUpdate;
   }
-  if (body.size() == 2 && is_return(body[1])) {
+  if (body.size() == 2 && is_return(body[1]) &&
+      body[1]->getNumOperands() == 1 && body[0]->getNumResults() == 1 &&
+      PeelAliases(body[1]->getOperand(0)) == body[0]->getResult(0)) {
     const absl::string_view n = View(body[0]->getName().getStringRef());
     Combiner c = Combiner::kBad;
     if (n == "stablehlo.add") c = Combiner::kAdd;
@@ -1490,12 +1844,13 @@ Combiner ScatterCombiner(mlir::Operation* op) {
     else if (n == "stablehlo.maximum") c = Combiner::kMaximum;
     else if (n == "stablehlo.minimum") c = Combiner::kMinimum;
     else if (n == "stablehlo.subtract") c = Combiner::kSubtract;
-    // A genuine combiner takes BOTH block arguments: an f(operand)-style body
-    // (scatter_apply's) must not be mistaken for one, and subtract is
-    // order-sensitive where the rest are commutative.
+    // A genuine combiner takes BOTH block arguments and returns its result:
+    // an f(operand)-style body (scatter_apply's) must not be mistaken for
+    // one, and subtract is order-sensitive where the rest are commutative.
     if (c != Combiner::kBad && args.size() == 2 &&
         body[0]->getNumOperands() == 2) {
-      const mlir::Value x = body[0]->getOperand(0), y = body[0]->getOperand(1);
+      const mlir::Value x = PeelAliases(body[0]->getOperand(0));
+      const mlir::Value y = PeelAliases(body[0]->getOperand(1));
       if (c == Combiner::kSubtract) {
         if (x == args[0] && y == args[1]) return c;
       } else if ((x == args[0] && y == args[1]) ||
@@ -1504,10 +1859,12 @@ Combiner ScatterCombiner(mlir::Operation* op) {
       }
     }
   }
-  // Anything else built out of stablehlo/chlo ops is jax's scatter_apply.
-  for (mlir::Operation* o : body) {
-    const llvm::StringRef n = o->getName().getStringRef();
-    if (!n.starts_with("stablehlo.") && !n.starts_with("chlo."))
+  // Anything else built out of stablehlo/chlo ops (and aliases, which the
+  // computed-body lowering binds to their operands) is jax's scatter_apply.
+  for (mlir::Operation& o : block) {
+    const llvm::StringRef n = o.getName().getStringRef();
+    if (!n.starts_with("stablehlo.") && !n.starts_with("chlo.") &&
+        !IsIdentityAlias(&o))
       return Combiner::kBad;
   }
   return Combiner::kApply;
@@ -3539,6 +3896,9 @@ absl::StatusOr<std::vector<int64_t>> Lowering::LowerCompare(
     mlir::Operation* op) {
   auto cmp = mlir::dyn_cast<mlir::stablehlo::CompareOp>(op);
   if (!cmp) return Decline("stablehlo.compare in an unexpected form");
+  const CompareOrder order = CompareOrderOf(cmp);
+  if (order == CompareOrder::kUnsupported)
+    return Decline(CompareTypeSpelling(cmp));
   int64_t code;
   switch (cmp.getComparisonDirection()) {
     case mlir::stablehlo::ComparisonDirection::EQ: code = 0; break;
@@ -3551,11 +3911,11 @@ absl::StatusOr<std::vector<int64_t>> Lowering::LowerCompare(
   }
   // IEEE totalOrder compares order-preserving integer keys instead of the
   // raw floats; the Python handler asks the operand's dtype, and the element
-  // type answers the same question statically.
+  // type answers the same question statically.  `kTotal` is TOTALORDER on a
+  // float -- and SIGNED/UNSIGNED on one, which XLA also reads as a total
+  // order (metal_compare.h).
   const bool total =
-      cmp.getCompareType().has_value() &&
-      *cmp.getCompareType() == mlir::stablehlo::ComparisonType::TOTALORDER &&
-      IsFloatElement(op->getOperand(0));
+      order == CompareOrder::kTotal && IsFloatElement(op->getOperand(0));
   return std::vector<int64_t>{code, total ? 1 : 0};
 }
 
@@ -4355,16 +4715,34 @@ absl::StatusOr<std::vector<int64_t>> Lowering::LowerSelectAndScatter(
   std::vector<mlir::Operation*> sel, sct;
   if (!ops_of(ss.getSelect(), &sel) || !ops_of(ss.getScatter(), &sct))
     return Decline("a select_and_scatter with a multi-block region");
+  // Neither body is run: the select is read for a direction and the scatter
+  // for its combiner, so each must BE what it is read as -- the scatter one
+  // binary op over both arguments (`BinaryBodyOp`), the select one compare
+  // of (selected, candidate) in that order, returned -- with jax's identity
+  // aliases looked through (under `jax.set_mesh` the scatter body's sum is
+  // wrapped in `sdy.sharding_constraint`).
+  mlir::Operation* comb_op = BinaryBodyOp(ss.getScatter().front());
   const absl::string_view comb_name =
-      sct.size() == 2 ? View(sct[0]->getName().getStringRef()) : "";
+      comb_op != nullptr ? View(comb_op->getName().getStringRef()) : "";
   int64_t comb;
   if (comb_name == "stablehlo.add") comb = 0;
   else if (comb_name == "stablehlo.or") comb = 1;
   else if (comb_name == "stablehlo.and") comb = 2;
   else comb = -1;
-  auto cmp = sel.size() == 2
-                 ? mlir::dyn_cast<mlir::stablehlo::CompareOp>(sel[0])
-                 : nullptr;
+  mlir::stablehlo::CompareOp cmp;
+  {
+    mlir::Block& sb = ss.getSelect().front();
+    mlir::Operation* ret = sb.empty() ? nullptr : &sb.back();
+    if (ret != nullptr && ret->getNumOperands() == 1 &&
+        sb.getNumArguments() == 2) {
+      auto c = mlir::dyn_cast_or_null<mlir::stablehlo::CompareOp>(
+          PeelAliases(ret->getOperand(0)).getDefiningOp());
+      if (c && c->getBlock() == &sb &&
+          PeelAliases(c.getLhs()) == sb.getArgument(0) &&
+          PeelAliases(c.getRhs()) == sb.getArgument(1))
+        cmp = c;
+    }
+  }
   if (!cmp || comb < 0) {
     std::string got;
     for (mlir::Operation* o : sel) absl::StrAppend(&got, " ", View(
@@ -4374,13 +4752,20 @@ absl::StatusOr<std::vector<int64_t>> Lowering::LowerSelectAndScatter(
         o->getName().getStringRef()));
     return Decline(absl::StrCat("select_and_scatter bodies", got));
   }
+  // The select is read for a direction and run as an IEEE max/min: only the
+  // plain order is that (jax's select is `ge`/`le`, FLOAT).
+  if (CompareOrderOf(cmp) != CompareOrder::kPlain)
+    return Decline(
+        absl::StrCat("select_and_scatter: ", CompareTypeSpelling(cmp)));
+  // XLA keeps the selected element while `select(selected, candidate)`
+  // holds, so `ge` keeps the FIRST maximum of a window -- which is what the
+  // entry computes -- and a strict `gt` moves to the LAST one on a tie.
+  // jax's select is `ge` or `le`; a strict one declines by name.
   const auto dir = cmp.getComparisonDirection();
   bool is_max;
-  if (dir == mlir::stablehlo::ComparisonDirection::GE ||
-      dir == mlir::stablehlo::ComparisonDirection::GT) {
+  if (dir == mlir::stablehlo::ComparisonDirection::GE) {
     is_max = true;
-  } else if (dir == mlir::stablehlo::ComparisonDirection::LE ||
-             dir == mlir::stablehlo::ComparisonDirection::LT) {
+  } else if (dir == mlir::stablehlo::ComparisonDirection::LE) {
     is_max = false;
   } else {
     return Decline(absl::StrCat(
@@ -6028,6 +6413,255 @@ absl::Status Lowering::LowerConstant(mlir::Operation* op) {
   return absl::OkStatus();
 }
 
+// Is `red` jax's argmin/argmax -- `lax.py` `_compute_argminmax` with its
+// `_ArgMinMaxReducer` -- over `dim`?  Then true for argmax, false for argmin;
+// otherwise nothing.  The `kArgReduce` entry this answers for never runs the
+// body: it computes the max (min) along `dim`, lets the FIRST NaN win, breaks
+// ties by POSITION and ignores the inits.  That is XLA's fold of the body only
+// when every part of it is jax's.  XLA calls a reduce body as body(acc, elem),
+// and jax's reducer is written with the ACCUMULATOR pair first:
+//
+//   ^bb0(%v, %i, %av, %ai):     XLA's (acc_val, acc_idx, elem_val, elem_idx);
+//                               jax's (op_val, op_index, acc_val, acc_index)
+//     %c = compare GT|LT, %v, %av          value_comparator(op_val, acc_val)
+//     %n = compare NE, %v, %v              ne(op_val, op_val): a NaN already
+//     %p = or %c, %n                       in the accumulator stays there
+//     %e = compare EQ, %v, %av
+//     %l = compare LT, %i, %ai             a tie goes to the lower index
+//     %q = or %p, (and %e, %l)             pick_op_index
+//     return (select %p, %v, %av), (select %q, %i, %ai)
+//
+// so the first NaN wins.  The MIRRORED body -- the same text with the element
+// pair first, which is how `def body(acc, x): pick = (x > acc) | isnan(x)`
+// reads -- lets the LAST NaN win, and is not this reduction: it goes to the
+// generic reduce.  On top of the body, every one of these must hold:
+//
+//   * every compare is in the plain order (IEEE on floats: a TOTALORDER NE
+//     would not see the NaN, a TOTALORDER GT orders -0 below +0);
+//   * the indices are an iota along `dim`, and the index type holds every
+//     position (lowest index == first position: `lax.argmax(x, 0, np.int8)`
+//     over 300 elements wraps the iota, and XLA's tie-break then compares
+//     the wrapped values);
+//   * the inits are the identities -- -inf (+inf), the lowest (highest)
+//     finite value on a float grid without infinities, the type's minimum
+//     (maximum) on integers -- and index 0; the reduced axis is non-empty
+//     (an empty one returns the inits, which the generic reduce does);
+//   * nothing reads the VALUE result.  `kArgReduce`'s value is the max (min)
+//     with NaNs canonicalized, where XLA's fold keeps the LATER of two tied
+//     zeros (`select(gt(op, acc), op, acc)` takes acc on a tie) and the first
+//     NaN's sign and payload.  jax drops the value (`_compute_argminmax`
+//     returns `res[1]`), pinning it at most with a `sdy.sharding_constraint`
+//     under an explicit mesh.
+//
+// jax 0.12 wraps values in `sdy.sharding_constraint` under an explicit mesh
+// -- the iota, and under `jax.set_mesh` every value in the body -- so every
+// read below looks through the identity aliases (metal_alias.h).  Anything
+// else -- `lax.reduce` over a (values, weights) pair with a max-and-sum body,
+// say -- is not this reduction, and `_generic_reduce` lowers whatever it says.
+std::optional<bool> MatchArgMinMax(mlir::stablehlo::ReduceOp red,
+                                   int64_t dim) {
+  using Dir = mlir::stablehlo::ComparisonDirection;
+  mlir::Operation* op = red.getOperation();
+  if (op->getNumOperands() != 4 || op->getNumResults() != 2)
+    return std::nullopt;
+  if (!UnusedThroughAliases(op->getResult(0))) return std::nullopt;
+  if (red.getBody().getBlocks().size() != 1) return std::nullopt;
+  mlir::Block& body = red.getBody().front();
+  if (body.getNumArguments() != 4) return std::nullopt;
+  mlir::Operation* ret = body.getTerminator();
+  if (ret == nullptr || ret->getNumOperands() != 2) return std::nullopt;
+
+  // The value and index element types: a non-bool value, an integer index.
+  auto vt = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(0).getType());
+  auto it = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(1).getType());
+  if (!vt || !it || dim < 0 || dim >= vt.getRank()) return std::nullopt;
+  if (vt.isDynamicDim(dim) || vt.getDimSize(dim) == 0) return std::nullopt;
+  const mlir::Type vel = vt.getElementType();
+  auto iel = mlir::dyn_cast<mlir::IntegerType>(it.getElementType());
+  if (!iel || iel.getWidth() == 1) return std::nullopt;
+  // Every position is an index value of its own: the last one, dim - 1, fits.
+  const unsigned w = iel.getWidth();
+  if (w < 64) {
+    const uint64_t most = iel.isUnsigned() ? (uint64_t{1} << w) - 1
+                                           : (uint64_t{1} << (w - 1)) - 1;
+    if (static_cast<uint64_t>(vt.getDimSize(dim) - 1) > most)
+      return std::nullopt;
+  }
+
+  // The indices: an iota along `dim`.
+  auto iota = mlir::dyn_cast_or_null<mlir::stablehlo::IotaOp>(
+      PeelAliases(op->getOperand(1)).getDefiningOp());
+  if (!iota || static_cast<int64_t>(iota.getIotaDimension()) != dim)
+    return std::nullopt;
+
+  // A value defined in the body by `name`, aliases looked through, or null.
+  auto def = [&](mlir::Value v, llvm::StringRef name) -> mlir::Operation* {
+    mlir::Operation* d = PeelAliases(v).getDefiningOp();
+    if (d == nullptr || d->getBlock() != &body ||
+        d->getName().getStringRef() != name)
+      return nullptr;
+    return d;
+  };
+  // `v` is `compare d, a, b` in the plain order (either operand order when
+  // the direction is symmetric).
+  auto is_cmp = [&](mlir::Value v, Dir d, mlir::Value a, mlir::Value b) {
+    auto c = mlir::dyn_cast_or_null<mlir::stablehlo::CompareOp>(
+        def(v, "stablehlo.compare"));
+    if (!c || c.getComparisonDirection() != d ||
+        CompareOrderOf(c) != CompareOrder::kPlain)
+      return false;
+    const mlir::Value l = PeelAliases(c.getLhs());
+    const mlir::Value r = PeelAliases(c.getRhs());
+    if (l == a && r == b) return true;
+    return (d == Dir::EQ || d == Dir::NE) && l == b && r == a;
+  };
+  // `v` is `name x, y` for a commutative `name`, the pair matched by
+  // `first`/`second` in either order.
+  auto is_comm = [&](mlir::Value v, llvm::StringRef name,
+                     const std::function<bool(mlir::Value)>& first,
+                     const std::function<bool(mlir::Value)>& second) {
+    mlir::Operation* d = def(v, name);
+    if (d == nullptr || d->getNumOperands() != 2) return false;
+    const mlir::Value x = d->getOperand(0), y = d->getOperand(1);
+    return (first(x) && second(y)) || (first(y) && second(x));
+  };
+  // `v` is `select p, on_true, on_false`, and its predicate.
+  auto select_of = [&](mlir::Value v, mlir::Value on_true,
+                       mlir::Value on_false) -> std::optional<mlir::Value> {
+    mlir::Operation* d = def(v, "stablehlo.select");
+    if (d == nullptr || d->getNumOperands() != 3 ||
+        PeelAliases(d->getOperand(1)) != on_true ||
+        PeelAliases(d->getOperand(2)) != on_false)
+      return std::nullopt;
+    return d->getOperand(0);
+  };
+
+  // jax's orientation only: the accumulator pair (XLA's first) is `op`.
+  const mlir::Value v = body.getArgument(0), i = body.getArgument(1);
+  const mlir::Value av = body.getArgument(2), ai = body.getArgument(3);
+  // pick_op_val, for one direction.
+  auto pick_val = [&](mlir::Value p, Dir d) {
+    return is_comm(
+        p, "stablehlo.or",
+        [&](mlir::Value x) { return is_cmp(x, d, v, av); },
+        [&](mlir::Value x) { return is_cmp(x, Dir::NE, v, v); });
+  };
+  std::optional<mlir::Value> p = select_of(ret->getOperand(0), v, av);
+  std::optional<mlir::Value> q = select_of(ret->getOperand(1), i, ai);
+  if (!p.has_value() || !q.has_value()) return std::nullopt;
+  for (Dir d : {Dir::GT, Dir::LT}) {
+    if (!pick_val(*p, d)) continue;
+    const bool tie = is_comm(
+        *q, "stablehlo.or",
+        [&](mlir::Value x) { return pick_val(x, d); },
+        [&](mlir::Value x) {
+          return is_comm(
+              x, "stablehlo.and",
+              [&](mlir::Value y) { return is_cmp(y, Dir::EQ, v, av); },
+              [&](mlir::Value y) { return is_cmp(y, Dir::LT, i, ai); });
+        });
+    if (!tie) continue;
+    const bool is_max = d == Dir::GT;
+    // The inits: the value's identity for this direction, and index 0.
+    mlir::DenseElementsAttr iinit = SplatAttr(op->getOperand(3));
+    if (!iinit || !(*iinit.getValues<llvm::APInt>().begin()).isZero())
+      return std::nullopt;
+    if (!IsOrderIdentity(op->getOperand(2), vel, is_max)) return std::nullopt;
+    return is_max;
+  }
+  return std::nullopt;
+}
+
+// The value inits `MatchSelectGather` accepts: the order identity, or what
+// jax's `_select_and_gather_add_lowering` actually writes,
+// `np.array(-inf if GE else inf, dtype)`, converted to the grid.  Where the
+// grid has infinities that IS the identity; on a grid with neither infinities
+// nor NaNs (f4E2M1FN, the f6 types) the conversion saturates to the largest
+// finite value of that sign, the identity again; but on a grid with NaNs and
+// no infinities -- f8E4M3FN (0xFF / 0x7F), the FNUZ types (0x80) and the
+// unsigned f8E8M0FNU (0xFF), which `IsOrderIdentity` rejects outright -- it is
+// a NaN.  A NaN init loses to every element just as the identity does: XLA
+// folds the init as the accumulator, `compare GE|LE, NaN, ky` is false, so
+// the first element replaces it.  Any NaN, of any sign or payload, since none
+// is ever seen.  (A padded window's pad positions hold the init too; the
+// arm's argmax / argmin, MLX's arg-reduce, compares with `>` / `<` and so
+// never picks a NaN pad either.)  Accepted here only, not in
+// `IsOrderIdentity`, which also gates jax's argmax, whose init on these
+// grids is `finfo.min` and whose reducer lets a NaN accumulator WIN.
+bool IsSelectGatherInit(mlir::Value init, mlir::Type el, bool is_max) {
+  if (IsOrderIdentity(init, el, is_max)) return true;
+  auto ft = mlir::dyn_cast<mlir::FloatType>(el);
+  if (!ft) return false;
+  const llvm::fltSemantics& sem = ft.getFloatSemantics();
+  if (llvm::APFloat::semanticsHasInf(sem) ||
+      !llvm::APFloat::semanticsHasNaN(sem))
+    return false;
+  mlir::DenseElementsAttr a = SplatAttr(init);
+  return a && (*a.getValues<llvm::APFloat>().begin()).isNaN();
+}
+
+// Is `rw` jax's select_and_gather_add -- `windowed_reductions.py`
+// `_select_and_gather_add_lowering`, the max-pool JVP -- and is its select a
+// max (true) or a min (false)?  The arm this answers for never runs the body:
+// per window it picks the FIRST element holding the max (min) of the first
+// operand and returns that element's pair.  XLA folds jax's reducer with the
+// accumulator pair first,
+//
+//   ^bb0(%kx, %vx, %ky, %vy):
+//     %w = compare GE|LE, %kx, %ky        which = select_prim(kx, ky), FLOAT
+//     return (select %w, %kx, %ky), (select %w, %vx, %vy)
+//
+// so a tie keeps the accumulator: the first element of the window.  That is
+// the arm's reduction only for this body -- one compare in the plain order
+// picking BOTH outputs, the accumulator on true -- with a value init every
+// element beats (`IsSelectGatherInit`: the identity, or jax's NaN on an
+// infinity-free grid).  A strict GT moves to the LAST tied element, swapped
+// selects pick the other pair, a winning init is never seen by the arm: the
+// generic fold, which runs the body, computes those.  Aliases are looked
+// through (under `jax.set_mesh` jax wraps the body's values in
+// `sdy.sharding_constraint`).
+std::optional<bool> MatchSelectGather(mlir::stablehlo::ReduceWindowOp rw) {
+  using Dir = mlir::stablehlo::ComparisonDirection;
+  mlir::Operation* op = rw.getOperation();
+  if (op->getNumOperands() != 4 || op->getNumResults() != 2)
+    return std::nullopt;
+  if (rw.getBody().getBlocks().size() != 1) return std::nullopt;
+  mlir::Block& body = rw.getBody().front();
+  if (body.getNumArguments() != 4 || body.empty()) return std::nullopt;
+  mlir::Operation* ret = &body.back();
+  if (ret->getNumOperands() != 2) return std::nullopt;
+  const mlir::Value kx = body.getArgument(0), vx = body.getArgument(1);
+  const mlir::Value ky = body.getArgument(2), vy = body.getArgument(3);
+  // `r` is `select %w, on_true, on_false`: its compare `%w`, or null.
+  auto picked_by = [&](mlir::Value r, mlir::Value on_true,
+                       mlir::Value on_false) -> mlir::Operation* {
+    mlir::Operation* d = PeelAliases(r).getDefiningOp();
+    if (d == nullptr || d->getBlock() != &body ||
+        d->getName().getStringRef() != "stablehlo.select" ||
+        d->getNumOperands() != 3 ||
+        PeelAliases(d->getOperand(1)) != on_true ||
+        PeelAliases(d->getOperand(2)) != on_false)
+      return nullptr;
+    mlir::Operation* w = PeelAliases(d->getOperand(0)).getDefiningOp();
+    return w != nullptr && w->getBlock() == &body ? w : nullptr;
+  };
+  mlir::Operation* w = picked_by(ret->getOperand(0), kx, ky);
+  if (w == nullptr || picked_by(ret->getOperand(1), vx, vy) != w)
+    return std::nullopt;
+  auto cmp = mlir::dyn_cast<mlir::stablehlo::CompareOp>(w);
+  if (!cmp || CompareOrderOf(cmp) != CompareOrder::kPlain ||
+      PeelAliases(cmp.getLhs()) != kx || PeelAliases(cmp.getRhs()) != ky)
+    return std::nullopt;
+  const Dir d = cmp.getComparisonDirection();
+  if (d != Dir::GE && d != Dir::LE) return std::nullopt;
+  const bool is_max = d == Dir::GE;
+  auto vt = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(0).getType());
+  if (!vt ||
+      !IsSelectGatherInit(op->getOperand(2), vt.getElementType(), is_max))
+    return std::nullopt;
+  return is_max;
+}
+
 absl::Status Lowering::LowerReduce(mlir::Operation* op) {
   auto red = mlir::dyn_cast<mlir::stablehlo::ReduceOp>(op);
   if (!red) return Decline("stablehlo.reduce in an unexpected form");
@@ -6038,8 +6672,6 @@ absl::Status Lowering::LowerReduce(mlir::Operation* op) {
   if (red.getBody().getBlocks().size() != 1)
     return Decline("a reduce with a multi-block body");
   mlir::Block& body = red.getBody().front();
-  std::vector<mlir::Operation*> body_ops;
-  for (mlir::Operation& o : body) body_ops.push_back(&o);
 
   std::vector<int> ins;
   for (mlir::Value v : op->getOperands()) {
@@ -6050,10 +6682,14 @@ absl::Status Lowering::LowerReduce(mlir::Operation* op) {
   // The order of the tests is the Python handler's: the single-operand
   // monoid first, then the (values, indices) pair jax lowers argmax/argmin
   // to.  Anything else is `_generic_reduce`, which runs the body block on
-  // whole arrays -- a sub-Program this phase does not build, so it declines.
-  if (n == 1 && body_ops.size() == 2) {
+  // whole arrays as a sub-Program.  The monoid arm names its reduction by the
+  // body's op and never runs the body, so the body must BE that op over both
+  // arguments (`BinaryBodyOp`): `max(b, b)` or `a + a` is not a max or a
+  // sum, and only the generic fold computes it.
+  mlir::Operation* monoid = n == 1 ? BinaryBodyOp(body) : nullptr;
+  if (monoid != nullptr) {
     std::optional<int64_t> kind =
-        ReduceKind(View(body_ops[0]->getName().getStringRef()),
+        ReduceKind(View(monoid->getName().getStringRef()),
                    IsBoolElement(op->getOperand(0)));
     if (kind.has_value()) {
       if (op->getNumResults() != 1)
@@ -6067,30 +6703,16 @@ absl::Status Lowering::LowerReduce(mlir::Operation* op) {
     }
   }
 
-  if (n == 2 && dims.size() == 1 && !IsBoolElement(op->getOperand(0))) {
-    std::optional<mlir::stablehlo::ComparisonDirection> first;
-    for (mlir::Operation* o : body_ops) {
-      if (auto cmp = mlir::dyn_cast<mlir::stablehlo::CompareOp>(o)) {
-        first = cmp.getComparisonDirection();
-        break;
-      }
-    }
-    if (first.has_value()) {
-      const bool is_max =
-          *first == mlir::stablehlo::ComparisonDirection::GT ||
-          *first == mlir::stablehlo::ComparisonDirection::GE;
-      const bool is_min =
-          *first == mlir::stablehlo::ComparisonDirection::LT ||
-          *first == mlir::stablehlo::ComparisonDirection::LE;
-      if (is_max || is_min) {
-        if (op->getNumResults() != 2)
-          return Decline("an argmax-pair reduce with the wrong result count");
-        std::vector<int> outs{Bind(op->getResult(0)), Bind(op->getResult(1))};
-        Emit(OpcodeTable().at("stablehlo.reduce.arg_pair"), std::move(ins),
-             std::move(outs), {is_max ? 1 : 0, dims[0]}, std::nullopt,
-             ResultBytes(op));
-        return absl::OkStatus();
-      }
+  if (n == 2 && dims.size() == 1 && !IsBoolElement(op->getOperand(0)) &&
+      op->getNumResults() == 2) {
+    // The arm never lowers the body: it is taken only for the reducer it
+    // implements, checked op for op (`MatchArgMinMax`).
+    if (std::optional<bool> is_max = MatchArgMinMax(red, dims[0])) {
+      std::vector<int> outs{Bind(op->getResult(0)), Bind(op->getResult(1))};
+      Emit(OpcodeTable().at("stablehlo.reduce.arg_pair"), std::move(ins),
+           std::move(outs), {*is_max ? 1 : 0, dims[0]}, std::nullopt,
+           ResultBytes(op));
+      return absl::OkStatus();
     }
   }
   // _generic_reduce: any associative body, any arity.  The reduced dims move
@@ -6190,8 +6812,10 @@ absl::Status Lowering::LowerReduceWindow(mlir::Operation* op) {
   if (rw.getBody().getBlocks().size() != 1)
     return Decline("a reduce_window with a multi-block body");
   mlir::Block& body = rw.getBody().front();
-  std::vector<mlir::Operation*> body_ops;
-  for (mlir::Operation& o : body) body_ops.push_back(&o);
+  // The cumulative and monoid arms name their reduction by the body's op and
+  // never run the body: only a body that IS that op over both arguments
+  // qualifies (`BinaryBodyOp`, as in `LowerReduce`).
+  mlir::Operation* monoid = n == 1 ? BinaryBodyOp(body) : nullptr;
 
   std::vector<int> ins;
   for (mlir::Value v : op->getOperands()) {
@@ -6214,9 +6838,9 @@ absl::Status Lowering::LowerReduceWindow(mlir::Operation* op) {
 
   // The cumulative pattern, recognized exactly as the handler does: one axis
   // of full width, padded on one side by width-1, everything else trivial.
-  if (n == 1 && body_ops.size() == 2) {
+  if (monoid != nullptr) {
     std::optional<int64_t> cum =
-        CumKind(View(body_ops[0]->getName().getStringRef()));
+        CumKind(View(monoid->getName().getStringRef()));
     bool trivial = true;
     for (int64_t s : strides) trivial = trivial && s == 1;
     for (int64_t d : bdil) trivial = trivial && d == 1;
@@ -6255,26 +6879,19 @@ absl::Status Lowering::LowerReduceWindow(mlir::Operation* op) {
   attrs.insert(attrs.end(), plan.attrs.begin(), plan.attrs.end());
 
   if (n >= 2) {
-    // select_and_gather_add: one compare on the first pair plus selects picks
-    // a single window element for every output.
-    std::vector<mlir::stablehlo::CompareOp> cmps;
-    size_t nsel = 0;
-    for (mlir::Operation* o : body_ops) {
-      if (auto c = mlir::dyn_cast<mlir::stablehlo::CompareOp>(o))
-        cmps.push_back(c);
-      if (o->getName().getStringRef() == "stablehlo.select") nsel++;
-    }
-    if (cmps.size() == 1 && nsel >= n) {
-      const auto d = cmps[0].getComparisonDirection();
-      const bool is_max = d == mlir::stablehlo::ComparisonDirection::GE ||
-                          d == mlir::stablehlo::ComparisonDirection::GT;
+    // select_and_gather_add: one compare on the first pair picks a single
+    // window element for both outputs.  Read, never run, so only jax's exact
+    // body is this arm's (`MatchSelectGather`): any other -- a TOTALORDER or
+    // strict compare, swapped selects, a winning init -- is the generic fold
+    // below, which lowers the body (TOTALORDER through `LowerCompare`'s keys).
+    if (std::optional<bool> is_max = MatchSelectGather(rw)) {
       attrs.push_back(1);
-      attrs.push_back(is_max ? 1 : 0);
+      attrs.push_back(*is_max ? 1 : 0);
       return emit(std::move(attrs), {}, {}, false);
     }
-  } else if (body_ops.size() == 2) {
+  } else if (monoid != nullptr) {
     std::optional<int64_t> kind =
-        ReduceKind(View(body_ops[0]->getName().getStringRef()),
+        ReduceKind(View(monoid->getName().getStringRef()),
                    IsBoolElement(op->getOperand(0)));
     if (kind.has_value()) {
       attrs.push_back(0);
@@ -6325,80 +6942,75 @@ absl::Status Lowering::LowerSort(mlir::Operation* op) {
   if (ret->getName().getStringRef() != "stablehlo.return" ||
       ret->getNumOperands() != 1)
     return Decline("sort: comparator must return one value");
-  mlir::Value cmp_val = ret->getOperand(0);
+  // Identity aliases are looked through everywhere below: under an explicit
+  // mesh jax wraps every comparator scalar in `sdy.sharding_constraint`.
+  mlir::Value cmp_val = PeelAliases(ret->getOperand(0));
   mlir::Operation* cmp = cmp_val.getDefiningOp();
   if (cmp == nullptr || cmp->getBlock() != &block)
     return Decline("sort: comparator returns an argument");
   auto cmp_op = mlir::dyn_cast<mlir::stablehlo::CompareOp>(cmp);
   if (!cmp_op) {
-    // The two lexicographic select trees, recognized STRUCTURALLY -- the tree
-    // is never evaluated, only read for which operand pairs it decides on,
-    // exactly as ops/sort.py read its argument dependencies.  Both are
-    // ascending, and both mean an execution the one-argsort entry cannot
-    // express: the multi-key sort threads a permutation through successive
-    // stable argsorts (`kLexSort`), and the complex sort keys on the packed
-    // (re, im) pair the comparator would have compared componentwise.
+    // The two lexicographic select trees, recognized STRUCTURALLY
+    // (`MatchLexTree`) -- the tree is never evaluated.  Both are ascending,
+    // and both mean an execution the one-argsort entry cannot express: the
+    // multi-key sort threads a permutation through successive stable
+    // argsorts (`kLexSort`), and the complex sort keys on the packed (re, im)
+    // pair the comparator would have compared componentwise.
     if (block.getNumArguments() != 2 * op->getNumOperands() ||
         op->getNumResults() != op->getNumOperands())
       return Decline("sort arity");
-    const std::vector<unsigned> deps = ArgDeps(cmp_val, block);
-    std::vector<unsigned> keys;
-    for (unsigned d : deps)
-      if (keys.empty() || keys.back() != d / 2) keys.push_back(d / 2);
     for (mlir::Operation* o : Cone(cmp_val, block)) {
       const absl::Status ok = SortTreeOpStatus(o);
       if (!ok.ok()) return Decline(ok.message());
+    }
+    absl::StatusOr<std::vector<LexKey>> keys = MatchLexTree(op, block, cmp_val);
+    if (!keys.ok()) return Decline(keys.status().message());
+    // `_sort_key`, per key: the lexicographic arm reads the RAW operand, so
+    // whatever the tree's compares mean has to be in the key kind.
+    std::vector<int64_t> kinds;
+    for (size_t i = 0; i < keys->size(); i++) {
+      mlir::Value k = op->getOperand(i);
+      const LexKey& key = (*keys)[i];
+      const bool raw_total = !key.canon && key.order == CompareOrder::kTotal;
+      if (IsComplexElement(k)) {
+        if (raw_total)
+          return Decline("sort: a raw TOTALORDER tree on a complex key");
+        kinds.push_back(3);
+      } else if (IsFloatElement(k)) {
+        kinds.push_back(raw_total ? 1 : 4);
+      } else {
+        kinds.push_back(IsBoolElement(k) ? 2 : 0);
+      }
     }
     std::vector<int> ins;
     for (mlir::Value v : op->getOperands()) {
       ASSIGN_OR_RETURN(int s, Slot(v));
       ins.push_back(s);
     }
-    auto bind_results = [&] {
-      std::vector<int> outs;
-      for (mlir::Value r : op->getResults()) outs.push_back(Bind(r));
-      return outs;
-    };
-
-    if (keys.size() == 1 && keys[0] < op->getNumOperands() &&
-        IsComplexElement(op->getOperand(keys[0]))) {
-      // `_gather_sorted(ins, ins[k], descending=False, dim)`: ONE argsort,
-      // over `_sort_key`'s complex arm (kind 3).
+    std::vector<int> outs;
+    for (mlir::Value r : op->getResults()) outs.push_back(Bind(r));
+    if (kinds.size() == 1) {
+      // One sub-key is a bare compare, not a tree, so a one-key tree is a
+      // complex key: `_gather_sorted(ins, ins[0], descending=False, dim)`,
+      // ONE argsort over `_sort_key`'s complex arm (kind 3).
+      if (kinds[0] != 3) return Decline("sort: a one-key comparator tree");
       ASSIGN_OR_RETURN(int opcode, Opcode("stablehlo.sort"));
-      Emit(opcode, std::move(ins), bind_results(),
-           {dim, 0, static_cast<int64_t>(keys[0]), 3}, std::nullopt,
-           ResultBytes(op));
-      return absl::OkStatus();
-    }
-    // `_lex_sorted(ins, num_keys, dim)`.  The keys are the FIRST operands, in
-    // order -- a tree that decides on any other set is not the shape jax
-    // emits and is declined.  One key and not complex declines too, which is
-    // ops/sort.py's behaviour (its `ks.pop()` emptied the set before the
-    // lexicographic test read it) and is unreachable from jax: a single-key
-    // sort gets a bare compare, not a tree.
-    bool leading = keys.size() > 1 && keys.size() <= op->getNumOperands();
-    for (size_t i = 0; i < keys.size() && leading; i++)
-      if (keys[i] != i) leading = false;
-    if (leading) {
-      std::vector<int64_t> attrs{dim, static_cast<int64_t>(keys.size())};
-      for (size_t i = 0; i < keys.size(); i++) {
-        // `_sort_key`, per key: the lexicographic arm reads the RAW operand,
-        // so the canonicalization the tree holds happens in the handler.
-        mlir::Value k = op->getOperand(i);
-        attrs.push_back(IsComplexElement(k)  ? 3
-                        : IsFloatElement(k)  ? 4
-                        : IsBoolElement(k)   ? 2
-                                             : 0);
-      }
-      ASSIGN_OR_RETURN(int opcode, Opcode("metaljax.lex_sort"));
-      Emit(opcode, std::move(ins), bind_results(), std::move(attrs),
+      Emit(opcode, std::move(ins), std::move(outs), {dim, 0, 0, 3},
            std::nullopt, ResultBytes(op));
       return absl::OkStatus();
     }
-    return Decline(
-        absl::StrCat("sort: comparator ends in ",
-                     View(cmp->getName().getStringRef()), ", not compare"));
+    // `_lex_sorted(ins, num_keys, dim)`.
+    std::vector<int64_t> attrs{dim, static_cast<int64_t>(kinds.size())};
+    attrs.insert(attrs.end(), kinds.begin(), kinds.end());
+    ASSIGN_OR_RETURN(int opcode, Opcode("metaljax.lex_sort"));
+    Emit(opcode, std::move(ins), std::move(outs), std::move(attrs),
+         std::nullopt, ResultBytes(op));
+    return absl::OkStatus();
   }
+  // The final compare is read for a direction, never lowered (the key chain
+  // above it is, through `LowerCompare`).
+  if (CompareOrderOf(cmp_op) == CompareOrder::kUnsupported)
+    return Decline(absl::StrCat("sort: ", CompareTypeSpelling(cmp_op)));
   const auto d = cmp_op.getComparisonDirection();
   const bool gt = d == mlir::stablehlo::ComparisonDirection::GT;
   if (!gt && d != mlir::stablehlo::ComparisonDirection::LT)
@@ -6407,7 +7019,8 @@ absl::Status Lowering::LowerSort(mlir::Operation* op) {
       op->getNumResults() != op->getNumOperands())
     return Decline("sort arity");
 
-  mlir::Value lhs = cmp->getOperand(0), rhs = cmp->getOperand(1);
+  mlir::Value lhs = PeelAliases(cmp->getOperand(0));
+  mlir::Value rhs = PeelAliases(cmp->getOperand(1));
   const std::vector<unsigned> ldeps = ArgDeps(lhs, block);
   const std::vector<unsigned> rdeps = ArgDeps(rhs, block);
   if (ldeps.size() != 1 || rdeps.size() != 1)
@@ -6457,7 +7070,7 @@ absl::Status Lowering::LowerSort(mlir::Operation* op) {
     for (mlir::Operation* o : body) {
       if (!cone.contains(o)) continue;
       const absl::string_view name = View(o->getName().getStringRef());
-      if (!IsChainOp(name))
+      if (!IsChainOp(name) && !IsIdentityAlias(o))
         return Decline(absl::StrCat("sort: comparator op ", name));
       for (mlir::Value v : o->getOperands())
         if (!IsRank0(v)) return Decline("sort: comparator op is not scalar");
@@ -6481,8 +7094,17 @@ absl::Status Lowering::LowerSort(mlir::Operation* op) {
   // u64.  Not a `kind` this opcode carries -- and taking the integer arm would
   // sort by raw complex values -- so it declines.
   if (IsComplexElement(key_value)) return Decline("sort on complex");
+  // A float key sorts by totalOrder (kind 1) under a TOTALORDER compare --
+  // every comparator jax and the top_k decomposition emit.  Under the plain
+  // IEEE compare (FLOAT / NOTYPE: hand-written programs) -0 and +0 are EQUAL,
+  // so a stable sort keeps them in input order; totalOrder keys would put
+  // every -0 first.  Kind 4 canonicalizes before keying (-0 -> +0, one NaN),
+  // which is that tie.  (Where IEEE leaves NaNs unordered, kind 4 puts them
+  // above +inf: last in an ascending sort, first in a descending one, whose
+  // GT inverts the key.)
   int64_t kind = 0;
-  if (IsFloatElement(key_value)) kind = 1;
+  if (IsFloatElement(key_value))
+    kind = CompareOrderOf(cmp_op) == CompareOrder::kTotal ? 1 : 4;
   else if (IsBoolElement(key_value)) kind = 2;
 
   std::vector<int> outs;
@@ -10142,6 +10764,21 @@ absl::StatusOr<LoweredProgram> LowerModule(mlir::ModuleOp module) {
     // plugin has never seen, so say so rather than guessing which to run.
     return Decline("a module with no @main function");
   }
+  // A compare in an order no reader implements (WEAKORDER, or a type newer
+  // than metal_compare.h) declines the module here, wherever it sits: several
+  // readers interpret a compare without lowering it -- the arms of the sort,
+  // reduce and select-and-scatter lowerings, msl_scan, the recognizers'
+  // pattern matches, the counted-loop analysis -- and none of them may run
+  // it as an IEEE compare by default.  `LowerModuleFused` only ever runs on a
+  // module this accepted.
+  std::string unsupported;
+  module.walk([&](mlir::stablehlo::CompareOp cmp) {
+    if (CompareOrderOf(cmp) != CompareOrder::kUnsupported)
+      return mlir::WalkResult::advance();
+    unsupported = CompareTypeSpelling(cmp);
+    return mlir::WalkResult::interrupt();
+  });
+  if (!unsupported.empty()) return Decline(unsupported);
   LowerContext ctx{module};
   Lowering lowering(&ctx);
   try {

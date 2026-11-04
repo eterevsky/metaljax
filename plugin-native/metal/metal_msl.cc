@@ -33,6 +33,8 @@ Licensed under the Apache License, Version 2.0.
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "metal_alias.h"
+#include "metal_compare.h"
 #include "metal_dtypes.h"
 #include "stablehlo/dialect/StablehloOps.h"
 
@@ -1047,6 +1049,12 @@ std::vector<Sym*> MslAnalyzer::EvalOp(mlir::Operation* o, Env& env) {
   std::vector<Sym*> ins;
   for (mlir::Value v : o->getOperands()) ins.push_back(Lookup(env, v));
 
+  // A sharding annotation computes nothing (metal_alias.h): under an
+  // explicit mesh jax wraps nearly every value of a scan body in
+  // `sdy.sharding_constraint`, and declining it cost every such scan its
+  // kernel.  Its results are its operands.
+  if (IsShardingAlias(o)) return ins;
+
   if (name == "stablehlo.constant") {
     auto t = mlir::cast<mlir::RankedTensorType>(o->getResult(0).getType());
     auto attr = mlir::dyn_cast<mlir::DenseElementsAttr>(o->getAttr("value"));
@@ -1195,10 +1203,10 @@ std::vector<Sym*> MslAnalyzer::EvalOp(mlir::Operation* o, Env& env) {
     Sym* x = ins[0];
     Sym* init = ins[1];
     if (!IsZeroConst(init)) MslDecline("reduce with non-zero init");
-    std::vector<mlir::Operation*> body_ops;
-    for (mlir::Operation& b : o->getRegion(0).front()) body_ops.push_back(&b);
-    if (body_ops.size() != 2 ||
-        body_ops[0]->getName().getStringRef() != "stablehlo.add")
+    // The kernel sums: only a body that IS `arg0 + arg1` is that
+    // (`BinaryBodyOp`); `b + b` would be twice the last element.
+    mlir::Operation* comb = BinaryBodyOp(o->getRegion(0).front());
+    if (comb == nullptr || comb->getName().getStringRef() != "stablehlo.add")
       MslDecline("non-add reduce");
     const std::vector<int64_t> dims = I64List(o, "dimensions");
     const MslShape out_shape = ShapeOf(o->getResult(0));
@@ -1242,6 +1250,21 @@ std::vector<Sym*> MslAnalyzer::EvalOp(mlir::Operation* o, Env& env) {
   if (name == "stablehlo.compare") {
     auto cmp = mlir::dyn_cast<mlir::stablehlo::CompareOp>(o);
     if (!cmp) MslDecline("compare direction");
+    // The kernel emits the element type's own compare (IEEE on floats), so
+    // only the plain order is this compare (metal_compare.h, an allowlist):
+    // TOTALORDER on a float -- `lax.lt_to_p` and friends, public jax --
+    // orders -0 below +0 and NaNs at the ends, WEAKORDER makes NaN == NaN
+    // above +inf, and a type newer than the header is unknown.  Declined
+    // HERE, at plan time, because a loop with a plan keeps its kernel even
+    // when its body regions fail to lower (`LowerWhile`).  The loop is then
+    // interpreted, where `LowerCompare` implements TOTALORDER's keys --
+    // slower than a kernel, but jax's own TOTALORDER loops (sort
+    // comparators, searchsorted's scan) never planned one.  (A compare that
+    // reads only values captured from outside the loop is hoisted instead,
+    // `TryHoist`, and computed once per call; jax's scan and fori_loop pass
+    // closed-over arrays as loop CARRIES, so that is hand-written IR only.)
+    if (CompareOrderOf(cmp) != CompareOrder::kPlain)
+      MslDecline(CompareTypeSpelling(cmp));
     std::string dir;
     switch (cmp.getComparisonDirection()) {
       case mlir::stablehlo::ComparisonDirection::EQ: dir = "EQ"; break;

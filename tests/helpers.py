@@ -79,3 +79,27 @@ def check(f, *args, rtol=1e-5, atol=1e-6):
             np.testing.assert_allclose(g, w, rtol=rtol, atol=atol)
         else:
             np.testing.assert_array_equal(g, w)
+
+
+def tape_of(src, debug=False, timeout=300):
+    """The tape the plugin builds for the programs `src` (Python source) runs.
+
+    A value check cannot see a lost fast path -- the slow paths are bit-exact
+    too -- so a test that claims one is TAKEN asserts on the tape instead.
+    `src` runs in a fresh interpreter with METALJAX_DUMP_TAPE=1 (and, with
+    `debug`, METALJAX_DEBUG=1), on the same plugin as this process
+    (METALJAX_PLUGIN_PATH is inherited); its stderr, where the dump goes, is
+    returned.  `src` must exit 0.
+    """
+    import os
+    import subprocess
+    import sys
+
+    env = dict(os.environ, METALJAX_DUMP_TAPE="1")
+    if debug:
+        env["METALJAX_DEBUG"] = "1"
+    r = subprocess.run([sys.executable, "-c", src], env=env,
+                       capture_output=True, text=True, timeout=timeout,
+                       cwd=os.path.dirname(os.path.abspath(__file__)))
+    assert r.returncode == 0, (r.stdout[-2000:], r.stderr[-4000:])
+    return r.stderr

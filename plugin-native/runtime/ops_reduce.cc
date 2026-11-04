@@ -446,9 +446,11 @@ bool Program::step_reduce(const Entry& e,
 
 // ops/reduction.py `_generic_reduce`: any associative body, any number of
 // operands. The reduced dims move to one trailing axis and the body runs
-// on the two halves of it until one element is left, padding an odd
-// extent with the init; the init is folded in once at the end (XLA leaves
-// the order unspecified, and this is the order the Python engine picks).
+// on the two halves of it until one element is left, carrying an odd
+// level's last element up unchanged; the init is folded in once at the end,
+// as the left (accumulator) argument (XLA leaves the order unspecified; the
+// tree keeps the elements in order, so for an associative body it is a
+// re-bracketing of XLA's left-to-right fold from the init).
 // The body is a sub-Program whose arguments are the 2n operands and whose
 // trailing arguments are the values it captures from the enclosing block.
 std::vector<mx::array> Program::generic_reduce(
@@ -475,11 +477,17 @@ std::vector<mx::array> Program::generic_reduce(
       outs.push_back(mx::broadcast_to(init, kept));
     return outs;
   }
-  auto run_body = [&](std::vector<mx::array> args) {
+  // The body is scalar code run on whole arrays, so an output that does not
+  // depend on the array arguments -- `max(a, a)` folding in the rank-0 init,
+  // a body returning a constant -- comes back at the shape of what it does
+  // read.  Every element's answer is that same value: broadcast it.
+  auto run_body = [&](std::vector<mx::array> args, const mx::Shape& shape) {
     args.insert(args.end(), caps.begin(), caps.end());
     std::vector<mx::array> out = body->call(args, in_trace);
     if (out.size() != n)
       throw std::runtime_error("tape: reduce body result count mismatch");
+    for (mx::array& o : out)
+      if (o.shape() != shape) o = mx::broadcast_to(o, shape);
     return out;
   };
   // x[..., off::2]
@@ -489,28 +497,52 @@ std::vector<mx::array> Program::generic_reduce(
     strides.back() = 2;
     return mx::slice(x, start, stop, strides);
   };
+  // x[..., lo:hi]
+  auto span = [](const mx::array& x, int64_t lo, int64_t hi) {
+    mx::Shape start(x.ndim(), 0), stop = x.shape();
+    start.back() = static_cast<mx::ShapeElem>(lo);
+    stop.back() = static_cast<mx::ShapeElem>(hi);
+    return mx::slice(x, start, stop);
+  };
   while (r > 1) {
+    // An odd level's last element has no partner: it is CARRIED up a level
+    // unchanged (and pairs at a later one), never padded with the init.
+    // Through 0.11.9 it was padded, which folds the init in again as an
+    // ELEMENT, on the right -- harmless only for a two-sided identity:
+    // `max(b, b)` with init -inf returned the init where XLA returns the
+    // last element, and a GE select-gather body with a NaN init (jax's
+    // max-pool JVP on an infinity-free f8 grid, if it reaches this fold)
+    // returned the init's tangent for every odd window, since `GE(k, NaN)`
+    // is false.  Carrying keeps the elements in order and lets the init
+    // enter exactly once, as the accumulator on the left (below) -- where
+    // XLA folds it.
+    std::vector<mx::array> tail;
     if (r % 2) {
+      tail.reserve(n);
       for (size_t j = 0; j < n; j++) {
-        mx::Shape s = xs[j].shape();
-        s.back() = 1;
-        xs[j] = mx::concatenate(
-            {xs[j], mx::broadcast_to(mx::astype(inits[j], xs[j].dtype()), s)},
-            -1);
+        tail.push_back(span(xs[j], r - 1, r));
+        xs[j] = span(xs[j], 0, r - 1);
       }
-      r += 1;
+      r -= 1;
     }
     std::vector<mx::array> args;
     args.reserve(2 * n);
     for (size_t j = 0; j < n; j++) args.push_back(half(xs[j], 0));
     for (size_t j = 0; j < n; j++) args.push_back(half(xs[j], 1));
-    xs = run_body(std::move(args));
+    const mx::Shape shape = args[0].shape();
+    xs = run_body(std::move(args), shape);
     r /= 2;
+    if (!tail.empty()) {
+      for (size_t j = 0; j < n; j++)
+        xs[j] = mx::concatenate(
+            {xs[j], mx::astype(tail[j], xs[j].dtype())}, -1);
+      r += 1;
+    }
   }
   for (size_t j = 0; j < n; j++) xs[j] = mx::squeeze(xs[j], -1);
   std::vector<mx::array> args(inits.begin(), inits.end());
   args.insert(args.end(), xs.begin(), xs.end());
-  return run_body(std::move(args));
+  return run_body(std::move(args), kept);
 }
 
 }  // namespace metaljax

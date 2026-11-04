@@ -48,22 +48,25 @@ to exactly those: everything else — XLA, MLIR/LLVM, StableHLO, protobuf, absl 
 is private extern, because dyld coalesces weak definitions across images and an
 unrestricted export table makes this plugin SIGSEGV at `dlopen` in a process
 that already holds TensorFlow or array_record (`coexist_test.py` is the
-contract, both load orders). The list is also why the dylib is 46 MB and not
-166. `GetPjrtApi` is the plugin; the other,
+contract, both load orders). The list is also why the dylib is about 45 MB (at
+XLA d8679698) and not 166. `GetPjrtApi` is the plugin; the other,
 `metaljax_native_set_callback_trampoline`, is the callback bridge (P13):
 `src/jax_plugins/metal/__init__.py` keeps the registry of Python callables that
 `jax.debug.print` / `pure_callback` / `io_callback` lower to and installs a
 ctypes callback here, so the GIL enters this plugin inside a user callback and
 nowhere else. Its C ABI is `runtime/host_callback.h`.
 
-XLA comes from the read-only `metaljax/xla-91888df6` checkout via
-`local_repository` (pinned to jax 0.11.2's XLA revision, built in WORKSPACE
-mode; `metaljax/xla` keeps jax 0.11.0's 131bf41 for older commits); MLX is
-our vendored build, staged in `src/metaljax/lib/mlx` by
+XLA comes from the read-only `metaljax/xla-d8679698` checkout via
+`local_repository` (pinned to jax 0.12.0's XLA revision, built in WORKSPACE
+mode on Bazel 8.7.0 -- Bazel 9 ignores WORKSPACE; `metaljax/xla-91888df6`
+keeps jax 0.11.2's XLA and `metaljax/xla` jax 0.11.0's 131bf41 for older
+commits); MLX is our vendored build, staged in `src/metaljax/lib/mlx` by
 `scripts/vendor_mlx.sh` and picked up through
 `third_party/mlx` (`METALJAX_MLX_DIR` overrides the location — that is also
-the build-level A/B lever between MLX trees). First build is ~7 minutes,
-everything after that is seconds (see `--disk_cache` in `.bazelrc`).
+the build-level A/B lever between MLX trees). A cold build is 5-17 minutes
+(6,000 actions: it depends on the load on the machine and on what the shared
+`--disk_cache` in `.bazelrc` already holds; an Xcode update needs `bazel clean
+--expunge` first), everything after that is seconds.
 
 `METALJAX_VERIFY_COMPILE=1` runs every executable a SECOND time op by op and
 reports any output that differs from the compiled path — the one divergence

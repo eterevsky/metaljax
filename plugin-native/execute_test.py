@@ -6514,6 +6514,25 @@ module @mla_two_span {
 """
 
 
+
+def _mla_totalorder_module():
+    """`_MLA_TWO_SPAN` with both mask gates TOTALORDER.
+
+    `AnalyzeMla` checks the gate against splat values as an IEEE `>=`; a
+    TOTALORDER GE orders -0 below +0 (metal_compare.h), so from 0.12.0 on
+    the recognizer bails on it and the chain runs literally (0.11.9 fused it
+    as IEEE).  jax only emits FLOAT here, so this hand-written variant is
+    the one program that pins the bail.  Its values cannot tell the orders
+    apart (the gate compares 0 and -2.4e38 with -1.2e38); what is pinned is
+    the bail and that the literal chain still matches CPU.
+    """
+    text = (_MLA_TWO_SPAN
+            .replace("%w16p, %thp, FLOAT", "%w16p, %thp, TOTALORDER")
+            .replace("%w16a, %tha, FLOAT", "%w16a, %tha, TOTALORDER"))
+    assert text.count("TOTALORDER") == 2
+    return text
+
+
 def _mla_gqa_two_span(dt, acc, d=4, t=(4, 2)):
     """maxtext's GROUPED-QUERY decode attention, as row 11 spells it.
 
@@ -11002,11 +11021,46 @@ def _p32_mla(subprocess, pathlib, re):
         return True, (f"{len(_mla_forms())} modules agree with jax-CPU, "
                       f"worst {e:.1e}")
 
+    def totalorder_gate_bails():
+        """A TOTALORDER mask gate is not the IEEE >= the recognizer checks
+        the mask values against: the recognizer must BAIL, naming the gate,
+        and the literal chain must still give jax-CPU's answer."""
+        import json
+        got = {}
+        for platform in ("metal", "cpu"):
+            child = dict(os.environ)
+            if platform == "cpu":
+                child.pop("METALJAX_PLUGIN_PATH", None)
+                child["JAX_PLATFORMS"] = "cpu"
+            child["METALJAX_DEBUG"] = "1"
+            proc = subprocess.run([sys.executable, here, "--mla-totalorder"],
+                                  env=child, capture_output=True, text=True)
+            if proc.returncode != 0:
+                return False, ((proc.stderr or proc.stdout
+                                ).splitlines()[-1][:110])
+            line = [ln for ln in proc.stdout.splitlines()
+                    if ln.startswith("MLA totalorder\t")]
+            if len(line) != 1:
+                return False, f"{platform}: no answer"
+            got[platform] = np.array(json.loads(line[0].split("\t", 1)[1]))
+            if platform == "metal":
+                if re.search(r"mla: matched a multi-span attention",
+                             proc.stderr):
+                    return False, "the TOTALORDER gate was fused"
+                why = "the mask gate is not an IEEE compare"
+                if f"mla: rejected a candidate ({why})" not in proc.stderr:
+                    return False, f"no bail naming '{why}'"
+        e = worst(got["metal"], got["cpu"])
+        if e > BAR["f32"]:
+            return False, f"literal chain {e:.2e} from jax-CPU"
+        return True, f"bailed on the gate; literal chain {e:.1e} from jax-CPU"
+
     return [("mla covers MLA and GQA", both_geometries_fire),
             ("mla kill switches fuse nothing", the_kill_switches_kill),
             ("mla fused == the literal chain",
              fused_agrees_with_the_literal_chain),
-            ("mla fused == jax-CPU", fused_agrees_with_cpu)]
+            ("mla fused == jax-CPU", fused_agrees_with_cpu),
+            ("mla TOTALORDER mask gate bails", totalorder_gate_bails)]
 
 
 def _p37_gqa(subprocess, pathlib, re):
@@ -14496,6 +14550,18 @@ def main():
                   f"{_json.dumps(np.asarray(out).astype(np.float64).ravel().tolist())}")
             print(f"GDN {label} state\t"
                   f"{_json.dumps(np.asarray(rec).astype(np.float64).ravel().tolist())}")
+        return 0
+    if len(sys.argv) > 1 and sys.argv[1] == "--mla-totalorder":
+        # `_mla_totalorder_module` through whichever backend the caller put
+        # in the environment; answer to stdout, narration to stderr.
+        if os.environ.get("JAX_PLATFORMS") != "cpu":
+            os.environ.setdefault("METALJAX_PLUGIN_PATH", str(_DEFAULT_DYLIB))
+            os.environ["JAX_PLATFORMS"] = "metal"
+        import json as _json
+        text = _mla_totalorder_module()
+        out = _run_module(text, _mla_inputs(text))[0]
+        print(f"MLA totalorder\t"
+              f"{_json.dumps(out.astype(np.float64).ravel().tolist())}")
         return 0
     if len(sys.argv) > 1 and sys.argv[1] == "--mla-forms":
         # Both decode-attention head geometries, through whichever backend

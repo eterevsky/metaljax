@@ -12,10 +12,11 @@ load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 # the *calling* package's repository -- i.e. against this workspace, where
 # //xla/tsl/... does not exist.  This is the same list from
 # xla/xla.default.bzl, re-spelled with @xla// / @tsl// prefixes; diff it
-# against XLA's whenever the pin moves.  (Last diffed at 91888df6: identical
-# targets.  Upstream now spells env_impl "@tsl//tsl/platform:env_impl", but
-# that is a deps-only cc_library wrapping @xla//xla/tsl/platform:env_impl --
-# the real target, which is what we name.)
+# against XLA's whenever the pin moves.  (Last diffed at d8679698: upstream
+# dropped memory_space_assignment_proto_cc_impl, now an empty placeholder
+# target, and so do we; the rest is identical.  Upstream spells env_impl
+# "@tsl//tsl/platform:env_impl", but that is a deps-only cc_library wrapping
+# @xla//xla/tsl/platform:env_impl -- the real target, which is what we name.)
 XLA_SHARED_OBJECT_SENSITIVE_DEPS = [
     "@xla//xla:autotune_results_proto_cc_impl",
     "@xla//xla:autotuning_proto_cc_impl",
@@ -26,7 +27,6 @@ XLA_SHARED_OBJECT_SENSITIVE_DEPS = [
     "@xla//xla/service:metrics_proto_cc_impl",
     "@xla//xla/service/gpu:backend_configs_cc_impl",
     "@xla//xla/service/gpu/model:hlo_op_profile_proto_cc_impl",
-    "@xla//xla/service/memory_space_assignment:memory_space_assignment_proto_cc_impl",
     "@xla//xla/stream_executor:device_description_proto_cc_impl",
     "@xla//xla/stream_executor:stream_executor_impl",
     "@xla//xla/stream_executor/cuda:cuda_compute_capability_proto_cc_impl",

@@ -1,28 +1,33 @@
 # Bazel workspace for the fully-native metaljax PJRT plugin (Stage 2).
 #
-# The XLA dependency is a *local* checkout (metaljax/xla-91888df6), pinned to
-# the exact commit jax 0.11.2 uses: 91888df6ce85102c30220e41d952065925e10886,
-# the archive_override in jax-v0.11.2/MODULE.bazel.  (Before 2026-09-23 the
-# pin was 131bf41, jax 0.11.0's XLA, in metaljax/xla -- which stays checked
-# out there for building older commits.)  Using local_repository instead of
-# tf_http_archive avoids re-downloading ~500 MB and is the arrangement JAX
-# itself documents for local XLA development.
+# The XLA dependency is a *local* checkout (metaljax/xla-d8679698), pinned to
+# the exact commit jax 0.12.0 / 0.12.0.1 use:
+# d867969800d4a8fd045505eabc65e1e66f30794f, the archive_override in
+# jax-v0.12.0.1/MODULE.bazel.  (Earlier pins stay checked out for building
+# older commits: 91888df6, jax 0.11.2's XLA, in metaljax/xla-91888df6 until
+# the jax 0.12 move; 131bf41, jax 0.11.0's, in metaljax/xla before
+# 2026-09-23.)  Using local_repository instead of tf_http_archive avoids
+# re-downloading ~500 MB and is the arrangement JAX itself documents for local
+# XLA development.
 #
-# jax 0.11.2 itself is bzlmod-only.  XLA at this pin defaults to bzlmod too
-# but still supports WORKSPACE mode behind its `--config=workspace` ("to be
-# removed after bzlmod migration is complete"); we stay on WORKSPACE and set
-# the same two flags that config sets directly in .bazelrc.
+# jax 0.12 itself is bzlmod-only (and on Bazel 9.2, which ignores WORKSPACE).
+# XLA at this pin defaults to bzlmod too but still supports WORKSPACE mode
+# behind its `--config=workspace` ("to be removed after bzlmod migration is
+# complete"; XLA CI still builds it); we stay on WORKSPACE with Bazel 8.7.0
+# (XLA's own .bazelversion) and set the same two flags that config sets
+# directly in .bazelrc.
 #
-# The load() cascade below mirrors xla-91888df6/WORKSPACE, with the Linux
-# register_toolchains() lines and the PJRT-wheel versioning repos
-# (nightly_timestamp, rc_number) dropped: we build C++ only, for macOS arm64.
+# The load() cascade below mirrors xla-d8679698/WORKSPACE (byte-identical to
+# 91888df6's), with the Linux register_toolchains() lines and the PJRT-wheel
+# versioning repos (nightly_timestamp, rc_number) dropped: we build C++ only,
+# for macOS arm64.
 # The GPU-vendor repository rules stay, as no-ops (see the note above them).
 # buildifier: disable=load-on-top
 workspace(name = "metaljax_plugin_native")
 
 local_repository(
     name = "xla",
-    path = "/Users/oleg/metaljax/xla-91888df6",
+    path = "/Users/oleg/metaljax/xla-d8679698",
 )
 
 load("@xla//:workspace4.bzl", "xla_workspace4")
@@ -37,9 +42,9 @@ load("@bazel_features//:deps.bzl", "bazel_features_deps")
 
 bazel_features_deps()
 
-# New at 91888df6 (mirrors xla-91888df6/WORKSPACE): rules_cc moved 0.2.0 ->
-# 0.2.20, whose WORKSPACE setup needs its compatibility proxy repo created
-# before anything loads rules_cc's cc_* rules.
+# New at 91888df6 (mirrors XLA's WORKSPACE): rules_cc moved 0.2.0 -> 0.2.20
+# (0.2.25 at d8679698), whose WORKSPACE setup needs its compatibility proxy
+# repo created before anything loads rules_cc's cc_* rules.
 load("@rules_cc//cc:extensions.bzl", "compatibility_proxy_repo")
 
 compatibility_proxy_repo()
