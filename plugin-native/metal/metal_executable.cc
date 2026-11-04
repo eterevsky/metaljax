@@ -27,18 +27,33 @@ Licensed under the Apache License, Version 2.0.
 #include "metal/metal_names.h"
 #include "metal/metal_recognize.h"
 #include "metal/metal_stream.h"
+#include "mhlo/transforms/passes.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/BuiltinAttributeInterfaces.h"
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
+#include "mlir/Pass/PassManager.h"
+#include "mlir/Transforms/Passes.h"
 #include "mlx/mlx.h"
 #include "program.h"
+#include "stablehlo/transforms/Passes.h"
+#include "stablehlo/transforms/optimization/Passes.h"
+#include "xla/debug_options_flags.h"
 #include "xla/hlo/ir/hlo_module.h"
+#include "xla/hlo/translate/mhlo_to_hlo/module_attributes_exporter.h"
 #include "xla/hlo/translate/stablehlo.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
+#include "xla/mlir/utils/error_util.h"
+#include "xla/mlir_hlo/stablehlo_ext/transforms/passes.h"
 #include "xla/pjrt/mlir_to_hlo.h"
 #include "xla/pjrt/pjrt_layout.h"
 #include "xla/pjrt/utils.h"
 #include "xla/service/computation_layout.h"
+#include "xla/service/hlo.pb.h"
+#include "xla/service/hlo_module_config.h"
 #include "xla/shape_layout.h"
 #include "xla/shape_util.h"
 #include "xla/tsl/platform/statusor.h"
@@ -750,6 +765,117 @@ std::vector<std::shared_ptr<const xla::PjRtLayout>> SpecLayouts(
   return layouts;
 }
 
+// The jax name of the first constant element type in `module` that XLA's HLO
+// exporter cannot spell, if any.
+//
+// That is float6_e2m3fn and float6_e3m2fn (at XLA d8679698), for two
+// independent reasons, either of which kills the process instead of failing
+// the conversion:
+//  - `mhlo::CreateLiteralFromAttribute` (literal_exporter.cc) treats an f6
+//    element as a whole byte -- XLA's bit width for F6 is sizeof() -- and reads
+//    it through `DenseElementsAttr::getValues<tsl::float6_*>()`, which MLIR
+//    refuses for a 6-bit element type (isValidIntOrFloat: 6 != 8), and the
+//    exporter iterates the failed FailureOr anyway: a dense constant SIGSEGVs
+//    there; a splat one reads its one value through it and dies at the
+//    next point instead;
+//  - `LiteralBase::Piece::WriteToProto` has no F6 case (literal.cc:2746,
+//    LOG(FATAL) "Unhandled primitive type F6E2M3FN"), and an HLO constant is a
+//    literal proto twice over: XlaBuilder::ConstantLiteral serializes it, and
+//    so does PJRT's OptimizedProgram (ToProtoWithConfig) on the way to jaxlib.
+// XLA:CPU compiles through the same exporter (MlirToXlaComputation) and dies
+// the same way on these modules, so there is no text of its to match.
+//
+// Every ElementsAttr counts, not only `stablehlo.constant`'s: the exporter
+// also builds literals from a custom call's `mhlo.literal`.
+std::optional<std::string> UnexportableConstantType(mlir::ModuleOp module) {
+  std::optional<std::string> found;
+  module->walk([&](mlir::Operation* op) {
+    for (const mlir::NamedAttribute& attr : op->getAttrs()) {
+      auto elements = mlir::dyn_cast<mlir::ElementsAttr>(attr.getValue());
+      if (!elements) continue;
+      mlir::Type type = elements.getElementType();
+      if (mlir::isa<mlir::Float6E2M3FNType>(type)) {
+        found = "float6_e2m3fn";
+      } else if (mlir::isa<mlir::Float6E3M2FNType>(type)) {
+        found = "float6_e3m2fn";
+      }
+      if (found.has_value()) return mlir::WalkResult::interrupt();
+    }
+    return mlir::WalkResult::advance();
+  });
+  return found;
+}
+
+// `xla::ConvertStablehloToHlo`, in its two halves, with the module the HLO
+// exporter is about to read checked in between (UnexportableConstantType).
+// The check has to sit THERE, after XLA's own pre-export passes, not on the
+// module as compiled: the optimizer among them folds constants, so a program
+// holding no f6 constant at all -- `asarray(f32 constant).astype(f6)` -- has
+// one by the time the exporter runs.
+//
+// The first half is ConvertStablehloToHlo's `StablehloToMhlo(module,
+// /*run_canonicalizer=*/true)` (xla/hlo/translate/stablehlo.cc, anonymous
+// there), pass for pass; the second is XLA's public converter with the
+// optimizer OFF (ConvertStablehloWithManyArgsToHloProto), which repeats the
+// list's unconditional part -- CHLO recomposition, symbol DCE, the two CHLO
+// legalizations and constant sinking, no-ops on a module that has just been
+// through them -- so the exporter sees exactly the module checked.  That holds
+// as long as the unconditional part creates no constants; if an XLA bump
+// moves a folding pass into it, the folded-f6 case of tests/test_hlo_text.py
+// aborts.  Compare the list with stablehlo.cc at every XLA bump.  Then
+// ConvertStablehloToHloInternal's tail: the module config from the proto plus
+// the module's own attributes.
+//
+// The optimizer folds finite-only float types (f4e2m1fn, f6*) through APFloat,
+// which has no NaN or Inf for them: a fold that produces one is UB upstream
+// (it comes out 0 in this -c opt build), so for those corner values the text
+// can differ from what the executable computes.
+absl::StatusOr<std::unique_ptr<xla::HloModule>> ExportCheckedHloModule(
+    mlir::ModuleOp module, bool* refused) {
+  *refused = false;
+  mlir::MLIRContext* context = module->getContext();
+  {
+    mlir::PassManager pm(context);
+    // XLA verifies only in debug builds (tsl::kIsDebugBuild); this plugin
+    // builds -c opt.
+    pm.enableVerifier(false);
+    pm.addNestedPass<mlir::func::FuncOp>(
+        mlir::stablehlo_ext::createChloRecomposeOpsPass());
+    pm.addPass(mlir::createSymbolDCEPass());
+    pm.addNestedPass<mlir::func::FuncOp>(
+        mlir::mhlo::createChloLegalizeToHighLevelMhloPass());
+    pm.addNestedPass<mlir::func::FuncOp>(
+        mlir::stablehlo::createChloLegalizeToStablehloPass());
+    pm.addNestedPass<mlir::func::FuncOp>(
+        mlir::stablehlo::createStablehloTargetIndependentOptimizationPass({
+            /*assumeNoUndeclaredSideEffects=*/true,
+        }));
+    pm.addPass(mlir::stablehlo_ext::
+                   createStablehloSanitizeDiscardableAttributesPass());
+    pm.addNestedPass<mlir::func::FuncOp>(
+        mlir::stablehlo_ext::createSinkConstantsToControlFlowPass());
+    mlir::BaseScopedDiagnosticHandler diagnostic_handler(context);
+    if (mlir::failed(pm.run(module))) return diagnostic_handler.ConsumeStatus();
+  }
+  if (std::optional<std::string> type = UnexportableConstantType(module)) {
+    *refused = true;
+    return absl::UnimplementedError(absl::StrCat(
+        "it holds a ", *type,
+        " constant, which XLA's HLO literals cannot encode (the exporter and "
+        "the literal proto have no ", *type,
+        " path; XLA:CPU aborts on the same module)"));
+  }
+  xla::HloProto hlo_proto;
+  ABSL_RETURN_IF_ERROR(xla::ConvertStablehloWithManyArgsToHloProto(
+      module, &hlo_proto, /*use_tuple_args=*/false));
+  const xla::HloModuleProto& module_proto = hlo_proto.hlo_module();
+  ABSL_ASSIGN_OR_RETURN(xla::HloModuleConfig config,
+                        xla::HloModule::CreateModuleConfigFromProto(
+                            module_proto, xla::GetDebugOptionsFromFlags()));
+  mlir::mhlo::ExportHloModuleConfig(config, module);
+  return xla::HloModule::CreateFromProto(module_proto, config);
+}
+
 }  // namespace
 
 absl::StatusOr<std::vector<std::shared_ptr<const xla::PjRtLayout>>>
@@ -778,9 +904,10 @@ MetalExecutable::GetHloModules() const {
           "metaljax-native: cannot re-read this executable's program: ",
           module.status().message()));
     }
+    bool refused = false;
     absl::StatusOr<std::unique_ptr<xla::HloModule>> hlo =
-        xla::ConvertStablehloToHlo(**module);
-    if (!hlo.ok()) {
+        ExportCheckedHloModule(**module, &refused);
+    if (!hlo.ok() && !refused) {
       // Shardy ops (`sdy.sharding_constraint`, which jax 0.12 puts into
       // single-device programs too) have no HLO form; XLA's own compile
       // exports them first (mlir_to_hlo.cc MlirToXlaComputation).  Only on
@@ -791,7 +918,9 @@ MetalExecutable::GetHloModules() const {
       // metal_c_pjrt.cc -- this runs when a caller asks for the program
       // itself, OptimizedProgram: `compiled.as_text()`.)
       // Re-read, since the failed conversion may have left the module half
-      // legalized.
+      // legalized.  (Not after a refused constant: exporting Shardy cannot
+      // change a constant's type, so that answer is final.  A refusal on the
+      // retry replaces the Shardy error, since it names the real reason.)
       mlir::MLIRContext retry_context;
       absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> fresh =
           xla::ParseMlirModuleString(lowered_->stablehlo, retry_context);
@@ -800,8 +929,8 @@ MetalExecutable::GetHloModules() const {
                      : fresh.status();
       if (exported.ok()) {
         absl::StatusOr<std::unique_ptr<xla::HloModule>> again =
-            xla::ConvertStablehloToHlo(**fresh);
-        if (again.ok()) hlo = std::move(again);
+            ExportCheckedHloModule(**fresh, &refused);
+        if (again.ok() || refused) hlo = std::move(again);
       }
     }
     if (!hlo.ok()) {

@@ -74,7 +74,11 @@ class MetalExecutable final : public xla::PjRtExecutable {
   // of a debugging surface should pay per compile, and a module using
   // something the HLO exporter cannot spell must degrade to `None` rather than
   // failing a compile that is otherwise fine -- hence UNIMPLEMENTED, which is
-  // the code jax's `as_text` catches.
+  // the code jax's `as_text` catches.  A float6 constant is such a something,
+  // except that XLA's exporter answers it by killing the process (SIGSEGV or
+  // LOG(FATAL)), so the module is checked, after XLA's own pre-export passes,
+  // before the exporter reads it (metal_executable.cc
+  // ExportCheckedHloModule).
   absl::StatusOr<std::vector<std::shared_ptr<xla::HloModule>>> GetHloModules()
       const override;
 
