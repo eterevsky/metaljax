@@ -19,6 +19,7 @@ Licensed under the Apache License, Version 2.0.
 
 #include <sys/sysctl.h>   // hw.memsize: the footprint target's denominator
 
+#include "absl/algorithm/container.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -515,6 +516,95 @@ void StridedGather(const char* base, char* dst, absl::Span<int64_t const> dims,
   }
 }
 
+// A caller's layout as this backend can honour it: a dense PERMUTATION of a
+// rank-`rank` value's dims, kept as metadata (MetalBuffer::Physical lays the
+// bytes out that way when they leave as bytes).  The shared reader
+// (metal_lowering.h DensePermutationLayout), so a device_put buffer and a
+// program's `mhlo.layout_mode` always agree -- nullopt for the default
+// row-major order, a sub-byte E(bits) normalized away, and what has no
+// dense-permutation meaning declined by name.  A memory space spelled inside
+// the layout is placement, which the caller's memory space already says, so
+// the host and default spaces are accepted and dropped -- PjRtLayout drops
+// it too -- and any other declines.
+absl::StatusOr<std::optional<xla::Layout>> DenseLayout(
+    const xla::Layout& requested, size_t rank, absl::string_view what) {
+  absl::StatusOr<std::optional<xla::Layout>> dense =
+      DensePermutationLayout(requested, rank, /*host_space_ok=*/true);
+  if (!dense.ok()) {
+    return absl::UnimplementedError(absl::StrCat(
+        "metaljax-native: a ", what, " of ", requested.ToString(),
+        " for a rank-", rank, " value (", dense.status().message(), ")"));
+  }
+  return dense;
+}
+
+// Layouts given in the COMPILE OPTIONS rather than the module -- what a PJRT
+// caller that is not jax uses: `CompileOptions.argument_layouts` and
+// `ExecutableBuildOptions.result_layout`.  XLA:CPU's rule, followed exactly
+// (cpu_client.cc SetupMlirCompilation): argument layouts given means the
+// compile-option path -- every parameter takes its given layout (default
+// where a shape has none), the result takes `result_layout` if set and the
+// default otherwise, and the module's `mhlo.layout_mode`s are ignored.
+// Without argument layouts the module decides and `result_layout` is
+// overwritten by its layout modes (LayoutModesToXla), so it is ignored here
+// too.  Same dense-permutation rule as everywhere else.
+absl::Status ApplyCompileOptionLayouts(const xla::CompileOptions& options,
+                                       LoweredProgram& lowered) {
+  if (!options.argument_layouts.has_value()) return absl::OkStatus();
+  auto apply = [](const xla::Shape& given, ValueSpec& spec,
+                  absl::string_view what) -> absl::Status {
+    if (spec.type == xla::TOKEN) return absl::OkStatus();
+    if (!given.IsArray() || given.element_type() != spec.type ||
+        !absl::c_equal(given.dimensions(), spec.dims)) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "metaljax-native: the compile options give ", what, " the shape ",
+          xla::ShapeUtil::HumanStringWithLayout(given), ", the program has ",
+          xla::ShapeUtil::HumanString(spec.shape())));
+    }
+    spec.layout.reset();
+    if (!given.has_layout()) return absl::OkStatus();
+    ASSIGN_OR_RETURN(spec.layout,
+                     DenseLayout(given.layout(), spec.dims.size(),
+                                 absl::StrCat(what, " layout")));
+    return absl::OkStatus();
+  };
+  const std::vector<xla::Shape>& args = *options.argument_layouts;
+  if (args.size() != lowered.parameters.size()) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "CompileOptions specify %d argument layouts, but computation has %d "
+        "arguments",
+        args.size(), lowered.parameters.size()));
+  }
+  for (size_t i = 0; i < args.size(); i++)
+    RETURN_IF_ERROR(apply(args[i], lowered.parameters[i],
+                          absl::StrCat("argument ", i)));
+  for (ValueSpec& r : lowered.results) r.layout.reset();
+  const xla::Shape* result =
+      options.executable_build_options.result_layout();
+  if (result == nullptr) return absl::OkStatus();
+  // The program's result is the TUPLE of main's results (GetOutputShapes);
+  // a lone array names a single result.
+  if (result->IsTuple()) {
+    if (result->tuple_shapes().size() != lowered.results.size()) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "metaljax-native: the compile options' result layout has %d "
+          "elements, the program has %d results",
+          result->tuple_shapes().size(), lowered.results.size()));
+    }
+    for (size_t j = 0; j < lowered.results.size(); j++)
+      RETURN_IF_ERROR(apply(result->tuple_shapes(j), lowered.results[j],
+                            absl::StrCat("result ", j)));
+    return absl::OkStatus();
+  }
+  if (lowered.results.size() != 1) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "metaljax-native: the compile options' result layout is one array, "
+        "the program has %d results",
+        lowered.results.size()));
+  }
+  return apply(*result, lowered.results[0], "result 0");
+}
+
 }  // namespace
 
 absl::StatusOr<std::unique_ptr<xla::PjRtBuffer>>
@@ -530,10 +620,15 @@ MetalClient::BufferFromHostBuffer(
         absl::StrCat("metaljax-native: no host transfer for ",
                      xla::PrimitiveType_Name(type)));
   }
-  if (device_layout != nullptr &&
-      !xla::LayoutUtil::IsMonotonicWithDim0Major(*device_layout)) {
-    return absl::UnimplementedError(
-        "metaljax-native handles row-major layouts only.");
+  // A requested DEVICE layout is honoured as metadata, like a program's
+  // `mhlo.layout_mode` (metal_lowering.cc ReadLayoutMode): the bytes still
+  // land as the dense row-major logical value every execute reads, and the
+  // buffer reports the layout and lays its bytes out that way only when they
+  // leave as bytes (MetalBuffer::Physical).
+  std::optional<xla::Layout> layout;
+  if (device_layout != nullptr) {
+    ASSIGN_OR_RETURN(layout,
+                     DenseLayout(*device_layout, dims.size(), "device layout"));
   }
   if (byte_strides.has_value() && byte_strides->size() != dims.size()) {
     return absl::InvalidArgumentError(
@@ -567,8 +662,10 @@ MetalClient::BufferFromHostBuffer(
     // one every ingest path takes.
     ingest_account(static_cast<int64_t>(array.nbytes()));
     if (on_done_with_host_buffer) std::move(on_done_with_host_buffer)();
+    xla::Shape buffer_shape = xla::ShapeUtil::MakeShape(type, dims);
+    if (layout.has_value()) *buffer_shape.mutable_layout() = *layout;
     return std::make_unique<MetalBuffer>(this, space, devices_.front(),
-                                         xla::ShapeUtil::MakeShape(type, dims),
+                                         std::move(buffer_shape),
                                          std::move(array));
   };
 
@@ -739,6 +836,7 @@ MetalClient::CompileAndLoad(xla::MaybeOwningMlirModule module,
   }
 
   ASSIGN_OR_RETURN(LoweredProgram lowered, LowerModule(mlir_module));
+  RETURN_IF_ERROR(ApplyCompileOptionLayouts(options, lowered));
   // Keep the program this executable runs, so that PJRT's `OptimizedProgram`
   // can hand it back (`MetalExecutable::GetHloModules`).  Bytecode, written
   // once here: the module belongs to this call, and printing it as text would

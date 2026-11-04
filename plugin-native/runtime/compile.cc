@@ -54,7 +54,9 @@ class SpecScope {
 
 // ops.control._anchor_outputs: give constant outputs a bitwise-exact data
 // dependency on an input. where(x == x, out, out) == out for every bit
-// pattern (both branches are `out`), but the result is a computed node, not
+// pattern (both branches are `out`; `bitwise_where` selects a float's bits
+// as integers, since a float select loses a bf16 NaN's sign -- dtypes.cc),
+// but the result is a computed node, not
 // a constant MLX's compiler can bake into a table KEYED BY VALUE -- where
 // two equal-valued constant outputs collide and the compiled call dies with
 // unordered_map::at.
@@ -73,7 +75,7 @@ void anchor_outputs(std::vector<mx::array>& outs,
   if (!anchor) return;
   for (int i : underived) {
     if (i >= 0 && static_cast<size_t>(i) < outs.size())
-      outs[i] = mx::where(*anchor, outs[i], outs[i]);
+      outs[i] = bitwise_where(*anchor, outs[i]);
   }
 }
 

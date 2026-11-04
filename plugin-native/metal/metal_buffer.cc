@@ -14,12 +14,14 @@ Licensed under the Apache License, Version 2.0.
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
+#include "absl/types/span.h"
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/APInt.h"
 #include "metal/metal_dtypes.h"
@@ -27,6 +29,8 @@ Licensed under the Apache License, Version 2.0.
 #include "mlx/mlx.h"
 #include "program.h"
 #include "xla/future.h"
+#include "xla/layout.h"
+#include "xla/layout_util.h"
 #include "xla/literal.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -46,6 +50,33 @@ MetalBuffer::MetalBuffer(xla::PjRtClient* client,
       shape_(std::move(shape)),
       array_(std::move(array)) {}
 
+namespace {
+
+// `a.eval()`, with what MLX throws turned into a status instead of crossing
+// the PJRT C API (where an exception aborts the process).  Metal's
+// live-buffer limit (`is_resource_limit`), an allocation MLX could not make
+// ("[malloc] Unable to allocate", a buffer over the device's maximum) and a
+// governor refusal are RESOURCE_EXHAUSTED -- the machine saying no, the
+// no-panic contract's acceptable outcome -- and anything else is INTERNAL.
+// MLX already gives its cache back before it raises the limit (allocator.cpp
+// malloc), so there is nothing to clear and retry here.
+absl::Status Evaluated(mx::array& a, const char* what) {
+  try {
+    a.eval();
+  } catch (const std::exception& e) {
+    const std::string msg = e.what();
+    if (is_resource_limit(e) || is_oom(e) ||
+        msg.find("malloc]") != std::string::npos) {
+      return absl::ResourceExhaustedError(
+          absl::StrCat("metaljax: ", what, ": ", msg));
+    }
+    return absl::InternalError(absl::StrCat("metaljax: ", what, ": ", msg));
+  }
+  return absl::OkStatus();
+}
+
+}  // namespace
+
 absl::StatusOr<mx::array> MetalBuffer::Settled() const {
   if (deleted_ || !array_.has_value()) {
     return absl::FailedPreconditionError("metaljax: buffer has been deleted.");
@@ -59,11 +90,11 @@ absl::StatusOr<mx::array> MetalBuffer::Settled() const {
   // buffer -- where `eval` on a value that is already available returns in
   // 0.1us (notes/cpp-migration-plan.md, the M5c deficit).
   mx::array c = *array_;
-  c.eval();
+  RETURN_IF_ERROR(Evaluated(c, "settling a buffer"));
   if (!c.flags().row_contiguous ||
       c.data_size() != static_cast<size_t>(c.size())) {
     c = mx::contiguous(c);
-    c.eval();
+    RETURN_IF_ERROR(Evaluated(c, "gathering a buffer's view"));
     // ...and KEEP it.  A buffer whose array is a view (every `jnp.ones` is a
     // broadcast of one element) would otherwise gather afresh on every read,
     // which costs the gather each time and, worse, gives
@@ -76,9 +107,89 @@ absl::StatusOr<mx::array> MetalBuffer::Settled() const {
   return c;
 }
 
-absl::StatusOr<size_t> MetalBuffer::CopyOut(void* dst, size_t dst_size,
-                                            size_t src_offset) const {
-  ASSIGN_OR_RETURN(mx::array c, Settled());
+namespace {
+
+// True when `minor_to_major` is the dense row-major order (minor first, so
+// descending): the order MLX stores every array in.
+bool IsRowMajor(absl::Span<const int64_t> minor_to_major) {
+  const size_t rank = minor_to_major.size();
+  for (size_t i = 0; i < rank; i++)
+    if (minor_to_major[i] != static_cast<int64_t>(rank - 1 - i)) return false;
+  return true;
+}
+
+}  // namespace
+
+bool MetalBuffer::HasRowMajorLayout() const {
+  return !shape_.IsArray() || !shape_.has_layout() ||
+         IsRowMajor(shape_.layout().minor_to_major());
+}
+
+absl::StatusOr<mx::array> MetalBuffer::Relaid(
+    const mx::array& logical, absl::Span<const int64_t> minor_to_major) const {
+  const size_t rank = minor_to_major.size();
+  if (rank != logical.shape().size()) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "metaljax: a rank-%d layout for a rank-%d buffer", rank,
+        logical.shape().size()));
+  }
+  // Major-to-minor is the transpose that puts the physical order's major dim
+  // first; its row-major storage IS the layout's byte order.
+  std::vector<int> perm(rank);
+  for (size_t i = 0; i < rank; i++)
+    perm[i] = static_cast<int>(minor_to_major[rank - 1 - i]);
+  BindThread();
+  SubmissionGuard submission = SubmissionLock();
+  // A second copy of the value comes into being, so the governor sees it
+  // first (the no-panic contract), as CopyToMemorySpace's does.
+  try {
+    governor_admit(static_cast<int64_t>(logical.nbytes()), MemWhere::kIngest);
+  } catch (const std::exception& e) {
+    return absl::ResourceExhaustedError(e.what());
+  }
+  // `contiguous` short-circuits when the transpose only moves unit dims: the
+  // bytes are then already in the layout's order, and sharing them is right.
+  mx::array t = mx::contiguous(mx::transpose(logical, perm));
+  RETURN_IF_ERROR(Evaluated(t, "relaying a buffer out"));
+  return t;
+}
+
+absl::StatusOr<mx::array> MetalBuffer::Physical() const {
+  if (HasRowMajorLayout()) return Settled();
+  ASSIGN_OR_RETURN(mx::array logical, Settled());   // also the deleted check
+  BindThread();
+  SubmissionGuard submission = SubmissionLock();
+  if (!physical_.has_value()) {
+    ASSIGN_OR_RETURN(mx::array p,
+                     Relaid(logical, shape_.layout().minor_to_major()));
+    physical_ = std::move(p);
+  }
+  return *physical_;
+}
+
+absl::StatusOr<mx::array> MetalBuffer::InOrder(
+    absl::Span<const int64_t> minor_to_major) const {
+  if (IsRowMajor(minor_to_major)) return Settled();
+  ASSIGN_OR_RETURN(mx::array logical, Settled());   // also the deleted check
+  {
+    // The kept physical copy, when a raw reader already made one.
+    BindThread();
+    SubmissionGuard submission = SubmissionLock();
+    if (physical_.has_value() && !HasRowMajorLayout() &&
+        minor_to_major ==
+            absl::MakeConstSpan(shape_.layout().minor_to_major()))
+      return *physical_;
+  }
+  // Otherwise a TRANSIENT relayout, freed when the caller is done with it: a
+  // host read (np.asarray of a laid-out array) must not leave a second copy
+  // of the value resident for the buffer's whole life -- only the raw-pointer
+  // readers need one (Physical).
+  return Relaid(logical, minor_to_major);
+}
+
+absl::StatusOr<size_t> MetalBuffer::CopyOut(const mx::array& c, void* dst,
+                                            size_t dst_size,
+                                            size_t src_offset) {
   const size_t src_size = c.nbytes();
   if (src_offset > src_size) {
     return absl::InvalidArgumentError(absl::StrFormat(
@@ -129,13 +240,30 @@ xla::Future<> MetalBuffer::ToLiteral(xla::MutableLiteralBase* literal) {
         xla::PrimitiveType_Name(shape_.element_type()))));
   }
   const size_t dst_size = literal->size_bytes();
+  // The transfer respects the LITERAL's layout (PJRT's contract): jax gives a
+  // host array the buffer's own layout (py_array.cc HostShapeForArray, which
+  // turns it into numpy byte strides), and the C API hands a literal the
+  // device layout when the caller names none.  Row-major is the logical
+  // array as it stands; any other order is the value relaid into it, so
+  // every element loop below reads a dense array in the literal's order.
+  // A literal with no layout at all reads as row-major.
+  const xla::Layout literal_layout =
+      literal->shape().has_layout()
+          ? literal->shape().layout()
+          : xla::LayoutUtil::GetDefaultLayoutForShape(literal->shape());
+  const absl::Span<const int64_t> order = literal_layout.minor_to_major();
+  if (order.size() != literal->shape().dimensions().size() ||
+      !literal_layout.tiles().empty()) {
+    return xla::Future<>(absl::InvalidArgumentError(
+        "metaljax: host literals must have a dense layout of their own rank."));
+  }
   if (wire->emulated >= 0) {
     // An emulated grid: the device holds VALUES in a wider dtype, so the wire
     // byte has to be re-encoded per element.  Rounding is RNE and overflow is
     // the format's own rule (an infinity, a NaN, or saturation), which is what
     // llvm::APFloat implements and what ml_dtypes -- the reference the CPU
     // backend's answers come from -- implements too.
-    absl::StatusOr<mx::array> settled = Settled();
+    absl::StatusOr<mx::array> settled = InOrder(order);
     if (!settled.ok()) return xla::Future<>(settled.status());
     const int64_t n = settled->size();
     if (dst_size != static_cast<size_t>(n)) {
@@ -177,14 +305,16 @@ xla::Future<> MetalBuffer::ToLiteral(xla::MutableLiteralBase* literal) {
     return xla::Future<>(absl::OkStatus());
   }
   if (!wire->widen) {
+    absl::StatusOr<mx::array> src = InOrder(order);
+    if (!src.ok()) return xla::Future<>(src.status());
     absl::StatusOr<size_t> copied =
-        CopyOut(literal->untyped_data(), dst_size, /*src_offset=*/0);
+        CopyOut(*src, literal->untyped_data(), dst_size, /*src_offset=*/0);
     if (!copied.ok()) return xla::Future<>(copied.status());
     return xla::Future<>(absl::OkStatus());
   }
   // f64/c128: the device holds f32/c64, so widen on the way out.  Same
   // float->double conversion numpy's astype would do.
-  absl::StatusOr<mx::array> settled = Settled();
+  absl::StatusOr<mx::array> settled = InOrder(order);
   if (!settled.ok()) return xla::Future<>(settled.status());
   const int64_t scalars = settled->size() * wire->lanes;
   if (dst_size != static_cast<size_t>(scalars) * sizeof(double)) {
@@ -236,8 +366,18 @@ xla::Future<> MetalBuffer::CopyRawToHost(void* dst, int64_t offset,
         "metaljax: raw host copies of f64/c128 or emulated sub-byte buffers "
         "are not supported (their device storage is not the wire's bits)."));
   }
-  absl::StatusOr<size_t> copied = CopyOut(
-      dst, static_cast<size_t>(transfer_size), static_cast<size_t>(offset));
+  // RAW: the bytes as they sit in the buffer's own layout.  Through InOrder,
+  // not Physical: a raw copy needs those bytes for the length of this call
+  // only, so it reuses the kept copy when the external reference already
+  // made one and is a TRANSIENT relayout otherwise -- only a pointer reader
+  // needs storage that outlives the call.
+  absl::StatusOr<mx::array> physical =
+      HasRowMajorLayout() ? Settled()
+                          : InOrder(shape_.layout().minor_to_major());
+  if (!physical.ok()) return xla::Future<>(physical.status());
+  absl::StatusOr<size_t> copied =
+      CopyOut(*physical, dst, static_cast<size_t>(transfer_size),
+              static_cast<size_t>(offset));
   if (!copied.ok()) {
     return xla::Future<>(copied.status());
   }
@@ -246,6 +386,7 @@ xla::Future<> MetalBuffer::CopyRawToHost(void* dst, int64_t offset,
 
 void MetalBuffer::Delete() {
   array_.reset();
+  physical_.reset();
   deleted_ = true;
 }
 
@@ -281,8 +422,11 @@ MetalBuffer::AcquireExternalReference() {
   // Settled first: an unevaluated array has no storage to point at, and this
   // is what jax reads through `unsafe_buffer_pointer` to check XLA's no-alias
   // contract -- two buffers that share storage must come back equal here, and
-  // two that do not must not.
-  ASSIGN_OR_RETURN(mx::array settled, Settled());
+  // two that do not must not.  PHYSICAL, because the reader interprets these
+  // bytes through the buffer's layout: for a non-row-major buffer that is the
+  // kept relayout, one per buffer, alive as long as the buffer (the pointer
+  // must stay valid and stable after this call returns).
+  ASSIGN_OR_RETURN(mx::array settled, Physical());
   return std::make_unique<MetalExternalReference>(std::move(settled));
 }
 

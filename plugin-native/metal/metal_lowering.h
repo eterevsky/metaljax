@@ -26,6 +26,7 @@ Licensed under the Apache License, Version 2.0.
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -33,6 +34,7 @@ Licensed under the Apache License, Version 2.0.
 #include "mlir/IR/BuiltinOps.h"
 #include "mlx/dtype.h"
 #include "program.h"
+#include "xla/layout.h"
 #include "xla/shape.h"
 #include "xla/xla_data.pb.h"
 
@@ -52,10 +54,44 @@ struct ValueSpec {
   // at the space the CALLER asked for, and jax's `sharding.memory_kind` and
   // `GetOutputMemoryKinds` answer with it instead of assuming "device".
   bool host_memory = false;
+  // The caller-requested PHYSICAL layout (`mhlo.layout_mode` on main's
+  // argument or result), when it is not the default dense row-major one.
+  // Metadata only: the device array is always the dense row-major LOGICAL
+  // value -- a layout never changes values, so the tape never sees it -- and
+  // the buffer that carries this layout materialises the physical order only
+  // when bytes leave as bytes (MetalBuffer::Physical).  Unset means default,
+  // so the default path pays nothing.
+  std::optional<xla::Layout> layout;
 
+  // The PJRT shape: dims plus the layout above (the default one when unset).
   xla::Shape shape() const;
   int64_t element_count() const;
 };
+
+// A caller's layout for a rank-`rank` value as this backend honours it --
+// the ONE reader every layout a caller can hand in goes through
+// (`mhlo.layout_mode`, BufferFromHostBuffer's device_layout, the compile
+// options), so two arrays with the "same" layout always report the same one.
+//
+//   * nullopt: the default dense row-major order -- nothing to carry.
+//   * a layout: a dense PERMUTATION, normalized to its minor_to_major alone.
+//     In particular `element_size_in_bits` is dropped: jax spells E(bits)
+//     into every sub-byte integer layout whose tiling is `()` (layout.py
+//     `_to_xla_layout`, i.e. any layout taken from an array's `.format`), but
+//     this backend stores int4/uint4/int2/uint2 UNPACKED, one element per
+//     byte, and its default layouts report 0 -- kept, E(4) on a parameter
+//     never matched the E(0) of the buffer passed to it, and jax relaid in a
+//     loop (RecursionError) where XLA:CPU runs.  jax compares only
+//     major_to_minor for a tiling-`()` request (pxla.py
+//     is_user_xla_layout_equal), so dropping it is invisible to the caller.
+//   * UNIMPLEMENTED (message = the reason alone; callers prefix what was
+//     asked): what has no dense-permutation meaning -- tiles, split configs,
+//     tail padding, a dynamic-shape prefix, a minor_to_major that is not a
+//     permutation of the value's dims, and a memory space other than the
+//     default (or the host one when `host_space_ok`, which is dropped: the
+//     buffer's memory space says placement, as PjRtLayout does).
+absl::StatusOr<std::optional<xla::Layout>> DensePermutationLayout(
+    const xla::Layout& requested, size_t rank, bool host_space_ok);
 
 struct LoweredProgram {
   std::shared_ptr<Program> program;

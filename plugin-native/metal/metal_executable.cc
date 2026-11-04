@@ -31,11 +31,15 @@ Licensed under the Apache License, Version 2.0.
 #include "mlir/IR/OwningOpRef.h"
 #include "mlx/mlx.h"
 #include "program.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/translate/stablehlo.h"
+#include "xla/layout.h"
 #include "xla/layout_util.h"
 #include "xla/pjrt/mlir_to_hlo.h"
 #include "xla/pjrt/pjrt_layout.h"
 #include "xla/pjrt/utils.h"
+#include "xla/service/computation_layout.h"
+#include "xla/shape_layout.h"
 #include "xla/shape_util.h"
 #include "xla/tsl/platform/statusor.h"
 
@@ -270,6 +274,14 @@ std::shared_ptr<const LoweredProgram> MetalLoadedExecutable::Tape(
   if (fused->parameters.size() != lowered_->parameters.size() ||
       fused->results.size() != lowered_->results.size())
     return lowered_;
+  // ...including the layouts it reported: the re-lowering reads the module's
+  // `mhlo.layout_mode`s again, but a compile-option layout
+  // (metal_client.cc ApplyCompileOptionLayouts) lives only on lowered_, and
+  // the output buffers take theirs from whichever tape ran.
+  for (size_t i = 0; i < fused->parameters.size(); i++)
+    fused->parameters[i].layout = lowered_->parameters[i].layout;
+  for (size_t j = 0; j < fused->results.size(); j++)
+    fused->results[j].layout = lowered_->results[j].layout;
   fused->stablehlo = lowered_->stablehlo;
   if (kDebug) {
     std::fprintf(stderr,
@@ -361,6 +373,11 @@ MetalLoadedExecutable::RunOnce(
           "metaljax-native: argument %d is %s, the program expects %s", i,
           ShapeString(a), xla::ShapeUtil::HumanString(spec.shape())));
     }
+    // The argument's LAYOUT is not compared with the parameter's: every
+    // buffer holds its dense row-major LOGICAL value whatever layout it
+    // reports (MetalBuffer::Physical), so any layout computes the same thing.
+    // Matching layouts is jax's job and it does it before calling (a
+    // mismatched array is relaid by a device_put first).
     const bool must_donate =
         donated.contains(static_cast<int>(i)) &&
         !options.non_donatable_input_indices.contains(static_cast<int>(i));
@@ -675,15 +692,60 @@ MetalExecutable::GetCostAnalysis() const {
 
 namespace {
 
-std::vector<std::shared_ptr<const xla::PjRtLayout>> DefaultLayouts(
+// The HLO view's entry layout is the executable's own I/O contract: each
+// parameter's and result's layout as Get{Parameter,Output}Layouts report it,
+// plus the host memory space (XLA's `S(5)`) for a pinned_host value.  The
+// converter leaves the default layout everywhere -- it reads no
+// `mhlo.layout_mode` or `mhlo.memory_kind` -- so without this the text view
+// of a non-default executable would describe a different program.
+void SetEntryLayouts(const std::vector<ValueSpec>& params,
+                     const std::vector<ValueSpec>& results,
+                     xla::HloModule& hlo) {
+  auto spec_layout = [](const ValueSpec& spec) {
+    xla::Layout layout =
+        spec.layout.has_value()
+            ? *spec.layout
+            : xla::LayoutUtil::GetDefaultLayoutForShape(spec.shape());
+    if (spec.host_memory) layout.set_memory_space(xla::Layout::kHostMemorySpace);
+    return layout;
+  };
+  xla::ComputationLayout* entry = hlo.mutable_entry_computation_layout();
+  for (size_t i = 0; i < params.size(); i++) {
+    if (params[i].type == xla::TOKEN ||
+        static_cast<int>(i) >= entry->parameter_count())
+      continue;
+    xla::ShapeLayout* p = entry->mutable_parameter_layout(i);
+    if (p->shape().IsArray()) p->ResetLayout(spec_layout(params[i]));
+  }
+  xla::ShapeLayout* r = entry->mutable_result_layout();
+  if (r->shape().IsTuple()) {
+    if (r->shape().tuple_shapes().size() != results.size()) return;
+    for (size_t j = 0; j < results.size(); j++) {
+      if (results[j].type == xla::TOKEN ||
+          !r->shape().tuple_shapes(j).IsArray())
+        continue;
+      r->ResetLayout(spec_layout(results[j]), {static_cast<int64_t>(j)});
+    }
+  } else if (results.size() == 1 && r->shape().IsArray() &&
+             results[0].type != xla::TOKEN) {
+    r->ResetLayout(spec_layout(results[0]));
+  }
+}
+
+std::vector<std::shared_ptr<const xla::PjRtLayout>> SpecLayouts(
     const std::vector<ValueSpec>& specs) {
-  // Dense row-major, which is the only layout this backend has: MLX's storage
-  // is major-to-minor and the transfer paths refuse anything else.
+  // What the module asked for (`mhlo.layout_mode`, read by the lowering), and
+  // dense row-major where it asked for nothing, "default" or "auto".  jax
+  // compares these against the layouts it requested ("Unexpected XLA layout
+  // override") and gives every non-default output array this layout, which
+  // is also the layout the output BUFFER reports (`ValueSpec::shape`).
   std::vector<std::shared_ptr<const xla::PjRtLayout>> layouts;
   layouts.reserve(specs.size());
   for (const ValueSpec& spec : specs) {
     layouts.push_back(std::make_shared<xla::PjRtLayout>(
-        xla::LayoutUtil::GetDefaultLayoutForShape(spec.shape())));
+        spec.layout.has_value()
+            ? *spec.layout
+            : xla::LayoutUtil::GetDefaultLayoutForShape(spec.shape())));
   }
   return layouts;
 }
@@ -692,12 +754,12 @@ std::vector<std::shared_ptr<const xla::PjRtLayout>> DefaultLayouts(
 
 absl::StatusOr<std::vector<std::shared_ptr<const xla::PjRtLayout>>>
 MetalExecutable::GetParameterLayouts() const {
-  return DefaultLayouts(lowered_->parameters);
+  return SpecLayouts(lowered_->parameters);
 }
 
 absl::StatusOr<std::vector<std::shared_ptr<const xla::PjRtLayout>>>
 MetalExecutable::GetOutputLayouts() const {
-  return DefaultLayouts(lowered_->results);
+  return SpecLayouts(lowered_->results);
 }
 
 absl::StatusOr<std::vector<std::shared_ptr<xla::HloModule>>>
@@ -719,10 +781,35 @@ MetalExecutable::GetHloModules() const {
     absl::StatusOr<std::unique_ptr<xla::HloModule>> hlo =
         xla::ConvertStablehloToHlo(**module);
     if (!hlo.ok()) {
+      // Shardy ops (`sdy.sharding_constraint`, which jax 0.12 puts into
+      // single-device programs too) have no HLO form; XLA's own compile
+      // exports them first (mlir_to_hlo.cc MlirToXlaComputation).  Only on
+      // this retry, because the plain conversion suffices for most programs
+      // and the export pipeline costs ~15us per op.  (jaxlib no longer asks
+      // for this module at compile time: the shardings it used to derive
+      // from it are answered through the Shardings extension,
+      // metal_c_pjrt.cc -- this runs when a caller asks for the program
+      // itself, OptimizedProgram: `compiled.as_text()`.)
+      // Re-read, since the failed conversion may have left the module half
+      // legalized.
+      mlir::MLIRContext retry_context;
+      absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> fresh =
+          xla::ParseMlirModuleString(lowered_->stablehlo, retry_context);
+      absl::Status exported =
+          fresh.ok() ? xla::ExportShardyForHloRoundTrip(**fresh)
+                     : fresh.status();
+      if (exported.ok()) {
+        absl::StatusOr<std::unique_ptr<xla::HloModule>> again =
+            xla::ConvertStablehloToHlo(**fresh);
+        if (again.ok()) hlo = std::move(again);
+      }
+    }
+    if (!hlo.ok()) {
       return absl::UnimplementedError(absl::StrCat(
           "metaljax-native: this executable's program has no HLO form: ",
           hlo.status().message()));
     }
+    SetEntryLayouts(lowered_->parameters, lowered_->results, **hlo);
     hlo_ = std::shared_ptr<xla::HloModule>(std::move(*hlo));
   }
   return std::vector<std::shared_ptr<xla::HloModule>>{hlo_};

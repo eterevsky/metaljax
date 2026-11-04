@@ -194,6 +194,10 @@ cc_library(
         "@stablehlo//:stablehlo_ops",
         "@xla//xla:shape_util",
         "@xla//xla:xla_data_proto_cc",
+        # `mhlo.layout_mode` is parsed with XLA's own LayoutMode::FromString,
+        # the parser jaxlib's ifrt side reads the same attribute with
+        # (already in the image through //xla/pjrt:utils).
+        "@xla//xla/pjrt:layout_mode",
     ],
 )
 
@@ -223,12 +227,14 @@ cc_library(
         "@xla//xla:shape_util",
         "@xla//xla:util",
         "@xla//xla:xla_data_proto_cc",
+        "@xla//xla:shape_layout",
         "@xla//xla/hlo/ir:hlo",
         "@xla//xla/hlo/translate:stablehlo",
         "@xla//xla/pjrt:mlir_to_hlo",
         "@xla//xla/pjrt:pjrt_client",
         "@xla//xla/pjrt:pjrt_executable",
         "@xla//xla/pjrt:utils",
+        "@xla//xla/service:computation_layout",
         "@xla//xla/service:device_assignment",
         "@xla//xla/tsl/platform:statusor",
     ],
@@ -246,6 +252,7 @@ cc_library(
         ":metal_lowering",
         ":metal_names",
         ":metal_stream",
+        "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/functional:any_invocable",
         "@com_google_absl//absl/status",
@@ -281,6 +288,7 @@ cc_library(
         "@xla//xla/pjrt:pjrt_client",
         "@xla//xla/pjrt/c:pjrt_c_api_hdrs",
         "@xla//xla/pjrt/c:pjrt_c_api_layouts_extension_hdrs",
+        "@xla//xla/pjrt/c:pjrt_c_api_shardings_extension_hdrs",
         "@xla//xla/pjrt/c:pjrt_c_api_status_utils",
         "@xla//xla/pjrt/c:pjrt_c_api_wrapper_impl",
     ],
@@ -328,5 +336,30 @@ cc_test(
         ":metal_stream",
         "//runtime",
         "@mlx",
+    ],
+)
+
+# Non-default buffer layouts at the PJRT C++ boundary jax never reaches:
+# BufferFromHostBuffer's device_layout, ToLiteral into a layout that is not
+# the buffer's, CopyRawToHost, the external reference, a device copy -- plus
+# what they keep resident (MLX active memory), the governor's refusal of a
+# relayout, an eval MLX cannot allocate for (RESOURCE_EXHAUSTED, not an
+# abort), and strided host views.
+# `local` for the same reasons as above (Metal device, MLX kernel cache).
+cc_test(
+    name = "buffer_layout_test",
+    size = "small",
+    srcs = ["buffer_layout_test.cc"],
+    tags = ["local"],
+    deps = [
+        ":metal_buffer",
+        ":metal_client",
+        "//runtime",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
+        "@mlx",
+        "@xla//xla:literal",
+        "@xla//xla:shape_util",
+        "@xla//xla/pjrt:pjrt_client",
     ],
 )

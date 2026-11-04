@@ -90,21 +90,58 @@ class MetalBuffer final : public xla::PjRtBuffer {
   // storage.  Reading `row_contiguous` and `data_size` only AFTER the eval is
   // deliberate: that is when MLX sets them, and the short-buffer read the
   // size check guards is a real class of bug (CLAUDE.md item 20).
+  //
+  // This is the LOGICAL value, dense row-major, whatever layout the buffer
+  // reports: it is what an execute reads (`array()`), and every buffer this
+  // plugin hands out keeps that invariant (metal_executable.cc RunOnce).
   absl::StatusOr<mlx::core::array> Settled() const;
 
-  // Bytes of the (contiguous) payload; fails if the buffer was deleted.  Wire
+  // True when the buffer's layout (`shape_`) is the dense row-major order
+  // MLX stores everything in -- every buffer but one a caller asked to be laid
+  // out otherwise (`mhlo.layout_mode`, BufferFromHostBuffer's device_layout).
+  bool HasRowMajorLayout() const;
+
+  // The buffer's PHYSICAL bytes for a POINTER reader: what
+  // `unsafe_buffer_pointer` (AcquireExternalReference) exposes.  Settled()
+  // for a row-major buffer; for any other layout, the logical value relaid
+  // into that order (dense row-major over the permuted dims) and KEPT, for
+  // the reason Settled keeps a gather: one physical storage per buffer, so
+  // its address is the buffer's identity and stays valid after the call.
+  // Host reads and raw copies go through InOrder instead, which reuses this
+  // copy only if a pointer reader already made it.
+  absl::StatusOr<mlx::core::array> Physical() const;
+
+  // The value as a dense array in the physical order `minor_to_major` names
+  // (a host literal's layout): the logical array for row-major, the kept
+  // Physical() copy when one exists and the order is the buffer's own, a
+  // transient relayout otherwise (never kept: see the .cc).
+  absl::StatusOr<mlx::core::array> InOrder(
+      absl::Span<const int64_t> minor_to_major) const;
+
+  // `logical` (dense row-major) transposed into `minor_to_major`'s physical
+  // order and made contiguous.  Governor-gated: it allocates a second copy.
+  absl::StatusOr<mlx::core::array> Relaid(
+      const mlx::core::array& logical,
+      absl::Span<const int64_t> minor_to_major) const;
+
+  // `dst_size` bytes of the dense array `c` from `src_offset` on.  Wire
   // format, so a widened dtype (f64/c128) is not readable this way.
-  absl::StatusOr<size_t> CopyOut(void* dst, size_t dst_size,
-                                 size_t src_offset) const;
+  static absl::StatusOr<size_t> CopyOut(const mlx::core::array& c, void* dst,
+                                        size_t dst_size, size_t src_offset);
 
   xla::PjRtClient* client_;
   xla::PjRtMemorySpace* memory_space_;
   xla::PjRtDevice* device_;
+  // Logical dims plus the layout PJRT sees (`on_device_shape`, and through it
+  // `layout()`): dense row-major unless the caller asked for another order.
   xla::Shape shape_;
   // Mutable because `Settled` may replace a VIEW with the dense array it
   // gathered: the buffer's value never changes, only which storage holds it,
   // and every path that reaches it holds the submission lock.
   mutable std::optional<mlx::core::array> array_;
+  // The physical-order copy `Physical` keeps for a non-row-major layout.
+  // Empty until someone asks for bytes in that order; same lock.
+  mutable std::optional<mlx::core::array> physical_;
   bool deleted_ = false;
 };
 

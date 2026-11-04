@@ -335,15 +335,44 @@ mx::array scatter_add_wide(const mx::array& a,
                     dt);
 }
 
+// where(cond, a, a) == a BIT FOR BIT, whatever `a` holds. A select between
+// two copies of the same value writes a new buffer (it is what de-aliases),
+// but on a FLOAT dtype the Metal compiler treats the select as float
+// arithmetic: on this GPU a bf16 select turns -NaN 0xFFC0 into 0x7FC0 and a
+// NaN payload 0xFFA1 into 0x7FC0 (f16/f32 happened to survive, measured:
+// logs/jax0120/layouts/round3/moves_probe-f95c173f.log). So float and
+// complex values are moved as the unsigned integers of their width -- `view`
+// of a same-size dtype shares the buffer (no copy, no kernel), and an integer
+// select is a move. Same kernel, same bytes, same cost; only which
+// instantiation runs changes.
+mx::array bitwise_where(const mx::array& cond, const mx::array& a) {
+  const mx::Dtype dt = a.dtype();
+  if (!is_float(dt) && !is_complex(dt)) return mx::where(cond, a, a);
+  mx::Dtype bits = mx::uint32;
+  switch (dt.size()) {
+    case 1: bits = mx::uint8; break;
+    case 2: bits = mx::uint16; break;
+    case 4: bits = mx::uint32; break;
+    default: bits = mx::uint64; break;   // complex64
+  }
+  mx::array u = mx::view(a, bits);
+  return mx::view(mx::where(cond, u, u), dt);
+}
+
 // An array with the same bits in a buffer of its own. MLX has no such op:
 // `copy`, `contiguous` and `astype` to the same dtype all short-circuit to
 // a shared buffer (measured — the pointers come back equal), which is the
 // exact opposite of what a de-aliasing copy needs. A select between two
 // copies of the same value writes a new buffer and moves bits rather than
-// computing on them, so -0 and NaN payloads survive; it is the same trick
-// ops/control._anchor_outputs uses on compiled graphs.
+// computing on them (bitwise_where, above, for why that needs integer
+// views), so -0 and NaN signs and payloads survive; it is the same trick
+// ops/control._anchor_outputs uses on compiled graphs. Every de-aliasing
+// copy an execute makes goes through here: a forwarded parameter (the
+// identity jit jax's device_put into an explicit Format runs), two outputs
+// that are one array, a donation a call takes back, and an output reading a
+// held constant.
 mx::array fresh_copy(const mx::array& a) {
-  return mx::where(mx::array(true), a, a);
+  return bitwise_where(mx::array(true), a);
 }
 
 // dtypes.total_order_key: the unsigned key whose ascending order is IEEE

@@ -90,6 +90,21 @@ class MetalExecutable final : public xla::PjRtExecutable {
   absl::StatusOr<std::vector<std::shared_ptr<const xla::PjRtLayout>>>
   GetOutputLayouts() const override;
 
+  // No SPMD shardings: one device, and the HLO view above has none either
+  // (the converter sets no spmd_*_sharding).  Answered here -- and through
+  // the C API's Shardings extension (metal_c_pjrt.cc) -- rather than by the
+  // default, which derives it from GetHloModules: jaxlib asks at EVERY
+  // compile, so the default made every compile pay a full StableHLO -> HLO
+  // conversion of the program for an answer that is always "none".
+  std::optional<std::vector<xla::OpSharding>> GetParameterShardings()
+      const override {
+    return std::nullopt;
+  }
+  std::optional<std::vector<xla::OpSharding>> GetOutputShardings()
+      const override {
+    return std::nullopt;
+  }
+
   absl::StatusOr<std::vector<std::vector<absl::string_view>>>
   GetParameterMemoryKinds() const override;
   absl::StatusOr<std::vector<std::vector<absl::string_view>>>

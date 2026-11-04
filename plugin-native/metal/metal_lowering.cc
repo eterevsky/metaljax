@@ -38,6 +38,9 @@ Licensed under the Apache License, Version 2.0.
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/raw_ostream.h"
 #include "metal/metal_alias.h"
@@ -61,6 +64,9 @@ Licensed under the Apache License, Version 2.0.
 #include "msl.h"
 #include "program.h"
 #include "stablehlo/dialect/StablehloOps.h"
+#include "xla/layout.h"
+#include "xla/layout_util.h"
+#include "xla/pjrt/layout_mode.h"
 #include "xla/shape_util.h"
 
 namespace metaljax {
@@ -257,29 +263,115 @@ bool IsFuture(mlir::Value v) {
 
 // A caller-requested LAYOUT, as jax spells it on main's arguments and results
 // (`mhlo.layout_mode`, XLA's minor-to-major order: "{1,0}" is row-major at
-// rank 2, "{0,1}" is column-major).  MLX's storage is major-to-minor and
-// nothing in this plugin can lay a buffer out any other way, so anything but
-// the default is refused BY NAME.  Without this check the request is simply
-// ignored: jax notices for a parameter (it compares what the executable
-// reports against what it asked for, and asserts) but the failure names
-// neither the backend nor the reason, and a path where jax did not compare
-// would compute on row-major bytes the caller believes are transposed.
-absl::Status CheckLayoutMode(mlir::Attribute attr, size_t rank,
-                             absl::string_view what) {
-  auto s = mlir::dyn_cast_or_null<mlir::StringAttr>(attr);
-  if (!s) return absl::OkStatus();
-  const std::string mode = s.getValue().str();
-  if (mode.empty() || mode == "default" || mode == "auto")
-    return absl::OkStatus();
-  // The default order, printed: minor first, so descending.
-  std::string want = "{";
-  for (size_t i = rank; i-- > 0;)
-    absl::StrAppend(&want, i + 1 == rank ? "" : ",", i);
-  absl::StrAppend(&want, "}");
-  if (mode == want) return absl::OkStatus();
-  return Decline(absl::StrCat("a ", what, " layout of ", mode,
-                              " (metaljax is row-major: ", want, ")"));
+// rank 2, "{0,1}" is column-major).  Parsed with XLA's own
+// `LayoutMode::FromString`, the parser jaxlib's ifrt side reads the same
+// attribute with, so the two can never disagree about what was asked.
+//
+// Any dense PERMUTATION is honoured, as metadata: a layout says where a
+// value's bytes sit and never what the values are, so the tape computes on
+// the logical array exactly as it would for the default, the executable
+// reports the layout back (`GetParameterLayouts`/`GetOutputLayouts`, which
+// jax checks against what it asked for), and the result buffer carries it
+// (`ValueSpec::shape`) -- its physical order materialises only when bytes
+// leave as bytes (MetalBuffer::Physical).  `layout` stays unset for the
+// default order and for "default"; "auto" sets `automatic` and leaves the
+// choice to the caller (`AutoResultOrders` for a result, row-major for a
+// parameter -- what XLA:CPU picks for an unconstrained one too).
+//
+// What declines BY NAME is what has no dense-permutation meaning: tiles
+// (TPU's layouts; XLA:CPU has none either, and jax refuses tiled explicit
+// layouts on cpu/gpu before lowering), a memory space spelled inside the
+// layout (`mhlo.memory_kind` is the attribute this backend reads for that),
+// and a minor_to_major that is not a permutation of the value's dims.
+struct LayoutRequest {
+  bool automatic = false;              // "auto": the compiler's choice
+  bool user = false;                   // a layout spelled out (even row-major)
+  std::optional<xla::Layout> layout;   // a non-default user layout
+};
+
+// The dense row-major order at `rank` (minor_to_major descending).
+std::vector<int64_t> RowMajorOrder(size_t rank) {
+  std::vector<int64_t> order(rank);
+  for (size_t i = 0; i < rank; i++) order[i] = static_cast<int64_t>(rank - 1 - i);
+  return order;
 }
+
+bool IsPermutation(absl::Span<const int64_t> order, size_t rank) {
+  if (order.size() != rank) return false;
+  std::vector<bool> seen(rank, false);
+  for (int64_t d : order) {
+    if (d < 0 || static_cast<size_t>(d) >= rank || seen[d]) return false;
+    seen[d] = true;
+  }
+  return true;
+}
+
+absl::StatusOr<LayoutRequest> ReadLayoutMode(mlir::Attribute attr, size_t rank,
+                                             absl::string_view what) {
+  auto s = mlir::dyn_cast_or_null<mlir::StringAttr>(attr);
+  if (!s) return LayoutRequest{};
+  const std::string text = s.getValue().str();
+  if (text.empty()) return LayoutRequest{};
+  absl::StatusOr<xla::LayoutMode> mode = xla::LayoutMode::FromString(text);
+  if (!mode.ok())
+    return Decline(absl::StrCat("a ", what, " layout of '", text,
+                                "' (unparseable: ", mode.status().message(),
+                                ")"));
+  if (mode->mode == xla::LayoutMode::Mode::kAuto)
+    return LayoutRequest{/*automatic=*/true, /*user=*/false, std::nullopt};
+  if (mode->mode != xla::LayoutMode::Mode::kUserSpecified ||
+      !mode->user_layout.has_value())
+    return LayoutRequest{};
+  // The shared reader (DensePermutationLayout): the default order stays
+  // unset -- the default path pays nothing -- and a sub-byte E(bits) is
+  // normalized away, exactly as for a buffer's device_layout.  A memory
+  // space inside the layout declines here: `mhlo.memory_kind` is what this
+  // backend reads for placement.
+  absl::StatusOr<std::optional<xla::Layout>> dense = DensePermutationLayout(
+      *mode->user_layout, rank, /*host_space_ok=*/false);
+  if (!dense.ok())
+    return Decline(absl::StrCat("a ", what, " layout of ", text, " (",
+                                dense.status().message(), ")"));
+  return LayoutRequest{/*automatic=*/false, /*user=*/true, std::move(*dense)};
+}
+
+}  // namespace
+
+absl::StatusOr<std::optional<xla::Layout>> DensePermutationLayout(
+    const xla::Layout& requested, size_t rank, bool host_space_ok) {
+  constexpr absl::string_view kDense =
+      "metaljax lays buffers out as dense permutations of their dims: ";
+  const auto m2m = requested.minor_to_major();
+  if (!IsPermutation(m2m, rank))
+    return absl::UnimplementedError(absl::StrCat(
+        kDense, "not a permutation of a rank-", rank, " value's dims"));
+  if (!requested.tiles().empty())
+    return absl::UnimplementedError(absl::StrCat(kDense, "no tiling"));
+  if (requested.split_configs_size() > 0 ||
+      requested.tail_padding_alignment_in_elements() != 1 ||
+      requested.dynamic_shape_metadata_prefix_bytes() != 0 ||
+      requested.has_physical_shape())
+    return absl::UnimplementedError(absl::StrCat(
+        kDense,
+        "no split configs, tail padding, dynamic-shape prefix or physical "
+        "shape"));
+  const int64_t space = requested.memory_space();
+  if (space != xla::Layout::kDefaultMemorySpace &&
+      !(host_space_ok && space == xla::Layout::kHostMemorySpace))
+    return absl::UnimplementedError(absl::StrCat(
+        kDense, host_space_ok
+                    ? "no memory space but device or host inside the layout"
+                    : "no memory space inside a layout (metaljax reads "
+                      "mhlo.memory_kind)"));
+  if (absl::MakeConstSpan(RowMajorOrder(rank)) == m2m)
+    return std::optional<xla::Layout>();
+  // minor_to_major alone: E(bits), the (dropped) memory space and the
+  // sparse-only index/pointer types do not survive (header comment).
+  return std::optional<xla::Layout>(xla::LayoutUtil::MakeLayout(
+      std::vector<int64_t>(m2m.begin(), m2m.end())));
+}
+
+namespace {
 
 // A caller-requested MEMORY SPACE, as jax spells it on main's arguments and
 // results (`mhlo.memory_kind`, and the `annotate_device_placement` custom call
@@ -335,6 +427,707 @@ std::string CallTarget(mlir::Operation* op) {
     return s.getValue().str();
   return "";
 }
+
+// The physical order (minor_to_major) an AUTO result ("mhlo.layout_mode" =
+// "auto") gets: the one XLA:CPU's simplifier + layout assignment leave its
+// producer in, so `out.format.layout` matches the CPU backend's for the
+// patterns that decide it.  Nothing moves: the tape's value is the same
+// either way and the answer is metadata.  Best effort by construction (it
+// models XLA's passes, it does not run them): the rules were fitted to
+// XLA:CPU's answers on the probe sets kept under
+// logs/jax0120/layouts/round3/autoprobe/ and round4/ (round4/autoprobe/
+// README.md has the measured miss rates, on the fitted sets and on sets the
+// fit never saw, and every known miss), and a program they miss gets
+// row-major or the operand's order -- a different but self-consistent
+// layout, never a different value.
+//
+// A value's order is FORCED (a fixed minor_to_major), FREE (XLA gives it
+// whatever its user wants: a constant, a scalar broadcast, anything with
+// zero elements -- XLA folds those to constants) or BCAST (a broadcast of
+// real data: layout assignment lays a broadcast out to suit its user, so
+// inside an elementwise op it is as flexible as FREE, while XLA's simplifier
+// keeps it a broadcast through transposes, slices and elementwise ops with
+// no other non-constant operand; a broadcast that ends as a result is
+// row-major).
+//
+//   * a result that IS one of main's parameters (through calls, sharding
+//     annotations and transposes that compose to the identity, which XLA
+//     simplifies away): the parameter's layout.  Anywhere else a parameter
+//     reads as ROW-MAJOR whatever its layout -- XLA:CPU relays a non-default
+//     parameter at entry and assigns everything downstream from there (an
+//     AUTO parameter is row-major to begin with).
+//   * `LayoutConstraint` (with_layout_constraint, and what layout-in-types
+//     ends every traced result with): the constraint's own result layout.
+//   * `transpose`: its operand's order renamed through the permutation (the
+//     layout that makes it a bitcast: XLA:CPU's AUTO answer for `x.T`), FREE
+//     or BCAST of a FREE or BCAST operand (transpose(broadcast) is a
+//     broadcast), and row-major (a) for a transpose XLA folds into the dot
+//     it reads -- one that swaps the dot's two free dims, ONE from each
+//     operand, behind its batch dims -- and (b) for one that only moves
+//     unit dims (its non-unit dims keep their order: XLA makes it a
+//     reshape).  A CHAIN of transposes counts as the one transpose it
+//     composes to (`(x @ y).T.T` is the dot itself, row-major): the rules
+//     apply to the merged one.
+//   * an elementwise op (convert, compare, select, clamp, a same-width
+//     bitcast_convert included): the order its FORCED same-shaped operands
+//     agree on, row-major when they disagree; with none forced, BCAST when
+//     exactly one distinct broadcast is among them (XLA sinks the broadcast
+//     past the op), row-major for two or more, FREE when all are FREE.
+//   * ...except a DIAMOND, which is row-major: an elementwise op that reads a
+//     forced value directly AND through another operand computed from it by
+//     elementwise ops (`t * sigmoid(t)`, `where(t > 0, t, 0)`, `t * 2 + t`)
+//     -- XLA:CPU's layout assignment copies the shared value back to
+//     row-major there.  `x + 0`, `x - 0`, `x * 1` and `x / 1` count as `x`,
+//     which XLA's simplifier makes them (softplus's `select(x - 0 != x - 0,
+//     x + 0, ...)`), and calls are seen through (`jnp.where` is a nested jit).
+//     Paths through a reduce or a broadcast do not count (`t - t.mean()`
+//     keeps the transpose), nor do two separately traced `x.T`s.  This is
+//     what makes jax.nn.silu / softplus / gelu of `x.T` row-major, and relu,
+//     sigmoid, tanh, log_softmax transposed, as on CPU.  The ROOT counts as
+//     a join too: in `return t, t * 2` the second result is row-major and
+//     the first keeps its layout.
+//   * `if` / `case`: the branches' returned values combined like an
+//     elementwise op's operands (XLA:CPU gives a conditional the layout its
+//     branches agree on); a branch that returns a parameter as it stands is
+//     FREE (XLA copies it inside the branch).
+//   * `slice` of a broadcast or of something FREE: the same (XLA slices the
+//     broadcast's operand instead, or folds the constant).
+//   * a `func.call` (a nested jit) or a composite: the callee's returned
+//     value, its arguments bound to the call's operands -- XLA inlines both.
+//     Except a `chlo.erf` / `chlo.tan` composite, which XLA:CPU compiles as
+//     one elementwise op (kErf / kTan): an elementwise op here too.
+//   * sharding annotations pass through.  So does an optimization barrier
+//     whose result main RETURNS as it stands (through calls, annotations and
+//     further barriers: `optimization_barrier(x.T)` is transposed), but a
+//     barrier result an op READS is row-major (`optimization_barrier(x.T) *
+//     1.5`, `optimization_barrier(x.T).T` is the transpose of row-major):
+//     what XLA:CPU reports for both (logs/jax0120/layouts/round4/
+//     cpu_barrier*.log).
+//   * constants, and broadcasts of a scalar or of a FREE value: FREE.
+//     A broadcast of an iota stays row-major (XLA folds it into an iota), as
+//     does one that only inserts unit dims (`x[None]`: XLA makes it a
+//     reshape).
+//   * anything else -- a dot, a reduce, a reshape, an iota, a loop -- is
+//     row-major, where XLA:CPU lays those out.
+//
+// A FREE or BCAST result is row-major.  Memoized per function body:
+// elementwise DAGs share operands, and a plain walk is exponential.
+class AutoResultOrders {
+ public:
+  AutoResultOrders(mlir::ModuleOp module, mlir::Block& main_block,
+                   const std::vector<ValueSpec>& params,
+                   std::vector<mlir::Value> returned)
+      : module_(module), params_(&params), returned_(std::move(returned)) {
+    frames_.emplace_back(&main_block, nullptr, 0);
+  }
+
+  std::vector<int64_t> Of(mlir::Value v) {
+    auto type = mlir::dyn_cast<mlir::RankedTensorType>(v.getType());
+    const size_t rank = type ? static_cast<size_t>(type.getRank()) : 0;
+    if (std::optional<unsigned> p = ParamOf(v, 0, 0); p.has_value()) {
+      if (*p < params_->size() && (*params_)[*p].layout.has_value()) {
+        const auto m2m = (*params_)[*p].layout->minor_to_major();
+        return std::vector<int64_t>(m2m.begin(), m2m.end());
+      }
+      return RowMajorOrder(rank);
+    }
+    const Ord o = RootOrder(v, 0, 0);
+    if (o.kind != Kind::kForced || !IsPermutation(o.m2m, rank) ||
+        o.m2m == RowMajorOrder(rank))
+      return RowMajorOrder(rank);
+    // The diamond at the ROOT: `return t, t * 2` -- a result computed (by
+    // elementwise ops) from a value that is itself returned is row-major,
+    // and the returned value keeps its own layout.
+    for (mlir::Value w : returned_) {
+      const mlir::Value target = Forwarded(w);
+      if (target == Forwarded(v)) continue;
+      if (Order(target, 0, 0).kind != Kind::kForced) continue;
+      llvm::SmallPtrSet<mlir::Operation*, 16> seen;
+      Inner inner;
+      if (Reaches(v, 0, target, 64, seen, inner)) return RowMajorOrder(rank);
+    }
+    return o.m2m;
+  }
+
+ private:
+  enum class Kind { kForced, kFree, kBcast };
+  struct Ord {
+    Kind kind = Kind::kForced;
+    std::vector<int64_t> m2m;   // kForced only
+    mlir::Value bcast;          // kBcast only: which broadcast it is
+  };
+  static Ord Forced(std::vector<int64_t> m2m) {
+    return Ord{Kind::kForced, std::move(m2m), mlir::Value()};
+  }
+  static Ord Free() { return Ord{Kind::kFree, {}, mlir::Value()}; }
+  static Ord Bcast(mlir::Value b) { return Ord{Kind::kBcast, {}, b}; }
+
+  // One function body being walked: main's (frame 0), or a callee entered
+  // through `call`, an op of frame `parent`, whose operands its arguments
+  // are.  The caller is NOT always the frame just below: an argument read
+  // from frame k resolves to an operand of frame `parent`, and when that
+  // operand is itself a call's result, its callee is pushed on top of k
+  // while k is still live (`outer2(x.T)` = inner_id(inner_add(u))).  So each
+  // frame names its caller; a frame's parent is always below it and outlives
+  // it (frames are pushed and popped as a stack).
+  struct Frame {
+    Frame(mlir::Block* b, mlir::Operation* c, size_t p)
+        : block(b), call(c), parent(p) {}
+    mlir::Block* block;
+    mlir::Operation* call;
+    size_t parent;   // frame 0's is itself, never read
+    llvm::DenseMap<mlir::Value, Ord> memo;
+  };
+
+  static size_t RankOf(mlir::Value v) {
+    auto t = mlir::dyn_cast<mlir::RankedTensorType>(v.getType());
+    return t ? static_cast<size_t>(t.getRank()) : 0;
+  }
+
+  static bool HasZeroElements(mlir::RankedTensorType t) {
+    for (int64_t d : t.getShape())
+      if (d == 0) return true;
+    return false;
+  }
+
+  // XLA's simplifier rewrites transpose(dot(a, b)) as a dot of the
+  // transposed operands -- dot(b, a) -- when the transpose (`perm`, over the
+  // dot's result dims) only swaps the dot's two free dims behind its batch
+  // dims and each operand owns exactly ONE of them: the result is then a
+  // dot, row-major, with the same batch / free structure.  A matvec's
+  // `einsum('ijk,k->ij').T` has both free dims on one side and nothing to
+  // swap the operands into, so it stays a transpose (a bitcast).
+  static bool FoldsIntoDot(mlir::stablehlo::DotGeneralOp dot,
+                           llvm::ArrayRef<int64_t> perm) {
+    if (!dot) return false;
+    const auto dn = dot.getDotDimensionNumbers();
+    const size_t batch = dn.getLhsBatchingDimensions().size();
+    const size_t lhs_free = RankOf(dot.getLhs()) - batch -
+                            dn.getLhsContractingDimensions().size();
+    const size_t rhs_free = RankOf(dot.getRhs()) - batch -
+                            dn.getRhsContractingDimensions().size();
+    if (lhs_free != 1 || rhs_free != 1) return false;
+    const size_t rank = perm.size();
+    if (rank != batch + 2) return false;
+    for (size_t i = 0; i < batch; i++)
+      if (perm[i] != static_cast<int64_t>(i)) return false;
+    return perm[batch] == static_cast<int64_t>(batch + 1) &&
+           perm[batch + 1] == static_cast<int64_t>(batch);
+  }
+
+  // A transpose (`perm`, of a value of type `in`) whose non-unit dims keep
+  // their relative order moves only size-1 dims: XLA replaces it with a
+  // reshape (which keeps the bytes).
+  static bool MovesOnlyUnitDims(mlir::RankedTensorType in,
+                                llvm::ArrayRef<int64_t> perm) {
+    if (!in) return false;
+    int64_t last = -1;
+    for (int64_t d : perm) {
+      if (in.getDimSize(d) == 1) continue;
+      if (d < last) return false;
+      last = d;
+    }
+    return true;
+  }
+
+  // An iota, or one reshaped, broadcast or converted: XLA folds a
+  // broadcast of it into an iota, which XLA:CPU lays out row-major.
+  static bool IsIotaLike(mlir::Value v, int depth) {
+    for (; depth < 64; depth++) {
+      mlir::Operation* op = v.getDefiningOp();
+      if (op == nullptr) return false;
+      if (mlir::isa<mlir::stablehlo::IotaOp>(op)) return true;
+      if (!mlir::isa<mlir::stablehlo::ReshapeOp,
+                     mlir::stablehlo::BroadcastInDimOp,
+                     mlir::stablehlo::ConvertOp>(op))
+        return false;
+      v = op->getOperand(0);
+    }
+    return false;
+  }
+
+  // `chlo.erf` / `chlo.tan`, which XLA's parse hands over as composites but
+  // XLA:CPU compiles as one elementwise op (kErf, kTan).
+  static bool IsElementwiseComposite(mlir::Operation* op) {
+    if (op->getName().getStringRef() != "stablehlo.composite") return false;
+    auto name = op->getAttrOfType<mlir::StringAttr>("name");
+    return name &&
+           (name.getValue() == "chlo.erf" || name.getValue() == "chlo.tan");
+  }
+
+  static bool IsElementwiseOp(mlir::Operation* op) {
+    if (op == nullptr || op->getNumResults() != 1) return false;
+    if (op->hasTrait<mlir::OpTrait::Elementwise>() ||
+        mlir::isa<mlir::stablehlo::SelectOp, mlir::stablehlo::ClampOp>(op) ||
+        IsElementwiseComposite(op))
+      return true;
+    return mlir::isa<mlir::stablehlo::BitcastConvertOp>(op) &&
+           RankOf(op->getOperand(0)) == RankOf(op->getResult(0));
+  }
+
+  // A splat constant equal to `want`, broadcast or not.
+  static bool IsSplat(mlir::Value c, double want) {
+    for (int i = 0; i < 8; i++) {
+      mlir::Operation* op = c.getDefiningOp();
+      if (op == nullptr) return false;
+      if (auto b = mlir::dyn_cast<mlir::stablehlo::BroadcastInDimOp>(op)) {
+        c = b.getOperand();
+        continue;
+      }
+      auto k = mlir::dyn_cast<mlir::stablehlo::ConstantOp>(op);
+      if (!k) return false;
+      auto dense = mlir::dyn_cast<mlir::DenseElementsAttr>(k.getValue());
+      if (!dense || !dense.isSplat()) return false;
+      if (auto f = mlir::dyn_cast<mlir::FloatType>(dense.getElementType()))
+        return dense.getSplatValue<llvm::APFloat>().convertToDouble() == want;
+      if (mlir::isa<mlir::IntegerType>(dense.getElementType()))
+        return static_cast<double>(
+                   dense.getSplatValue<llvm::APInt>().getSExtValue()) == want;
+      return false;
+    }
+    return false;
+  }
+
+  // `v` with the identities XLA's simplifier removes peeled off: x + 0,
+  // 0 + x, x - 0, x * 1, 1 * x, x / 1.
+  static mlir::Value StripIdentity(mlir::Value v) {
+    for (int i = 0; i < 16; i++) {
+      mlir::Operation* op = v.getDefiningOp();
+      if (op == nullptr || op->getNumOperands() != 2) return v;
+      const llvm::StringRef name = op->getName().getStringRef();
+      mlir::Value a = op->getOperand(0), b = op->getOperand(1);
+      if (name == "stablehlo.add" && IsSplat(b, 0)) v = a;
+      else if (name == "stablehlo.add" && IsSplat(a, 0)) v = b;
+      else if (name == "stablehlo.subtract" && IsSplat(b, 0)) v = a;
+      else if (name == "stablehlo.multiply" && IsSplat(b, 1)) v = a;
+      else if (name == "stablehlo.multiply" && IsSplat(a, 1)) v = b;
+      else if (name == "stablehlo.divide" && IsSplat(b, 1)) v = a;
+      else return v;
+    }
+    return v;
+  }
+
+  // A main-frame value with the calls that merely hand back one of their
+  // arguments (`jit(lambda z: (z, z * 2))`'s first result) seen through.
+  mlir::Value Forwarded(mlir::Value v) {
+    for (int i = 0; i < 64; i++) {
+      v = StripIdentity(v);
+      mlir::Operation* op = v.getDefiningOp();
+      if (op == nullptr || IsElementwiseComposite(op)) return v;
+      mlir::func::FuncOp callee = CalleeOf(op);
+      if (!callee) return v;
+      mlir::Operation* ret = callee.getBody().front().getTerminator();
+      const unsigned r = mlir::cast<mlir::OpResult>(v).getResultNumber();
+      if (ret == nullptr || r >= ret->getNumOperands()) return v;
+      auto arg = mlir::dyn_cast<mlir::BlockArgument>(ret->getOperand(r));
+      if (!arg || arg.getOwner() != &callee.getBody().front() ||
+          arg.getArgNumber() >= op->getNumOperands())
+        return v;
+      v = op->getOperand(arg.getArgNumber());
+    }
+    return v;
+  }
+
+  // `v` (a value of frame `f`) as XLA sees it once calls are inlined: the
+  // identities peeled off and a callee's argument replaced by the caller's
+  // operand, frame by frame (`jnp.where` is a call: `_where(p, x, y)`).
+  // `f` comes back as the frame the answer lives in.
+  mlir::Value Canon(mlir::Value v, size_t& f) const {
+    for (int i = 0; i < 128; i++) {
+      v = StripIdentity(v);
+      auto arg = mlir::dyn_cast<mlir::BlockArgument>(v);
+      if (!arg || f == 0 || arg.getOwner() != frames_[f].block) return v;
+      mlir::Operation* call = frames_[f].call;
+      if (arg.getArgNumber() >= call->getNumOperands()) return v;
+      v = call->getOperand(arg.getArgNumber());
+      f = frames_[f].parent;
+    }
+    return v;
+  }
+
+  // Callees a `Reaches` walk has stepped INTO (through a call's result), so
+  // their arguments can be mapped back to that call's operands.
+  using Inner = std::vector<std::pair<mlir::Block*, mlir::Operation*>>;
+
+  // Whether `from` (of frame `f`) is computed from `target` through
+  // elementwise ops only -- calls inlined, as XLA does (`jnp.clip`,
+  // `jnp.where` are nested jits).
+  bool Reaches(mlir::Value from, size_t f, mlir::Value target, int budget,
+               llvm::SmallPtrSet<mlir::Operation*, 16>& seen, Inner& inner) {
+    if (budget <= 0) return false;
+    from = StripIdentity(from);
+    if (auto arg = mlir::dyn_cast<mlir::BlockArgument>(from)) {
+      if (!inner.empty() && arg.getOwner() == inner.back().first) {
+        const auto entered = inner.back();
+        if (arg.getArgNumber() >= entered.second->getNumOperands())
+          return false;
+        inner.pop_back();
+        const bool r =
+            Reaches(entered.second->getOperand(arg.getArgNumber()), f, target,
+                    budget - 1, seen, inner);
+        inner.push_back(entered);
+        return r;
+      }
+      if (inner.empty()) from = Canon(from, f);
+    }
+    if (from == target) return true;
+    mlir::Operation* op = from.getDefiningOp();
+    if (op == nullptr || !seen.insert(op).second) return false;
+    if (!IsElementwiseOp(op)) {
+      mlir::func::FuncOp callee = CalleeOf(op);
+      if (!callee || inner.size() > 16) return false;
+      mlir::Block& body = callee.getBody().front();
+      mlir::Operation* ret = body.getTerminator();
+      const unsigned r = mlir::cast<mlir::OpResult>(from).getResultNumber();
+      if (ret == nullptr || r >= ret->getNumOperands()) return false;
+      inner.emplace_back(&body, op);
+      const bool hit =
+          Reaches(ret->getOperand(r), f, target, budget - 1, seen, inner);
+      inner.pop_back();
+      return hit;
+    }
+    for (mlir::Value operand : op->getOperands())
+      if (Reaches(operand, f, target, budget - 1, seen, inner)) return true;
+    return false;
+  }
+
+  // The callee a `func.call` or a composite enters, or null.
+  mlir::func::FuncOp CalleeOf(mlir::Operation* op) {
+    mlir::FlatSymbolRefAttr ref;
+    if (auto call = mlir::dyn_cast<mlir::func::CallOp>(op))
+      ref = call.getCalleeAttr();
+    else if (op->getName().getStringRef() == "stablehlo.composite")
+      ref = op->getAttrOfType<mlir::FlatSymbolRefAttr>("decomposition");
+    if (!ref) return nullptr;
+    auto callee = module_.lookupSymbol<mlir::func::FuncOp>(ref.getValue());
+    if (!callee || callee.getBody().empty()) return nullptr;
+    return callee;
+  }
+
+  // Which of main's parameters `v` IS, after XLA's simplifier has inlined
+  // calls, dropped sharding annotations and folded transposes that compose
+  // to the identity -- or nullopt when it is anything else.
+  std::optional<unsigned> ParamOf(mlir::Value v, size_t f, int depth) {
+    if (depth > 512) return std::nullopt;
+    if (auto arg = mlir::dyn_cast<mlir::BlockArgument>(v)) {
+      if (arg.getOwner() != frames_[f].block) return std::nullopt;
+      if (f == 0) return arg.getArgNumber();
+      mlir::Operation* call = frames_[f].call;
+      if (arg.getArgNumber() >= call->getNumOperands()) return std::nullopt;
+      return ParamOf(call->getOperand(arg.getArgNumber()), frames_[f].parent,
+                     depth + 1);
+    }
+    mlir::Operation* op = v.getDefiningOp();
+    if (op == nullptr) return std::nullopt;
+    const unsigned r = mlir::cast<mlir::OpResult>(v).getResultNumber();
+    const llvm::StringRef name = op->getName().getStringRef();
+    const std::string target =
+        mlir::isa<mlir::stablehlo::CustomCallOp>(op) ? CallTarget(op) : "";
+    if (name == "sdy.sharding_constraint" || name == "sdy.reshard" ||
+        name == "stablehlo.optimization_barrier" || target == "Sharding" ||
+        target == "annotate_device_placement") {
+      if (r >= op->getNumOperands()) return std::nullopt;
+      return ParamOf(op->getOperand(r), f, depth + 1);
+    }
+    if (mlir::func::FuncOp callee = CalleeOf(op)) {
+      if (frames_.size() > 64) return std::nullopt;
+      mlir::Block& body = callee.getBody().front();
+      mlir::Operation* ret = body.getTerminator();
+      if (ret == nullptr || r >= ret->getNumOperands()) return std::nullopt;
+      frames_.emplace_back(&body, op, f);
+      std::optional<unsigned> p =
+          ParamOf(ret->getOperand(r), frames_.size() - 1, depth + 1);
+      frames_.pop_back();
+      return p;
+    }
+    if (auto t = mlir::dyn_cast<mlir::stablehlo::TransposeOp>(op)) {
+      // Compose the chain of transposes down to its first non-transpose.
+      std::vector<int64_t> perm(t.getPermutation().begin(),
+                                t.getPermutation().end());
+      mlir::Value src = t.getOperand();
+      while (auto inner =
+                 src.getDefiningOp<mlir::stablehlo::TransposeOp>()) {
+        const llvm::ArrayRef<int64_t> p = inner.getPermutation();
+        if (p.size() != perm.size()) return std::nullopt;
+        // outer result dim j = inner result dim perm[j] = src dim p[perm[j]]
+        for (int64_t& d : perm) d = p[d];
+        src = inner.getOperand();
+      }
+      for (size_t j = 0; j < perm.size(); j++)
+        if (perm[j] != static_cast<int64_t>(j)) return std::nullopt;
+      return ParamOf(src, f, depth + 1);
+    }
+    return std::nullopt;
+  }
+
+  // Several values that must share one layout (an elementwise op's
+  // same-shaped operands, a conditional's branch results), as the header
+  // says: forced orders agree or give row-major; flexible ones defer.
+  static Ord Combine(const std::vector<Ord>& parts, size_t rank) {
+    std::optional<std::vector<int64_t>> forced;
+    llvm::SmallVector<mlir::Value, 2> bcasts;   // distinct broadcasts
+    for (const Ord& o : parts) {
+      if (o.kind == Kind::kForced) {
+        if (!forced.has_value()) {
+          forced = o.m2m;
+        } else if (*forced != o.m2m) {
+          return Forced(RowMajorOrder(rank));
+        }
+      } else if (o.kind == Kind::kBcast &&
+                 !llvm::is_contained(bcasts, o.bcast)) {
+        bcasts.push_back(o.bcast);
+      }
+    }
+    if (forced.has_value()) return Forced(std::move(*forced));
+    if (bcasts.size() == 1) return Bcast(bcasts.front());
+    if (bcasts.size() > 1) return Forced(RowMajorOrder(rank));
+    return Free();
+  }
+
+  // The header's DIAMOND: one operand (identities peeled) is a FORCED value
+  // that another operand is computed from through elementwise ops.
+  bool IsDiamond(const std::vector<mlir::Value>& operands, size_t f,
+                 int depth) {
+    for (size_t i = 0; i < operands.size(); i++) {
+      size_t fd = f;
+      const mlir::Value direct = Canon(operands[i], fd);
+      if (Order(direct, fd, depth + 1).kind != Kind::kForced) continue;
+      for (size_t j = 0; j < operands.size(); j++) {
+        size_t fo = f;
+        if (j == i || Canon(operands[j], fo) == direct) continue;
+        llvm::SmallPtrSet<mlir::Operation*, 16> seen;
+        Inner inner;
+        if (Reaches(operands[j], f, direct, 64, seen, inner)) return true;
+      }
+    }
+    return false;
+  }
+
+  // The order of a value main RETURNS as it stands: Order's, except that an
+  // optimization barrier passes its operand's order through here (see the
+  // header) -- followed through calls (a callee's returned value, a callee
+  // argument back to its call's operand), sharding annotations and further
+  // barriers, as XLA sees the root once calls are inlined.
+  Ord RootOrder(mlir::Value v, size_t f, int depth) {
+    if (depth > 64) return Order(v, f, depth);
+    if (auto arg = mlir::dyn_cast<mlir::BlockArgument>(v)) {
+      if (f == 0 || arg.getOwner() != frames_[f].block)
+        return Order(v, f, depth);
+      mlir::Operation* call = frames_[f].call;
+      if (arg.getArgNumber() >= call->getNumOperands())
+        return Order(v, f, depth);
+      return RootOrder(call->getOperand(arg.getArgNumber()), frames_[f].parent,
+                       depth + 1);
+    }
+    mlir::Operation* op = v.getDefiningOp();
+    if (op == nullptr) return Order(v, f, depth);
+    const unsigned r = mlir::cast<mlir::OpResult>(v).getResultNumber();
+    const llvm::StringRef name = op->getName().getStringRef();
+    const std::string target =
+        mlir::isa<mlir::stablehlo::CustomCallOp>(op) ? CallTarget(op) : "";
+    if (name == "stablehlo.optimization_barrier" ||
+        name == "sdy.sharding_constraint" || name == "sdy.reshard" ||
+        target == "Sharding" || target == "annotate_device_placement") {
+      if (r >= op->getNumOperands()) return Order(v, f, depth);
+      return RootOrder(op->getOperand(r), f, depth + 1);
+    }
+    mlir::func::FuncOp callee =
+        IsElementwiseComposite(op) ? nullptr : CalleeOf(op);
+    if (!callee || frames_.size() > 64) return Order(v, f, depth);
+    mlir::Block& body = callee.getBody().front();
+    mlir::Operation* ret = body.getTerminator();
+    if (ret == nullptr || r >= ret->getNumOperands()) return Order(v, f, depth);
+    frames_.emplace_back(&body, op, f);
+    Ord o = RootOrder(ret->getOperand(r), frames_.size() - 1, depth + 1);
+    frames_.pop_back();
+    return o;
+  }
+
+  // `f` indexes `frames_`; nothing here holds a Frame reference across a
+  // push_back, so the vector may reallocate freely.
+  Ord Order(mlir::Value v, size_t f, int depth) {
+    auto type = mlir::dyn_cast<mlir::RankedTensorType>(v.getType());
+    const size_t rank = type ? static_cast<size_t>(type.getRank()) : 0;
+    const std::vector<int64_t> order = RowMajorOrder(rank);
+    if (!type || depth > 512) return Forced(order);
+    if (auto it = frames_[f].memo.find(v); it != frames_[f].memo.end())
+      return it->second;
+    auto done = [&](Ord o) {
+      if (o.kind == Kind::kForced && !IsPermutation(o.m2m, rank))
+        o = Forced(order);
+      frames_[f].memo[v] = o;
+      return o;
+    };
+    // Zero elements: XLA's simplifier replaces the value with a constant.
+    if (HasZeroElements(type)) return done(Free());
+    if (auto arg = mlir::dyn_cast<mlir::BlockArgument>(v)) {
+      const unsigned n = arg.getArgNumber();
+      if (arg.getOwner() != frames_[f].block) return done(Forced(order));
+      if (f == 0) return done(Forced(order));   // as XLA:CPU relays it
+      mlir::Operation* call = frames_[f].call;
+      if (n >= call->getNumOperands()) return done(Forced(order));
+      return done(Order(call->getOperand(n), frames_[f].parent, depth + 1));
+    }
+    mlir::Operation* op = v.getDefiningOp();
+    if (op == nullptr) return done(Forced(order));
+    const unsigned result_index =
+        mlir::cast<mlir::OpResult>(v).getResultNumber();
+    if (mlir::isa<mlir::stablehlo::CustomCallOp>(op)) {
+      const std::string target = CallTarget(op);
+      if (target == "LayoutConstraint") {
+        auto layouts = op->getAttrOfType<mlir::ArrayAttr>("result_layouts");
+        if (layouts && result_index < layouts.size()) {
+          if (auto dense = mlir::dyn_cast<mlir::DenseIntElementsAttr>(
+                  layouts[result_index])) {
+            std::vector<int64_t> m2m;
+            for (const llvm::APInt& d : dense.getValues<llvm::APInt>())
+              m2m.push_back(d.getSExtValue());
+            return done(Forced(std::move(m2m)));
+          }
+        }
+        return done(Forced(order));
+      }
+      if ((target == "Sharding" || target == "annotate_device_placement") &&
+          result_index < op->getNumOperands())
+        return done(Order(op->getOperand(result_index), f, depth + 1));
+      return done(Forced(order));
+    }
+    const llvm::StringRef name = op->getName().getStringRef();
+    // The aliases the lowering itself treats as the identity, operand i to
+    // result i (Lowering::LowerOp's `return list(ins)` group).  A barrier's
+    // result read by an op is row-major; returned, it is RootOrder's.
+    if (name == "stablehlo.optimization_barrier") return done(Forced(order));
+    if (name == "sdy.sharding_constraint" || name == "sdy.reshard") {
+      if (result_index >= op->getNumOperands()) return done(Forced(order));
+      return done(Order(op->getOperand(result_index), f, depth + 1));
+    }
+    // A nested jit (`func.call`) or a composite's decomposition: XLA inlines
+    // both before it assigns layouts.  (Not the elementwise composites: see
+    // IsElementwiseComposite, handled with the elementwise ops below.)
+    mlir::func::FuncOp callee =
+        IsElementwiseComposite(op) ? nullptr : CalleeOf(op);
+    if (callee) {
+      if (frames_.size() > 64) return done(Forced(order));
+      mlir::Block& body = callee.getBody().front();
+      mlir::Operation* ret = body.getTerminator();
+      if (ret == nullptr || result_index >= ret->getNumOperands())
+        return done(Forced(order));
+      // A fresh frame per call SITE: the callee's values mean different
+      // things under different arguments, so its memo cannot be shared.
+      frames_.emplace_back(&body, op, f);
+      Ord o =
+          Order(ret->getOperand(result_index), frames_.size() - 1, depth + 1);
+      frames_.pop_back();
+      return done(std::move(o));
+    }
+    // A conditional: the layout its branches' results agree on.
+    if (mlir::isa<mlir::stablehlo::IfOp, mlir::stablehlo::CaseOp>(op)) {
+      std::vector<Ord> parts;
+      for (mlir::Region& region : op->getRegions()) {
+        if (region.empty()) continue;
+        mlir::Operation* ret = region.front().getTerminator();
+        if (ret == nullptr || result_index >= ret->getNumOperands())
+          return done(Forced(order));
+        const mlir::Value r = ret->getOperand(result_index);
+        // A branch that returns a PARAMETER takes whatever layout the
+        // conditional gets: XLA:CPU copies an operand only a conditional
+        // uses inside the branch (layout_assignment.cc).
+        if (ParamOf(r, f, depth + 1).has_value()) {
+          parts.push_back(Free());
+          continue;
+        }
+        parts.push_back(Order(r, f, depth + 1));
+      }
+      if (parts.empty()) return done(Forced(order));
+      Ord o = Combine(parts, rank);
+      // A conditional's result is a buffer of its own: a broadcast does not
+      // survive it as a broadcast.
+      if (o.kind == Kind::kBcast) o = Forced(order);
+      return done(std::move(o));
+    }
+    if (mlir::isa<mlir::stablehlo::ConstantOp>(op)) return done(Free());
+    if (auto b = mlir::dyn_cast<mlir::stablehlo::BroadcastInDimOp>(op)) {
+      if (RankOf(b.getOperand()) == 0) return done(Free());
+      if (IsIotaLike(b.getOperand(), 0)) return done(Forced(order));
+      const Ord in = Order(b.getOperand(), f, depth + 1);
+      if (in.kind == Kind::kFree) return done(Free());
+      if (in.kind == Kind::kBcast) return done(Bcast(in.bcast));
+      // One that only inserts unit dims (`x[None]`, keepdims) is a reshape
+      // to XLA's simplifier, and a reshape is laid out row-major.
+      auto ot = mlir::dyn_cast<mlir::RankedTensorType>(b.getOperand().getType());
+      if (ot && ot.hasStaticShape() && type.hasStaticShape() &&
+          ot.getNumElements() == type.getNumElements())
+        return done(Forced(order));
+      return done(Bcast(v));
+    }
+    if (auto s = mlir::dyn_cast<mlir::stablehlo::SliceOp>(op)) {
+      const Ord in = Order(s.getOperand(), f, depth + 1);
+      if (in.kind != Kind::kForced) return done(in);
+      return done(Forced(order));
+    }
+    if (mlir::isa<mlir::stablehlo::TransposeOp>(op)) {
+      // The whole CHAIN of transposes ending here, merged into ONE transpose
+      // of the first value that is not one -- XLA:CPU answers as if its
+      // simplifier merged the chain before folding anything into a dot:
+      // `(x @ y).T.T` is the dot itself (row-major), and a batched dot's
+      // `.transpose(0, 2, 1).transpose(1, 0, 2)` is the merged (2, 0, 1),
+      // which no dot absorbs (logs/jax0120/layouts/round4/cpu_tchain.log).
+      // The merged transpose then takes the rules above: the identity is
+      // its source, a fold into the dot or a move of unit dims only is
+      // row-major, and anything else a bitcast -- its dims sit in the
+      // physical order the source's did.
+      mlir::Value src = v;
+      std::vector<int64_t> acc = RowMajorOrder(rank);   // result dim j is
+      std::reverse(acc.begin(), acc.end());             // source dim acc[j]
+      const std::vector<int64_t> identity = acc;
+      int links = 0;
+      while (auto c = src.getDefiningOp<mlir::stablehlo::TransposeOp>()) {
+        const llvm::ArrayRef<int64_t> perm = c.getPermutation();
+        if (perm.size() != rank || ++links > 64) return done(Forced(order));
+        // this link's result dim j is its operand's dim perm[j], so the
+        // outer result's dim j is that operand's perm[acc[j]]
+        for (int64_t& d : acc) d = perm[d];
+        src = c.getOperand();
+      }
+      const Ord in = Order(src, f, depth + 1);
+      if (in.kind != Kind::kForced) return done(in);
+      if (acc == identity) return done(in);
+      if (FoldsIntoDot(src.getDefiningOp<mlir::stablehlo::DotGeneralOp>(),
+                       acc) ||
+          MovesOnlyUnitDims(
+              mlir::dyn_cast<mlir::RankedTensorType>(src.getType()), acc))
+        return done(Forced(order));
+      if (in.m2m.size() != rank) return done(Forced(order));
+      std::vector<int64_t> inv(rank, 0);
+      for (size_t j = 0; j < rank; j++) inv[acc[j]] = static_cast<int64_t>(j);
+      std::vector<int64_t> out(rank);
+      for (size_t i = 0; i < rank; i++) out[i] = inv[in.m2m[i]];
+      return done(Forced(std::move(out)));
+    }
+    // A same-width bitcast_convert keeps the shape (a width change adds or
+    // drops a dim: row-major below).
+    if (IsElementwiseOp(op)) {
+      std::vector<Ord> parts;
+      std::vector<mlir::Value> same;
+      for (mlir::Value operand : op->getOperands()) {
+        auto ot = mlir::dyn_cast<mlir::RankedTensorType>(operand.getType());
+        if (!ot || ot.getShape() != type.getShape()) continue;
+        parts.push_back(Order(operand, f, depth + 1));
+        same.push_back(operand);
+      }
+      Ord o = Combine(parts, rank);
+      if (o.kind == Kind::kForced && o.m2m != order && IsDiamond(same, f, depth))
+        o = Forced(order);
+      return done(std::move(o));
+    }
+    return done(Forced(order));
+  }
+
+  mlir::ModuleOp module_;
+  const std::vector<ValueSpec>* params_;
+  std::vector<mlir::Value> returned_;   // main's returned values
+  std::vector<Frame> frames_;
+};
 
 // Call target -> which factorization it runs on the HOST
 // (src/metaljax/ops/lapack.py's `TARGETS`, the entries this plugin serves).
@@ -7515,12 +8308,12 @@ absl::Status Lowering::LowerCustomCall(mlir::Operation* op) {
   if (target.empty()) return Decline("a custom call with no target name");
 
   // Single-device: a sharding annotation is the identity.  So is jax's
-  // `with_layout_constraint` (target "LayoutConstraint"): it asks XLA to give
-  // the value a physical layout, which changes where its bytes sit and never
-  // what the values are -- and every buffer here is dense row-major, with no
-  // other layout to give it.  (Only main's own arguments and results expose a
-  // layout to the caller, and `CheckLayoutMode` refuses a non-default one
-  // there by name.)
+  // `with_layout_constraint` (target "LayoutConstraint", which layout-in-types
+  // also emits after every op whose result layout it decided): it asks XLA to
+  // give the value a physical layout, which changes where its bytes sit and
+  // never what the values are -- and the tape computes on logical values only.
+  // Only main's own arguments and results expose a layout to the caller, and
+  // `ReadLayoutMode` carries those onto the buffers as metadata.
   if (target == "Sharding" || target == "annotate_device_placement" ||
       target == "LayoutConstraint") {
     if (op->getNumResults() != op->getNumOperands())
@@ -11755,9 +12548,15 @@ absl::StatusOr<LoweredProgram> Lowering::Run(mlir::func::FuncOp fn) {
     if (fn.getArgAttr(i, "tf.aliasing_output") ||
         fn.getArgAttr(i, "jax.buffer_donor"))
       lowered.donated_parameters.push_back(static_cast<int>(i));
-    RETURN_IF_ERROR(CheckLayoutMode(fn.getArgAttr(i, "mhlo.layout_mode"),
-                                    lowered.parameters.back().dims.size(),
-                                    "parameter"));
+    // A parameter's layout: what the caller asked for, and row-major for
+    // "auto" (XLA:CPU's choice for an unconstrained parameter too).
+    if (!IsToken(arg)) {
+      ASSIGN_OR_RETURN(
+          LayoutRequest request,
+          ReadLayoutMode(fn.getArgAttr(i, "mhlo.layout_mode"),
+                         lowered.parameters.back().dims.size(), "parameter"));
+      lowered.parameters.back().layout = std::move(request.layout);
+    }
     ASSIGN_OR_RETURN(lowered.parameters.back().host_memory,
                      ReadMemoryKind(fn.getArgAttr(i, "mhlo.memory_kind"),
                                     "parameter"));
@@ -11766,11 +12565,44 @@ absl::StatusOr<LoweredProgram> Lowering::Run(mlir::func::FuncOp fn) {
   const int npacks =
       ctx_->plan == nullptr ? 0 : static_cast<int>(ctx_->plan->packs.size());
   ASSIGN_OR_RETURN(Built built, LowerBlock(block, {}, npacks));
+  // A result's layout: what the caller asked for, or for "auto" the one its
+  // producer leaves it in (`AutoResultOrders`: a LayoutConstraint, a
+  // transpose-as-bitcast, ...), as XLA:CPU decides it.  `v` is the return
+  // op's own operand, where the producer chain starts.  XLA:CPU has one more
+  // rule, followed here: once ANY result is "auto", the results that asked
+  // for nothing ("default", which is also how jax spells a row-major
+  // request) are chosen the same way -- its result layout is then only
+  // partly set, and layout assignment picks the rest (cpu_client.cc via
+  // LayoutModesToXla; measured: logs/jax0120/layouts/round3/autoprobe/
+  // set_mix.py against XLA:CPU).
+  std::vector<LayoutRequest> requests(built.returned.size());
+  bool any_auto = false;
+  for (size_t r = 0; r < built.returned.size(); r++) {
+    mlir::Value v = built.returned[r];
+    if (IsToken(v)) continue;
+    auto t = mlir::dyn_cast<mlir::RankedTensorType>(v.getType());
+    ASSIGN_OR_RETURN(requests[r],
+                     ReadLayoutMode(fn.getResultAttr(r, "mhlo.layout_mode"),
+                                    t ? t.getRank() : 0, "result"));
+    any_auto = any_auto || requests[r].automatic;
+  }
+  std::optional<AutoResultOrders> auto_orders;
   for (mlir::Value v : built.returned) {
     ASSIGN_OR_RETURN(ValueSpec spec, spec_of(v));
     const size_t r = lowered.results.size();
-    RETURN_IF_ERROR(CheckLayoutMode(
-        fn.getResultAttr(r, "mhlo.layout_mode"), spec.dims.size(), "result"));
+    if (!IsToken(v)) {
+      LayoutRequest& request = requests[r];
+      spec.layout = std::move(request.layout);
+      if (request.automatic || (any_auto && !request.user)) {
+        if (!auto_orders.has_value())
+          auto_orders.emplace(ctx_->module, block, lowered.parameters,
+                              built.returned);
+        std::vector<int64_t> order = auto_orders->Of(v);
+        if (absl::MakeConstSpan(order) !=
+            absl::MakeConstSpan(RowMajorOrder(spec.dims.size())))
+          spec.layout = xla::LayoutUtil::MakeLayout(order);
+      }
+    }
     ASSIGN_OR_RETURN(
         spec.host_memory,
         ReadMemoryKind(fn.getResultAttr(r, "mhlo.memory_kind"), "result"));
@@ -11896,7 +12728,9 @@ absl::flat_hash_set<int> DonatedArgs(mlir::func::FuncOp fn) {
 
 xla::Shape ValueSpec::shape() const {
   if (type == xla::TOKEN) return xla::ShapeUtil::MakeTokenShape();
-  return xla::ShapeUtil::MakeShape(type, dims);
+  xla::Shape shape = xla::ShapeUtil::MakeShape(type, dims);
+  if (layout.has_value()) *shape.mutable_layout() = *layout;
+  return shape;
 }
 
 int64_t ValueSpec::element_count() const {

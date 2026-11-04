@@ -17,6 +17,7 @@ Licensed under the Apache License, Version 2.0.
 #include "metal/metal_client.h"
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/c/pjrt_c_api_layouts_extension.h"
+#include "xla/pjrt/c/pjrt_c_api_shardings_extension.h"
 #include "xla/pjrt/c/pjrt_c_api_status_utils.h"
 #include "xla/pjrt/c/pjrt_c_api_wrapper_impl.h"
 #include "xla/pjrt/pjrt_client.h"
@@ -53,9 +54,15 @@ PJRT_Error* MetalTopologyCreate(PJRT_TopologyDescription_Create_Args* args) {
 const PJRT_Api* GetMetalPjrtApi() {
   static PJRT_Layouts_Extension layouts_extension =
       pjrt::CreateLayoutsExtension(nullptr);
+  // Shardings: without it jaxlib's C-API client answers "what are the
+  // parameter/output shardings" from OptimizedProgram, i.e. a full HLO
+  // conversion of the program at every compile; with it the executable's
+  // own (empty) answer comes straight back (MetalExecutable).
+  static PJRT_Shardings_Extension shardings_extension =
+      pjrt::CreateShardingsExtension(&layouts_extension.base);
   static const PJRT_Api pjrt_api = pjrt::CreatePjrtApi(
       MetalClientCreate, MetalExecuteContextCreate, MetalTopologyCreate,
-      pjrt::PJRT_Plugin_Initialize_NoOp, &layouts_extension.base,
+      pjrt::PJRT_Plugin_Initialize_NoOp, &shardings_extension.base,
       pjrt::PJRT_Plugin_Attributes_Xla);
   return &pjrt_api;
 }

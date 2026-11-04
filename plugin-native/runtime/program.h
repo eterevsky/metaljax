@@ -225,6 +225,9 @@ mx::Dtype unsigned_of(const mx::Dtype& d);
 mx::Dtype signed_of(const mx::Dtype& d);
 mx::array weak(double v, const mx::array& a);
 mx::array weak_int(int64_t v, const mx::array& a);
+// where(cond, a, a), moving BITS for every dtype (a float select is float
+// arithmetic to the Metal compiler: bf16 -NaN came back +NaN). dtypes.cc.
+mx::array bitwise_where(const mx::array& cond, const mx::array& a);
 mx::array fresh_copy(const mx::array& a);
 // mx::scatter_add, with 16-bit float operands accumulated in f32: MLX's
 // Metal kernels have no bf16/f16 atomic add (only f32), and the emulated
