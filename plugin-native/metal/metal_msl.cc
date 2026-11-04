@@ -332,6 +332,43 @@ bool IsZeroConst(const Sym* s) {
   return s != nullptr && s->kind == SymKind::kConst && s->dval == 0.0;
 }
 
+// Whether `s` reads an f32 SUBNORMAL constant anywhere below it.  Metal's
+// shader compiler flushes one, so a kernel dividing by such a value divides
+// by zero; the interpreted body is where the subnormal-divisor fold
+// (metal_lowering.cc `LowerDivideFold`) computes what XLA:CPU does, so a
+// divide like that keeps the loop off the kernel (unless
+// METALJAX_SUBNORMAL_DIV_FOLD=0 turned the fold off: then both divide alike).
+const bool kSubnormalDivFold = [] {
+  const char* v = std::getenv("METALJAX_SUBNORMAL_DIV_FOLD");
+  return v == nullptr || std::string(v) != "0";
+}();
+
+// Every Sym `root` reads, itself included, until `visit` returns true
+// (which this then returns).
+bool AnySymBelow(const Sym* root,
+                 const std::function<bool(const Sym*)>& visit) {
+  llvm::DenseSet<const Sym*> seen;
+  std::vector<const Sym*> stack{root};
+  while (!stack.empty()) {
+    const Sym* s = stack.back();
+    stack.pop_back();
+    if (s == nullptr || !seen.insert(s).second) continue;
+    if (visit(s)) return true;
+    stack.insert(stack.end(), s->args.begin(), s->args.end());
+    stack.push_back(s->inner);
+    stack.push_back(s->data);
+    stack.push_back(s->weight);
+  }
+  return false;
+}
+
+bool ReadsSubnormalF32(const Sym* root) {
+  return AnySymBelow(root, [](const Sym* s) {
+    return s->kind == SymKind::kConst && s->dtype == "f32" &&
+           std::fpclassify(static_cast<float>(s->dval)) == FP_SUBNORMAL;
+  });
+}
+
 std::string RoleStr(const MslRole& r) {
   switch (r.kind) {
     case RoleKind::kData: return absl::StrCat("d", r.idx);
@@ -855,6 +892,9 @@ class MslAnalyzer {
   std::set<int64_t> hoisted_read_srcs;
   llvm::DenseMap<const Sym*, std::pair<Sym*, Sym*>> updates;
   bool inlane_fired = false;
+  // The divisor of every f32 divide in the body (what the plan checks
+  // against `MslEnv::subnormal_f32` once it knows the passthrough carries).
+  std::vector<const Sym*> f32_divisors;
 
   // Used by Plan.__init__'s `_squeeze_units`.
   Sym* DropDim(Sym* s, int64_t axis);
@@ -1297,6 +1337,13 @@ std::vector<Sym*> MslAnalyzer::EvalOp(mlir::Operation* o, Env& env) {
   if (name == "stablehlo.remainder" && ins[0]->dtype != "f32" &&
       ins[0]->dtype != "f16" && ins[0]->dtype != "bf16")
     MslDecline(absl::StrCat("remainder on ", ins[0]->dtype));
+
+  if (kSubnormalDivFold && name == "stablehlo.divide" &&
+      ins[0]->dtype == "f32") {
+    if (ReadsSubnormalF32(ins[1]))
+      MslDecline("an f32 divide by a subnormal constant");
+    f32_divisors.push_back(ins[1]);
+  }
 
   if (MslBinaryOps().count(name) != 0)
     return {MakeElem(arena_, name, ins, ins[0]->dtype,
@@ -2615,6 +2662,37 @@ MslPlanned::MslPlanned(const MslEnv& env, mlir::Block& body,
                                 Dump(s)));
       state_pos_to_id[pos] = static_cast<int>(states_.size());
       states_.emplace_back(pos, s);
+    }
+  }
+
+  // ...and a divisor reading an f32 subnormal constant the kernel would
+  // take as an INPUT: a loop-invariant carry's init (a closed-over array is
+  // one), or a capture or hoisted value the analyzer could not see as a
+  // constant (`Lookup` folds only a captured splat stablehlo.constant).
+  // The kernel would divide by Metal's flushed value where the
+  // interpreted body folds (~/.cache/metaljax-bench/logs/jax0120/
+  // narrowfloat-review3-sem/carry_ab-6af424e0.log, C2b-C2h).
+  if (kSubnormalDivFold && env.subnormal_f32 && !an.f32_divisors.empty()) {
+    const std::set<int> pass(passthrough.begin(), passthrough.end());
+    mlir::Operation* loop = body.getParentOp();
+    for (const Sym* d : an.f32_divisors) {
+      if (AnySymBelow(d, [&](const Sym* s) {
+            if (s->kind != SymKind::kLeaf) return false;
+            mlir::Value v;
+            if (s->source.kind == SrcKind::kCarry) {
+              if (s->leaf != LeafKind::kArg ||
+                  pass.count(static_cast<int>(s->source.carry)) == 0 ||
+                  loop == nullptr ||
+                  s->source.carry >=
+                      static_cast<int64_t>(loop->getNumOperands()))
+                return false;
+              v = loop->getOperand(static_cast<unsigned>(s->source.carry));
+            } else {
+              v = s->source.value;
+            }
+            return v && env.subnormal_f32(v);
+          }))
+        MslDecline("an f32 divide by a subnormal constant input");
     }
   }
 

@@ -145,21 +145,32 @@ xla::Future<> MetalBuffer::ToLiteral(xla::MutableLiteralBase* literal) {
     }
     auto* out = static_cast<uint8_t*>(literal->untyped_data());
     const mx::Dtype dt = settled->dtype();
+    const std::vector<uint8_t>* table =
+        dt == mx::float16 ? EmulatedEncodeHalfTable(wire->emulated) : nullptr;
+    if (table != nullptr) {
+      // A float grid in float16 storage: the plugin's one encode table
+      // (metal_dtypes.h), which a device-side bitcast_convert reads too --
+      // the same value, the same NaN payload, the same byte.
+      const uint16_t* bits = settled->data<uint16_t>();
+      for (int64_t i = 0; i < n; i++) out[i] = (*table)[bits[i]];
+      return xla::Future<>(absl::OkStatus());
+    }
+    // Otherwise the storage is an integer grid's int8/uint8, or f8E8M0FNU's
+    // float32 -- each read as itself; anything else would be a broken
+    // storage invariant, and reading it as one of these would overrun.
+    if (dt != mx::int8 && dt != mx::uint8 && dt != mx::float32) {
+      return xla::Future<>(absl::InternalError(absl::StrCat(
+          "metaljax: an emulated buffer in an unexpected storage dtype (",
+          xla::PrimitiveType_Name(shape_.element_type()), ")")));
+    }
     for (int64_t i = 0; i < n; i++) {
       float v;
       if (dt == mx::int8) {
         v = static_cast<float>(settled->data<int8_t>()[i]);
       } else if (dt == mx::uint8) {
         v = static_cast<float>(settled->data<uint8_t>()[i]);
-      } else if (dt == mx::float32) {
-        v = settled->data<float>()[i];
       } else {
-        llvm::APFloat h(llvm::APFloat::IEEEhalf(),
-                        llvm::APInt(16, settled->data<uint16_t>()[i]));
-        bool lost = false;
-        h.convert(llvm::APFloat::IEEEsingle(),
-                  llvm::APFloat::rmNearestTiesToEven, &lost);
-        v = h.convertToFloat();
+        v = settled->data<float>()[i];
       }
       out[i] = EmulatedEncode(wire->emulated, v);
     }

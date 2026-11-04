@@ -3885,9 +3885,16 @@ def _subbyte_cases():
     subnormal encoding nobody thought about is covered by construction; the
     decode reads the same codes as f32, and the encode converts an f32 array
     (including the specials) onto the grid.  `_canonical` widens both sides to
-    f64, so a NaN's PAYLOAD is not compared -- it survives neither engine's
-    float16 storage, and the CPU backend is the only one that keeps it.
+    f64, so a NaN's PAYLOAD is not compared there.
+
+    The bitcasts are what DO compare it: a float grid's bitcast_convert
+    encodes the stored value to its code (or decodes a code) through the
+    plugin's own tables, NaN payloads, -0, E8M0's 2^-127 and the FNUZ 0x80
+    included, so every form below hands back INTEGERS -- compared exactly --
+    whenever the shape allows one (tests/test_narrow_bitcast.py reads the
+    narrow-float outputs' own bits as well).
     """
+    import jax
     import jax.numpy as jnp
 
     grids = [
@@ -3941,6 +3948,54 @@ def _subbyte_cases():
              else src if bits == 8 and name != "i4" else in_range)
         out.append((f"{name}: an f32 array encodes onto the grid",
                     (lambda a, dt=dt: a.astype(dt)), [s], 0, 0))
+        bc = jax.lax.bitcast_convert_type
+        if name in ("i4", "ui4"):
+            # Fields into fields: a nibble splits into two crumbs and back.
+            out.append((f"{name}: every value splits into i2 crumbs and back",
+                        lambda a, dt=dt: (bc(a, jnp.int2).astype(jnp.int32),
+                                          bc(bc(a, jnp.uint2), dt).astype(
+                                              jnp.int32)),
+                        [codes], 0, 0))
+            continue
+        # bitcast_convert at a float grid's end: the device codec.
+        u8 = np.arange(256, dtype=np.uint8)
+        if bits == 8:
+            out.append((f"{name}: every code bitcasts to u8 (device encode)",
+                        lambda a: bc(a, jnp.uint8), [codes], 0, 0))
+            out.append((f"{name}: every u8 bitcasts in and back (decode, "
+                        f"encode)",
+                        lambda u, dt=dt: bc(bc(u, dt), jnp.int8), [u8], 0, 0))
+            out.append((f"{name}: every u8 bitcasts in (device decode)",
+                        lambda u, dt=dt: bc(u, dt), [u8], 0, 0))
+            out.append((f"{name}: code pairs widen to u16, quads narrow back",
+                        lambda a, dt=dt: (bc(a.reshape(128, 2), jnp.uint16),
+                                          bc(bc(bc(a.reshape(64, 4),
+                                                   jnp.float32), dt),
+                                             jnp.uint8)),
+                        [codes], 0, 0))
+            out.append((f"{name}: codes split into i4 nibbles",
+                        lambda a: bc(a, ml_dtypes.int4).astype(jnp.int32),
+                        [codes], 0, 0))
+        elif bits == 4:
+            out.append((f"{name}: code pairs pack into u8",
+                        lambda a: bc(a.reshape(8, 2), jnp.uint8), [codes],
+                        0, 0))
+            out.append((f"{name}: u8 unpacks into codes and packs back",
+                        lambda u, dt=dt: bc(bc(u, dt), jnp.uint8), [u8], 0, 0))
+            out.append((f"{name}: codes reinterpret as i4",
+                        lambda a: bc(a, ml_dtypes.int4).astype(jnp.int32),
+                        [codes], 0, 0))
+            out.append((f"{name}: codes split into i2 crumbs and join back",
+                        lambda a, dt=dt: (bc(a, jnp.int2).astype(jnp.int32),
+                                          bc(bc(bc(a, jnp.uint2), dt),
+                                             ml_dtypes.uint4).astype(
+                                                 jnp.int32)),
+                        [codes], 0, 0))
+        else:
+            twin = (ml_dtypes.float6_e3m2fn if name == "f6E2M3FN"
+                    else ml_dtypes.float6_e2m3fn)
+            out.append((f"{name}: every code bitcasts to its f6 twin",
+                        lambda a, twin=twin: bc(a, twin), [codes], 0, 0))
     return out
 
 
@@ -7853,13 +7908,42 @@ def _declines():
          [np.arange(4096, dtype=np.float32),
           np.arange(2048, dtype=np.int32)],
          "scatter computed-body with duplicates"),
-        # A bitcast whose end is an emulated FLOAT grid: those hold values in
-        # a wider dtype, so the bits the op wants to read do not exist on the
-        # device.  i4/ui4 are the exception (whole nibbles) and lower.
-        ("bitcast_convert on an emulated float grid",
-         lambda x: jax.lax.bitcast_convert_type(x, jnp.uint8),
-         [np.array([1.0, 2.0], ml_dtypes.float8_e4m3fn)],
-         "bitcast_convert on f8E4M3FN"),
+        # A bitcast whose two widths do not pack into each other: f6 to i2
+        # (three crumbs a field).  jax's shape rule allows it and XLA:CPU's
+        # compiler crashes on it (jax 0.12), so it declines by name -- every
+        # other emulated bitcast lowers since jax 0.12, the float grids
+        # through the codec around the core and i4/ui4/f4 <-> i2/ui2 by
+        # repacking fields (`_subbyte_cases`).
+        ("bitcast_convert f6 to two-bit fields",
+         lambda x: jax.lax.bitcast_convert_type(x, jnp.int2),
+         [np.array([1.0, 2.0], ml_dtypes.float6_e2m3fn)],
+         "bitcast_convert between f6E2M3FN and i2"),
+        # The subnormal-divisor fold's shape -- `x / broadcast(select(p, C,
+        # y))`, C an f32 subnormal (jax's MX quantize divides by `where(s ==
+        # 0, 2^-127, s)`) -- with the select made OUTSIDE the scan body that
+        # divides: the fold needs the select's own operands and cannot reach
+        # them, XLA:CPU folds it anyway (it hoists the invariant 1/select out
+        # of the loop; finite), and Metal's plain divide by the flushed
+        # 2^-127 would be NaN / inf, so it declines.
+        ("a subnormal divisor select made outside the loop",
+         lambda xs, z: (lambda d: jax.lax.scan(
+             lambda c, x: (c, x / d[:, None]), 0.0, xs)[1])(
+                 jnp.where(z == 0, np.float32(2.0 ** -127), z)),
+         [np.ones((2, 4, 8), np.float32),
+          np.array([0, 1, 2, 4], np.float32)],
+         "a select of a subnormal constant made outside the region that "
+         "divides by it"),
+        # ...and outside a cond whose predicate is a Python bool: XLA's
+        # ConditionalSimplifier inlines the taken branch, so XLA:CPU folds
+        # there too (finite), and the plain divide would be NaN / inf.
+        ("a subnormal divisor select made outside a branch taken at compile "
+         "time",
+         lambda x, z: (lambda d: jax.lax.cond(
+             True, lambda x: x / d[:, None], lambda x: x, x))(
+                 jnp.where(z == 0, np.float32(2.0 ** -127), z)),
+         [np.ones((4, 8), np.float32), np.array([0, 1, 2, 4], np.float32)],
+         "a select of a subnormal constant made outside the region that "
+         "divides by it"),
         # A custom call whose target has no handler declines by NAME, so a
         # program that reaches an unknown external is a missing feature and
         # never a wrong answer.  (Written by hand: jax emits no such call.)

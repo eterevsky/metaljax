@@ -97,6 +97,9 @@ const NamedOp kOpNames[] = {
     {"stablehlo.reduce_window", kReduceWindow},
     {"stablehlo.dot_general", kDotGeneral},
     {"stablehlo.bitcast_convert", kBitcastConvert},
+    // The narrow float grids' codec around a bitcast_convert (kNarrowCodec):
+    // a pseudo-name, because no StableHLO op is the codec on its own.
+    {"metaljax.narrow_codec", kNarrowCodec},
     {"stablehlo.dynamic_slice", kDynamicSlice},
     {"stablehlo.dynamic_update_slice", kDynamicUpdateSlice},
     {"stablehlo.sort", kSort},

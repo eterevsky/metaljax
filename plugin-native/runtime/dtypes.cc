@@ -79,7 +79,8 @@ struct Emulated {
   double tiny;    // smallest normal
   double maxval;  // largest finite magnitude
   Over over;
-  double minexp, maxexp;   // E8M0 only
+  double minexp, maxexp;   // E8M0's exponent range (its rounding is
+                           // `e8m0_code`, on the bits)
   int bits = 0;             // the integer grids' logical width
 };
 
@@ -126,6 +127,21 @@ bool is_emulated(int64_t code) {
   return code >= kFirstEmulated && code < kNumDtypes;
 }
 
+// float32 bits -> f8E8M0FNU code, uint32 in and out: the plugin's
+// metal_dtypes.cc `E8m0Code` (whose header states the rule and how it was
+// checked), op for op -- 0xFF for 0 and for everything from 0x7F400000 up
+// (every sign bit included), else (u + 0x400000 - [u < 0x800000]) >> 23.
+// The add can wrap only above 0xFFC00000, which the NaN arm discards.
+mx::array e8m0_code(const mx::array& u) {
+  auto u32 = [](uint32_t v) { return mx::array(v, mx::uint32); };
+  const mx::array round = mx::where(mx::less(u, u32(0x00800000)),
+                                    u32(0x003FFFFF), u32(0x00400000));
+  const mx::array code = mx::right_shift(mx::add(u, round), u32(23));
+  const mx::array nan = mx::logical_or(
+      mx::equal(u, u32(0)), mx::greater_equal(u, u32(0x7F400000)));
+  return mx::where(nan, u32(0xFF), code);
+}
+
 // dtypes.quantize_emulated: round values onto an emulated dtype's grid, in
 // its wide storage. A transliteration, MLX call for MLX call, because this
 // is the arithmetic the values themselves are made of -- the Python engine's
@@ -170,14 +186,23 @@ mx::array quantize_emulated(const mx::array& x, int64_t code) {
     return mx::astype(v, storage);
   }
   if (g.kind == kE8M0) {
-    // Exponent-only log-scale format: the nearest power of two. The floor at
-    // f32's smallest subnormal keeps log2 off -inf for a zero input.
-    mx::array f = mx::maximum(mx::astype(x, mx::float32),
-                              mx::array(1e-45f, mx::float32));
-    mx::array e = mx::round(mx::log2(f));
-    e = mx::clip(e, mx::array(static_cast<float>(g.minexp), mx::float32),
-                 mx::array(static_cast<float>(g.maxexp), mx::float32));
-    return mx::power(mx::array(2.0f, mx::float32), e);
+    // Exponent-only, unsigned, no zero: XLA's convert (ml_dtypes' cast) on
+    // the float32 BITS -- `e8m0_code` -- and then the code's value in the
+    // float32 storage, exactly as the decode table holds it: c << 23 for
+    // 1..254, 2^-127 (a subnormal, 0x00400000) for 0, a quiet NaN for 0xFF.
+    // Integer arithmetic only, so nothing here is flushed: a subnormal input
+    // rounds as itself and 2^-127 is stored as itself.  (This used to be the
+    // nearest power of two in log2, which put the rounding point at
+    // sqrt(2) * 2^k where XLA's is 1.5 * 2^k: arange(32).astype(e8m0) gave 23
+    // as 32 and not 16.)
+    auto u32 = [](uint32_t v) { return mx::array(v, mx::uint32); };
+    const mx::array code =
+        e8m0_code(mx::view(mx::astype(x, mx::float32), mx::uint32));
+    const mx::array bits = mx::where(
+        mx::equal(code, u32(0)), u32(0x00400000),
+        mx::where(mx::equal(code, u32(0xFF)), u32(0x7FC00000),
+                  mx::left_shift(code, u32(23))));
+    return mx::view(bits, mx::float32);
   }
 
   const int man = g.nmant;

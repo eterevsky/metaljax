@@ -246,6 +246,14 @@ struct MslEnv {
       counted;
   std::function<std::optional<int64_t>(mlir::Operation*, int64_t)> static_start;
   std::function<bool(llvm::StringRef)> op_supported;
+  // Whether `v` -- what a kernel would read as an INPUT: the init of a
+  // loop-invariant carry, or a capture or hoisted value -- may be an f32
+  // subnormal constant as the lowering's subnormal-divisor fold sees one
+  // (metal_lowering.cc `LowerDivideFold`), from any frame that lowers this
+  // loop (a plan is cached per body, not per frame).  An f32 divide that
+  // reads one declines the plan, as one reading a captured constant does.
+  // Null: never.
+  std::function<bool(mlir::Value)> subnormal_f32;
 };
 
 // msl_scan.py's `Plan`: one compiled persistent-kernel execution plan.

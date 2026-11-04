@@ -7,7 +7,9 @@ Licensed under the Apache License, Version 2.0.
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -127,14 +129,11 @@ uint8_t EmulatedEncode(int kind, float value) {
                                 ((1u << w.bits) - 1));
   }
   if (w.wire == xla::F8E8M0FNU) {
-    // Anything that is not a positive power of two in [2^-127, 2^127] --
-    // zero, a negative, an infinity, a NaN, an exponent out of range -- is
-    // the NaN code.  ml_dtypes' rule, measured.
-    if (!(value > 0) || std::isinf(value)) return 0xFF;
-    const int e = static_cast<int>(std::nearbyint(std::log2(
-        static_cast<double>(value))));
-    if (e < -127 || e > 127) return 0xFF;
-    return static_cast<uint8_t>(e + 127);
+    // On the value's BITS (a host float is never flushed, so a subnormal
+    // reaches the rule as itself).
+    uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return E8m0Code(bits);
   }
   llvm::APFloat v(value);
   bool lost = false;
@@ -152,6 +151,122 @@ uint8_t EmulatedEncode(int kind, float value) {
   const llvm::APInt bits = v.bitcastToAPInt();
   return static_cast<uint8_t>(bits.getZExtValue() &
                               ((w.bits >= 8) ? 0xFFu : ((1u << w.bits) - 1)));
+}
+
+uint8_t E8m0Code(uint32_t u) {
+  // The header has the rule; `u < 0x800000` is the zero exponent field, where
+  // the rounding point moves from 1.5 * 2^k to just above 2^-127.
+  if (u == 0 || u >= 0x7F400000u) return 0xFF;
+  return static_cast<uint8_t>((u + (u < 0x800000u ? 0x3FFFFFu : 0x400000u)) >>
+                              23);
+}
+
+bool EmulatedIsFloat(int kind) {
+  return kind >= 0 && kind < kNumEmulated && !kEmulated[kind].integer;
+}
+
+namespace {
+
+// One code's storage bits (`EmulatedDecodeTable`'s entry).
+uint32_t DecodeBits(int kind, uint8_t code) {
+  const EmulatedWire& w = kEmulated[kind];
+  const uint8_t masked =
+      w.bits >= 8 ? code : static_cast<uint8_t>(code & ((1u << w.bits) - 1));
+  if (w.wire == xla::F8E8M0FNU) {
+    // float32 storage; `EmulatedDecode` spells the format out (APFloat
+    // returns an infinity for the NaN code), and a quiet +NaN is the NaN.
+    if (masked == 0xFF) return 0x7FC00000u;
+    const float f = EmulatedDecode(kind, masked);
+    uint32_t bits;
+    std::memcpy(&bits, &f, sizeof(bits));
+    return bits;
+  }
+  llvm::APFloat v(w.sem(), llvm::APInt(w.bits, masked));
+  if (v.isNaN()) {
+    if (w.sem().nanEncoding == llvm::fltNanEncoding::NegativeZero)
+      return 0xFE00u;  // ml_dtypes' answer for the one FNUZ NaN
+    // IEEE-style NaNs and E4M3FN's S.1111.111: sign and mantissa field into
+    // a float16 NaN's sign and top mantissa bits (E5M2's own rule).
+    const int m =
+        static_cast<int>(llvm::APFloat::semanticsPrecision(w.sem())) - 1;
+    const uint32_t mant = masked & ((1u << m) - 1);
+    const bool neg = ((masked >> (w.bits - 1)) & 1u) != 0;
+    return (neg ? 0x8000u : 0u) | 0x7C00u | (mant << (10 - m));
+  }
+  // A value: exact in float16 for every grid stored there.
+  bool lost = false;
+  v.convert(llvm::APFloat::IEEEhalf(), llvm::APFloat::rmNearestTiesToEven,
+            &lost);
+  return static_cast<uint32_t>(v.bitcastToAPInt().getZExtValue());
+}
+
+// One float16 pattern's code (`EmulatedEncodeHalfTable`'s entry).
+uint8_t EncodeHalfBits(int kind, uint16_t h) {
+  const EmulatedWire& w = kEmulated[kind];
+  const bool neg = (h & 0x8000u) != 0;
+  const bool nan = (h & 0x7C00u) == 0x7C00u && (h & 0x03FFu) != 0;
+  if (!nan || w.sem().nonFiniteBehavior ==
+                  llvm::fltNonfiniteBehavior::FiniteOnly) {
+    // The value, exactly as the host transfer has always encoded it (and the
+    // FP4/FP6 NaN rule, which `EmulatedEncode` owns).
+    llvm::APFloat f(llvm::APFloat::IEEEhalf(), llvm::APInt(16, h));
+    bool lost = false;
+    f.convert(llvm::APFloat::IEEEsingle(), llvm::APFloat::rmNearestTiesToEven,
+              &lost);
+    float v = f.convertToFloat();
+    // A NaN reaches the FP4/FP6 rule by its SIGN alone; spelled out rather
+    // than left to what APFloat's quieting conversion keeps.
+    if (nan)
+      v = neg ? -std::numeric_limits<float>::quiet_NaN()
+              : std::numeric_limits<float>::quiet_NaN();
+    return EmulatedEncode(kind, v);
+  }
+  if (w.sem().nanEncoding == llvm::fltNanEncoding::NegativeZero) return 0x80;
+  const int m =
+      static_cast<int>(llvm::APFloat::semanticsPrecision(w.sem())) - 1;
+  const uint8_t sign = neg ? static_cast<uint8_t>(1u << (w.bits - 1)) : 0;
+  const uint8_t field = static_cast<uint8_t>((1u << (w.bits - 1)) - 1);
+  if (w.sem().nanEncoding == llvm::fltNanEncoding::AllOnes)
+    return static_cast<uint8_t>(sign | field);  // S.1111.111
+  // IEEE-style: all-ones exponent, the payload's top bits as the mantissa,
+  // the quiet bit when none of them survive (a zero mantissa is an infinity).
+  uint32_t mant = (h & 0x03FFu) >> (10 - m);
+  if (mant == 0) mant = 1u << (m - 1);
+  const uint8_t exp_field = static_cast<uint8_t>(field & ~((1u << m) - 1));
+  return static_cast<uint8_t>(sign | exp_field | mant);
+}
+
+}  // namespace
+
+const std::vector<uint32_t>* EmulatedDecodeTable(int kind) {
+  // Only the float grids have a decode table: an integer grid's sem() is
+  // null, and its storage (int8/uint8) holds the value bits as they are.
+  if (!EmulatedIsFloat(kind)) return nullptr;
+  static std::once_flag once[kNumEmulated];
+  static std::vector<uint32_t> tables[kNumEmulated];
+  std::call_once(once[kind], [kind] {
+    std::vector<uint32_t>& t = tables[kind];
+    t.resize(256);
+    for (int c = 0; c < 256; c++)
+      t[static_cast<size_t>(c)] = DecodeBits(kind, static_cast<uint8_t>(c));
+  });
+  return &tables[kind];
+}
+
+const std::vector<uint8_t>* EmulatedEncodeHalfTable(int kind) {
+  // ...nor an encode one, and f8E8M0FNU (float32 storage, no sign bit: the
+  // NaN arm below would read its top bit as one) encodes by `E8m0Code`.
+  if (!EmulatedIsFloat(kind) || kEmulated[kind].wire == xla::F8E8M0FNU)
+    return nullptr;
+  static std::once_flag once[kNumEmulated];
+  static std::vector<uint8_t> tables[kNumEmulated];
+  std::call_once(once[kind], [kind] {
+    std::vector<uint8_t>& t = tables[kind];
+    t.resize(65536);
+    for (uint32_t h = 0; h < 65536; h++)
+      t[h] = EncodeHalfBits(kind, static_cast<uint16_t>(h));
+  });
+  return &tables[kind];
 }
 
 std::optional<WireType> WireTypeOf(xla::PrimitiveType type) {

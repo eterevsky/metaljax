@@ -172,6 +172,11 @@ enum Op : int {
   kMslScan, kHostCall,
   // Ordered-effect tokens: no data, only order (dtypes.token_value).
   kToken,
+  // A narrow float grid's codec (metal_lowering.cc `LowerNarrowBitcast`):
+  // the f8/f6/f4 storage holds VALUES, so a bitcast_convert at such an end
+  // ENCODES the value to its code (ahead of the bitcast) or DECODES a code to
+  // the value (after it), through the plugin's own tables.
+  kNarrowCodec,
 };
 
 // --------------------------------------------------------------------------
@@ -196,6 +201,10 @@ mx::Dtype dtype_of(int64_t code);
 // transfer's encode/decode are the tape BUILDER's, and live there.
 bool is_emulated(int64_t code);
 mx::array quantize_emulated(const mx::array& x, int64_t code);
+// float32 bits (uint32) -> f8E8M0FNU code (uint32): XLA's / ml_dtypes' rule,
+// the device twin of metal_dtypes.h `E8m0Code` (kNarrowCodec mode 1 and
+// quantize_emulated's E8M0 arm).
+mx::array e8m0_code(const mx::array& u);
 
 // stablehlo.remainder on f32/f16/bf16 runs as a small kernel of its own
 // (ops_elementwise.cc `float_remainder` says why).  Build and probe it for
@@ -577,8 +586,17 @@ inline bool is_identity_perm(const std::vector<int>& p) {
 //   kBitcastConvert     [dtype, kind]           kind: 0 same width,
 //                                               1 narrowing, 2 widening
 //                       [dtype, kind, rank, out shape..., bits] for a
-//                       sub-byte (i4/ui4, i2/ui2) end: kind 3 in place,
-//                       4 pack, 5 unpack, 6 empty
+//                       sub-byte (i4/ui4, i2/ui2, and the codes of an
+//                       f4/f6 end) end: kind 3 in place, 4 pack,
+//                       5 unpack, 6 empty; kind 7 (two sub-byte ends of
+//                       different widths) appends [in bits, out bits]
+//   kNarrowCodec        [mode, out dtype]       mode 0: encode float16
+//                       storage through ins[1] (65536 uint8 codes, indexed
+//                       by the storage bits); 1: encode E8M0's float32
+//                       storage (arithmetic on the bits, no table);
+//                       2: decode uint8 codes through ins[1] (256 storage
+//                       bit patterns, uint16 or uint32) and view the result
+//                       as `out dtype`
 //   kDynamicSlice       [rank, clamp bounds..., sizes..., <start plan>]
 //   kDynamicUpdateSlice [rank, clamp bounds..., <start plan>]
 //                       (sizes = update's shape)

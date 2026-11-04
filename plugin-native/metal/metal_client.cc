@@ -668,23 +668,42 @@ MetalClient::BufferFromHostBuffer(
                                           "sub-byte host buffer");
     }
     const auto* codes = reinterpret_cast<const uint8_t*>(stage);
-    for (int64_t i = 0; i < total; i++) {
-      const float v = EmulatedDecode(kind, codes[i]);
-      if (wire->device == mx::int8) {
-        reinterpret_cast<int8_t*>(out)[i] = static_cast<int8_t>(v);
-      } else if (wire->device == mx::uint8) {
-        reinterpret_cast<uint8_t*>(out)[i] = static_cast<uint8_t>(v);
-      } else if (wire->device == mx::float32) {
-        reinterpret_cast<float*>(out)[i] = v;
-      } else {
-        // float16 storage: every grid value is exact in it, and APFloat is
-        // what says so bit for bit.
-        llvm::APFloat h(v);
-        bool lost = false;
-        h.convert(llvm::APFloat::IEEEhalf(),
-                  llvm::APFloat::rmNearestTiesToEven, &lost);
-        reinterpret_cast<uint16_t*>(out)[i] =
-            static_cast<uint16_t>(h.bitcastToAPInt().getZExtValue());
+    const std::vector<uint32_t>* table = EmulatedDecodeTable(kind);
+    if (table != nullptr) {
+      // A float grid: the plugin's one decode table (metal_dtypes.h), which
+      // a device-side bitcast_convert reads too -- every value exact in the
+      // storage, every NaN code's payload kept, so the byte comes back out
+      // as the byte that went in.  Its storage is float16, or float32 for
+      // f8E8M0FNU.
+      if (wire->device != mx::float32 && wire->device != mx::float16) {
+        std::free(out);
+        std::free(stage);
+        return absl::InternalError("metaljax: a narrow float grid in an "
+                                   "unexpected storage dtype");
+      }
+      for (int64_t i = 0; i < total; i++) {
+        const uint32_t bits = (*table)[codes[i]];
+        if (wire->device == mx::float32) {
+          reinterpret_cast<uint32_t*>(out)[i] = bits;
+        } else {
+          reinterpret_cast<uint16_t*>(out)[i] = static_cast<uint16_t>(bits);
+        }
+      }
+    } else {
+      // An integer grid: the value, in int8 or uint8.
+      if (wire->device != mx::int8 && wire->device != mx::uint8) {
+        std::free(out);
+        std::free(stage);
+        return absl::InternalError("metaljax: a sub-byte integer grid in an "
+                                   "unexpected storage dtype");
+      }
+      for (int64_t i = 0; i < total; i++) {
+        const float v = EmulatedDecode(kind, codes[i]);
+        if (wire->device == mx::int8) {
+          reinterpret_cast<int8_t*>(out)[i] = static_cast<int8_t>(v);
+        } else {
+          reinterpret_cast<uint8_t*>(out)[i] = static_cast<uint8_t>(v);
+        }
       }
     }
     std::free(stage);

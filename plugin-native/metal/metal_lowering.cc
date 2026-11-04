@@ -24,6 +24,7 @@ Licensed under the Apache License, Version 2.0.
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
@@ -54,6 +55,7 @@ Licensed under the Apache License, Version 2.0.
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/Region.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/Value.h"
 #include "mlx/mlx.h"
 #include "msl.h"
@@ -1240,6 +1242,16 @@ const int64_t kCompileBytes =
 const bool kDotBatched = EnvOn("METALJAX_DOT_BATCHED");
 const bool kCsePass = EnvOn("METALJAX_CSE");
 const bool kFoldPass = EnvOn("METALJAX_FOLD");
+// The subnormal-divisor fold (`Lowering::LowerDivideFold`), and the decline
+// that goes with it.  METALJAX_SUBNORMAL_DIV_FOLD=0 lowers every f32 divide
+// literally, as the 0.11.9 lowering did (for A/B and bisection: MX quantize
+// is then NaN on zero blocks again).
+const bool kSubnormalDivFold = EnvOn("METALJAX_SUBNORMAL_DIV_FOLD");
+// The words that decline names, which `LowerWhile` also looks for: an msl
+// kernel is no way around it.
+constexpr char kSubnormalSelectOutOfReach[] =
+    "a select of a subnormal constant made outside the region that divides "
+    "by it";
 const int64_t kFoldMaxMb = EnvInt("METALJAX_FOLD_MAX_MB", 96);
 const int64_t kFoldTotalMb = EnvInt("METALJAX_FOLD_TOTAL_MB", 256);
 
@@ -1699,6 +1711,11 @@ std::optional<Counted> AnalyzeCounted(LowerContext& ctx, mlir::Operation* op) {
 // Python has, through the same cache, because a loop that takes a kernel on
 // one engine and an interpreted loop on the other would compute its carries by
 // different arithmetic.
+namespace {
+mlir::Block* SplicedBlock(mlir::ModuleOp module, mlir::Operation* op);
+bool MaySubnormalF32(mlir::ModuleOp module, mlir::Value v, int depth = 0);
+}  // namespace
+
 std::shared_ptr<MslPlanned> MslPlanFor(LowerContext& ctx,
                                        mlir::Operation* op) {
   if (!MslEnabled()) return nullptr;
@@ -1736,6 +1753,9 @@ std::shared_ptr<MslPlanned> MslPlanFor(LowerContext& ctx,
   // may be lifted out of the body and evaluated per call.
   env.op_supported = [](llvm::StringRef name) {
     return OpcodeTable().contains(std::string(name));
+  };
+  env.subnormal_f32 = [module = ctx.module](mlir::Value v) {
+    return MaySubnormalF32(module, v);
   };
   std::string why;
   std::shared_ptr<MslPlanned> plan =
@@ -3530,8 +3550,76 @@ class Lowering {
   absl::StatusOr<std::vector<int64_t>> LowerShift(mlir::Operation* op);
   absl::StatusOr<std::vector<int64_t>> LowerSelectAndScatter(
       mlir::Operation* op);
+  // `enc` / `dec` come back as the emulated kind of a narrow FLOAT end (the
+  // operand's / the result's), or -1: such an end bitcasts its CODES, and
+  // `LowerNarrowBitcast` emits the codec entries around the returned core.
   absl::StatusOr<std::vector<int64_t>> LowerBitcastConvert(
-      mlir::Operation* op);
+      mlir::Operation* op, int* enc, int* dec);
+  absl::Status LowerNarrowBitcast(mlir::Operation* op,
+                                  std::vector<int64_t> core, int enc, int dec);
+  // The slot of a narrow float codec's table in THIS frame (one per kind and
+  // direction, emitted on first use).
+  int NarrowCodecTable(int kind, bool encode);
+  // The subnormal-divisor fold (`LowerDivideFold`): true when it lowered
+  // the divide itself, false to leave it to the plain arm; a Decline when
+  // the divisor is the fold's shape but out of its reach.
+  absl::StatusOr<bool> LowerDivideFold(mlir::Operation* op);
+  // A rank-0 f32 constant emitted by the lowering itself, under
+  // `LowerConstant`'s rank-0 literal rule.
+  int F32Constant(float v);
+  // The fold's view of the program, which is XLA's after inlining and
+  // constant sinking: `v` followed up through every boundary that is not an
+  // op -- a call's result (into the callee's return), a spliced callee's
+  // argument (out to the call's operand), a while loop's invariant carry
+  // (out to the loop's init) and a sharding annotation (metal_alias.h
+  // `IsShardingAlias`: to its operand).  `calls` is the stack of calls the walk is
+  // inside, outermost first; it starts as `inline_ops_`.  `one_use`, when
+  // given, is cleared unless every value on the way has one use (up to
+  // `OneUse`'s CSE rule; an invariant carry never does).
+  mlir::Value SeeThrough(mlir::Value v, std::vector<mlir::Operation*>* calls,
+                         bool* one_use) const;
+  // The op that defines `v` under `SeeThrough` (nullptr for a block
+  // argument it cannot follow).
+  mlir::Operation* DefiningOpThroughCalls(mlir::Value v,
+                                          std::vector<mlir::Operation*>* calls,
+                                          bool* one_use) const;
+  // The bits of `v` when it is a UNIFORM f32 constant as XLA's optimizer
+  // sees one: under `SeeThrough` and broadcast_in_dim / reshape / transpose
+  // / slice / negate (which XLA's constant folder evaluates), a splat (or
+  // one-element) f32 stablehlo.constant.  An optimization_barrier, an
+  // argument or any other computed value is not one.
+  std::optional<uint32_t> UniformF32(mlir::Value v,
+                                     std::vector<mlir::Operation*> calls) const;
+  // The divide's operand `operand` as a broadcast_in_dim chain XLA's
+  // simplifier merges (`MergedBcast`): links in the divide's own XLA
+  // computation (`SameXlaComputation`), not values from outside it.
+  struct MergedBcast {
+    bool is = false;                    // the operand is a broadcast at all
+    std::vector<int64_t> shape, dims;   // root's non-unit dims, and where to
+    mlir::Value root;                   // the broadcast's operand
+    std::vector<mlir::Operation*> root_calls;   // ...and its splices
+  };
+  MergedBcast MergedBroadcast(mlir::Operation* divide, unsigned operand) const;
+  // Whether XLA sees `a` (at the splices `a_calls`) and `b` in one
+  // computation, after inlining calls and the branches taken at compile
+  // time.
+  bool SameXlaComputation(mlir::Operation* a,
+                          const std::vector<mlir::Operation*>& a_calls,
+                          mlir::Operation* b,
+                          const std::vector<mlir::Operation*>& b_calls) const;
+  // `v` is a value XLA folds to a constant at compile time: a constant (or
+  // an iota) and any op of them its constant folder evaluates -- not a
+  // custom call, an rng, a collective, control flow, an
+  // optimization_barrier or an fft (a case index jax spells `clamp(0, 1,
+  // 1)`, `argmax` of a constant array; jnp.mean's VJP seed `1.0 / n`).
+  bool CompileTimeConstant(mlir::Value v,
+                           std::vector<mlir::Operation*> calls) const;
+  // Whether XLA:CPU brings a divide's `1/B` together with a `select` made
+  // outside the divide's region (`select_calls`: the splices the select sits
+  // inside), so that it folds -- the fold's out-of-reach decline.
+  bool XlaJoinsTheSelect(mlir::Operation* divide, mlir::Operation* select,
+                         const std::vector<mlir::Operation*>& select_calls)
+      const;
   absl::StatusOr<std::vector<int64_t>> LowerReverse(mlir::Operation* op);
   absl::StatusOr<std::vector<int64_t>> LowerPopcnt(mlir::Operation* op);
   absl::StatusOr<std::vector<int64_t>> LowerFft(mlir::Operation* op);
@@ -3754,6 +3842,26 @@ class Lowering {
   // The rope-view rewrite's [-1, +1] sign constant, one slot per (dtype,
   // rank) per frame: 56 applies share one payload instead of carrying 56.
   absl::flat_hash_map<std::string, int> rope_sgn_slots_;
+  // The narrow float codec tables (`NarrowCodecTable`), one slot per (kind,
+  // direction) per frame: 2 * kind + encode.
+  absl::flat_hash_map<int, int> narrow_table_slots_;
+  // What the subnormal-divisor fold needs to know about a slot of this
+  // frame, recorded as the slot is bound (slots, not mlir::Values: `Inline`
+  // rebinds a callee's values at every splice): the operand slots of an f32
+  // select, and each arm's bits when it is a uniform f32 constant
+  // (`UniformF32`, asked while the select's own splice is the current one).
+  struct SelectRec {
+    int pred, on_true, on_false;
+    mlir::Operation* op;
+    std::optional<uint32_t> true_bits, false_bits;
+  };
+  absl::flat_hash_map<int, SelectRec> select_recs_;
+  // ...and the operand slot of a broadcast_in_dim / reshape / transpose.
+  struct MoveRec {
+    int in;
+    mlir::Operation* op;
+  };
+  absl::flat_hash_map<int, MoveRec> move_recs_;
   // The decode ragged form's index vector (kRaggedIdx), one per
   // (ids, perm, layer) in this frame: the three expert dots of a layer
   // share it.  Keyed by the input SLOTS, not the mlir::Values: `Inline`
@@ -3786,6 +3894,11 @@ class Lowering {
   // parent's entry.
   int64_t tape_cost_ = 0;
   std::vector<std::string> calls_;   // callees currently being inlined
+  // ...and the call (or composite) ops splicing them, outermost first -- a
+  // child frame starts with its parent's, since a region is lowered inside
+  // whatever splice encloses it.  What resolves a callee's block argument
+  // to the operand of THIS splice (`SeeThrough`).
+  std::vector<mlir::Operation*> inline_ops_;
   // The two aliasing taints, consumed by the output-copy rule in `Run` and
   // carried across frames by `MapTaint`.  `arg_alias_` maps a slot to the
   // ARGUMENT slots of this frame whose very array object it may be.
@@ -4602,10 +4715,25 @@ absl::StatusOr<std::vector<int64_t>> Lowering::LowerShift(
 }
 
 // tape.py `_lower_bitcast_convert`.  Which arm runs is a static property of
-// the two element widths: the byte-multiple arm is a view, the sub-byte one
-// (an i4/ui4 or i2/ui2 end) packs or unpacks.
+// the two LOGICAL element widths: the byte-multiple arm is a view, the
+// sub-byte one (an i4/ui4, i2/ui2 or f4/f6 end) packs or unpacks.
+//
+// A bitcast reads BITS, so the value it reads has to BE the logical bit
+// pattern.  The integer grids hold theirs (whole nibbles or 2-bit crumbs,
+// sign-extended in the storage).  The narrow FLOAT grids (f8*, f6*, f4E2M1FN)
+// hold VALUES in a wider float, so an end of that type bitcasts its CODES:
+// `enc` / `dec` name the kind whose value is encoded ahead of this core (the
+// operand) or decoded after it (the result), the core then runs exactly as
+// for a ui8 (or a 4/6-bit unsigned field), and `LowerNarrowBitcast` emits
+// the codec entries around it.  Which narrow-float bitcasts reach here is
+// jax's shape rule plus what XLA:CPU compiles, measured on 0.12: every f8 to
+// and from every 8/16/32-bit type, i4/ui4/f4 (x2) and i2/ui2 (x4); f4 to and
+// from i4/ui4/f4, i2/ui2 (x2) and, packed two per byte, the 8-bit types; f6
+// to f6 only.
 absl::StatusOr<std::vector<int64_t>> Lowering::LowerBitcastConvert(
-    mlir::Operation* op) {
+    mlir::Operation* op, int* enc, int* dec) {
+  *enc = -1;
+  *dec = -1;
   ASSIGN_OR_RETURN(int code, DtypeCode(op->getResult(0)));
   auto src_t =
       mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(0).getType());
@@ -4616,11 +4744,6 @@ absl::StatusOr<std::vector<int64_t>> Lowering::LowerBitcastConvert(
   std::optional<mx::Dtype> dst = MxDtypeOf(dst_t.getElementType());
   if (!src.has_value() || !dst.has_value())
     return Decline("bitcast_convert element type");
-  // A bitcast reads BITS, so the storage has to BE the logical bit pattern.
-  // The integer grids are the emulated types this can reconstruct (whole
-  // nibbles or 2-bit crumbs, sign-extended in the storage); the f8/f6/f4
-  // grids hold VALUES in a wider float, so their bit patterns simply do not
-  // exist on this device (ops/shape.py raised the same way).
   int64_t ib = 8 * static_cast<int64_t>(src->size());
   int64_t ob = 8 * static_cast<int64_t>(dst->size());
   // `CheckValue` has already run on both, so both names exist.
@@ -4629,16 +4752,20 @@ absl::StatusOr<std::vector<int64_t>> Lowering::LowerBitcastConvert(
   for (const std::string* n : {&in_name, &out_name}) {
     const int kind = EmulatedKindOfName(*n);
     if (kind < 0) continue;
-    if (*n != "i4" && *n != "ui4" && *n != "i2" && *n != "ui2")
-      return Decline(absl::StrCat("bitcast_convert on ", *n,
-                                  ": metaljax stores it in a wider dtype, so "
-                                  "its bit pattern is unavailable"));
-    (n == &in_name ? ib : ob) = EmulatedBits(kind);
+    const bool is_in = n == &in_name;
+    (is_in ? ib : ob) = EmulatedBits(kind);
+    if (EmulatedIsFloat(kind)) (is_in ? *enc : *dec) = kind;
+  }
+  // A decoded result's core hands back CODES, in the uint8 the decode reads.
+  if (*dec >= 0) {
+    std::optional<int> u8 = CodeForName("ui8");
+    if (!u8.has_value()) return Decline("bitcast_convert: no ui8 dtype");
+    code = *u8;
   }
   if (ib >= 8 && ob >= 8) {
     int64_t kind = 0;
-    if (dst->size() < src->size()) kind = 1;
-    else if (dst->size() > src->size()) kind = 2;
+    if (ob < ib) kind = 1;
+    else if (ob > ib) kind = 2;
     return std::vector<int64_t>{code, kind};
   }
   // A sub-byte end. XLA packs 8 / bits values per byte along the minor-most
@@ -4646,25 +4773,143 @@ absl::StatusOr<std::vector<int64_t>> Lowering::LowerBitcastConvert(
   // removes) exactly that trailing ratio dim -- so a row-major flatten makes
   // the packed byte stream contiguous and the whole thing is one linear
   // reinterpretation. The result element type does the un-packing arithmetic
-  // through the entry's `regrid` (`_from_nibbles` IS `quantize_emulated`).
-  // Two sub-byte ends of DIFFERENT widths (i2 <-> i4) would repack
-  // sub-byte fields into sub-byte fields; nothing emits that, so it declines.
-  if (ib < 8 && ob < 8 && ib != ob)
+  // through the entry's `regrid` (`_from_nibbles` IS `quantize_emulated`), or,
+  // for a float grid, through the decode after this core.
+  // Two sub-byte ends of DIFFERENT widths repack fields into fields, the
+  // same way: a 4-bit field splits into two 2-bit ones, lowest first, and
+  // back.  XLA:CPU compiles every such pair of i4/ui4/f4 with i2/ui2 (jax
+  // 0.12; f4 code 1 is the i2 pair [1, 0], code 2 is [-2, 0]).  A width
+  // that does not divide the other's, or a byte, declines: f6 does not pack
+  // into bytes (jax's shape rule refuses it before XLA sees one) and f6 ->
+  // i2, which the shape rule allows, crashes XLA:CPU's compiler (a
+  // segfault, rc 139: ~/.cache/metaljax-bench/logs/jax0120/narrowfloat/
+  // round3/cpu_f6_pairs.log).
+  const int64_t bits = std::min(ib, ob);
+  if (ib != ob && (8 % bits != 0 || std::max(ib, ob) % bits != 0 ||
+                   (std::max(ib, ob) < 8 && 8 % std::max(ib, ob) != 0)))
     return Decline(absl::StrCat("bitcast_convert between ", in_name, " and ",
                                 out_name));
-  const int64_t bits = std::min(ib, ob);
   ASSIGN_OR_RETURN(std::vector<int64_t> out_shape, Dims(op->getResult(0)));
   ASSIGN_OR_RETURN(std::vector<int64_t> in_shape, Dims(op->getOperand(0)));
   int64_t kind;
   if (Product(in_shape) == 0) kind = 6;         // zeros of the result type
   else if (ib == ob) kind = 3;                  // reinterpret in place
+  else if (ib < 8 && ob < 8) kind = 7;          // repack fields into fields
   else if (ib < 8) kind = 4;                    // pack fields into bytes
   else kind = 5;                                // unpack each byte
   std::vector<int64_t> attrs{code, kind,
                              static_cast<int64_t>(out_shape.size())};
   attrs.insert(attrs.end(), out_shape.begin(), out_shape.end());
   attrs.push_back(bits);
+  if (kind == 7) {
+    attrs.push_back(ib);
+    attrs.push_back(ob);
+  }
   return attrs;
+}
+
+// The narrow float codec's table in THIS frame: the plugin's own encode or
+// decode table (metal_dtypes.h -- the ones the host transfers and the
+// constant decoder read), as a payload constant emitted on first use and
+// shared by every bitcast of the frame.  E8M0's encode has none (arithmetic
+// on its float32 bits); its decode table holds float32 bits, every other
+// grid's float16 bits.
+int Lowering::NarrowCodecTable(int kind, bool encode) {
+  const int key = 2 * kind + (encode ? 1 : 0);
+  auto hit = narrow_table_slots_.find(key);
+  if (hit != narrow_table_slots_.end()) return hit->second;
+  // -1 when the kind has no such table (not a float grid, or E8M0's encode,
+  // which mode 1 does by arithmetic); the callers decline on it.
+  if (encode ? EmulatedEncodeHalfTable(kind) == nullptr
+             : EmulatedDecodeTable(kind) == nullptr)
+    return -1;
+  std::optional<mx::array> table;
+  if (encode) {
+    const std::vector<uint8_t>& t = *EmulatedEncodeHalfTable(kind);
+    table = OwnedArray(reinterpret_cast<const char*>(t.data()), t.size(),
+                       mx::Shape{static_cast<mx::ShapeElem>(t.size())},
+                       mx::uint8);
+  } else if (kind == EmulatedKindOfPrimitive(xla::F8E8M0FNU)) {
+    const std::vector<uint32_t>& t = *EmulatedDecodeTable(kind);
+    table = OwnedArray(reinterpret_cast<const char*>(t.data()),
+                       t.size() * sizeof(uint32_t),
+                       mx::Shape{static_cast<mx::ShapeElem>(t.size())},
+                       mx::uint32);
+  } else {
+    const std::vector<uint32_t>& t = *EmulatedDecodeTable(kind);
+    const std::vector<uint16_t> h(t.begin(), t.end());
+    table = OwnedArray(reinterpret_cast<const char*>(h.data()),
+                       h.size() * sizeof(uint16_t),
+                       mx::Shape{static_cast<mx::ShapeElem>(h.size())},
+                       mx::uint16);
+  }
+  const int slot = nslots_++;
+  const_view_.insert(slot);
+  const_payloads_.emplace(slot, *table);
+  const int64_t bytes = static_cast<int64_t>(table->nbytes());
+  Emit(kConstant, {}, {slot}, {}, std::move(table), bytes);
+  narrow_table_slots_.emplace(key, slot);
+  return slot;
+}
+
+// A bitcast_convert with a narrow FLOAT end: [encode] -> core -> [decode].
+// The core is the plain bitcast `LowerBitcastConvert` described, over CODES
+// (uint8); the codec entries move between those and the storage values
+// through the plugin's one pair of tables, so a device-side bitcast reads
+// exactly the byte a host transfer of the same buffer would write, and
+// writes a value that transfers back as exactly the byte it was given.
+// Nothing here computes in the narrow type's arithmetic, and no other
+// dtype's bitcast reaches this function.
+absl::Status Lowering::LowerNarrowBitcast(mlir::Operation* op,
+                                          std::vector<int64_t> core, int enc,
+                                          int dec) {
+  ASSIGN_OR_RETURN(int codec_op, Opcode("metaljax.narrow_codec"));
+  ASSIGN_OR_RETURN(int bitcast_op, Opcode("stablehlo.bitcast_convert"));
+  ASSIGN_OR_RETURN(int cur, Slot(op->getOperand(0)));
+  ASSIGN_OR_RETURN(std::vector<int64_t> in_shape, Dims(op->getOperand(0)));
+  std::optional<int> u8 = CodeForName("ui8");
+  if (!u8.has_value()) return Decline("bitcast_convert: no ui8 dtype");
+  // Whether the core's operand is uint8 storage already: a ui8, or codes.
+  bool cur_u8 = ElementName(op->getOperand(0)) == std::string("ui8");
+  if (enc >= 0) {
+    const bool wide = enc == EmulatedKindOfPrimitive(xla::F8E8M0FNU);
+    std::vector<int> ins{cur};
+    if (!wide) {
+      const int table = NarrowCodecTable(enc, /*encode=*/true);
+      if (table < 0) return Decline("bitcast_convert: no encode table");
+      ins.push_back(table);
+    }
+    const int s = nslots_++;
+    Emit(codec_op, std::move(ins), {s}, {wide ? 1 : 0, *u8}, std::nullopt,
+         Product(in_shape));
+    cur = s;
+    cur_u8 = true;
+  }
+  const mlir::Value result = op->getResult(0);
+  if (dec < 0) {
+    const int out = Bind(result);
+    Emit(bitcast_op, {cur}, {out}, std::move(core), std::nullopt,
+         ResultBytes(op), {}, {}, {},
+         RegridOf(op, "stablehlo.bitcast_convert"));
+    return absl::OkStatus();
+  }
+  // Decoding: the core's codes -- unless the operand already IS them (a ui8,
+  // or an encoded f8, read as an f8 of the same shape: the core would be a
+  // same-dtype view, i.e. nothing).
+  ASSIGN_OR_RETURN(std::vector<int64_t> out_shape, Dims(result));
+  int codes = cur;
+  if (!(cur_u8 && core.size() == 2 && core[1] == 0)) {
+    codes = nslots_++;
+    Emit(bitcast_op, {cur}, {codes}, std::move(core), std::nullopt,
+         Product(out_shape));
+  }
+  ASSIGN_OR_RETURN(int out_code, DtypeCode(result));
+  const int table = NarrowCodecTable(dec, /*encode=*/false);
+  if (table < 0) return Decline("bitcast_convert: no decode table");
+  const int out = Bind(result);
+  Emit(codec_op, {codes, table}, {out}, {2, out_code}, std::nullopt,
+       ResultBytes(op));
+  return absl::OkStatus();
 }
 
 // ops/reduction.py `_select_and_scatter`: max/min-pool backward.  Both regions
@@ -6292,40 +6537,43 @@ absl::Status Lowering::LowerConstant(mlir::Operation* op) {
     const bool splat = numel > 1 && dense.isSplat();
     const int64_t n = splat ? 1 : numel;
     std::vector<char> bytes(static_cast<size_t>(n) * item, 0);
-    auto store = [&](int64_t i, double v) {
-      if (dt == mx::int8) {
-        reinterpret_cast<int8_t*>(bytes.data())[i] = static_cast<int8_t>(v);
-      } else if (dt == mx::uint8) {
-        reinterpret_cast<uint8_t*>(bytes.data())[i] = static_cast<uint8_t>(v);
-      } else if (dt == mx::float32) {
-        reinterpret_cast<float*>(bytes.data())[i] = static_cast<float>(v);
-      } else {
-        llvm::APFloat h(static_cast<float>(v));
-        bool lost = false;
-        h.convert(llvm::APFloat::IEEEhalf(),
-                  llvm::APFloat::rmNearestTiesToEven, &lost);
-        reinterpret_cast<uint16_t*>(bytes.data())[i] =
-            static_cast<uint16_t>(h.bitcastToAPInt().getZExtValue());
-      }
-    };
     if (dt == mx::int8 || dt == mx::uint8) {
+      // An integer grid (i4/ui4/i2/ui2): the value, sign-extended or not.
       int64_t i = 0;
       for (const llvm::APInt& v : dense.getValues<llvm::APInt>()) {
         if (i >= n) break;
-        store(i++, dt == mx::int8 ? static_cast<double>(v.getSExtValue())
-                                  : static_cast<double>(v.getZExtValue()));
+        if (dt == mx::int8) {
+          reinterpret_cast<int8_t*>(bytes.data())[i++] =
+              static_cast<int8_t>(v.getSExtValue());
+        } else {
+          reinterpret_cast<uint8_t*>(bytes.data())[i++] =
+              static_cast<uint8_t>(v.getZExtValue());
+        }
       }
       if (i != n)
         return Decline("a sub-byte integer constant of the wrong length");
     } else {
+      // A float grid: the element's own CODE through the plugin's one decode
+      // table (metal_dtypes.h) -- the bits a host transfer of the same code
+      // would store, NaN payloads included.  (Converting through APFloat
+      // quieted a signalling f8 NaN and canonicalized the payload, which a
+      // bitcast_convert back to the integers shows; an E8M0 0xFF constant
+      // was and is a NaN -- tests/test_narrow_bitcast.py pins both.)
+      const std::vector<uint32_t>* table = EmulatedDecodeTable(emulated);
+      if (table == nullptr || (dt != mx::float32 && dt != mx::float16))
+        return Decline("a narrow float constant in an unexpected storage");
       int64_t i = 0;
       for (const llvm::APFloat& v : dense.getValues<llvm::APFloat>()) {
         if (i >= n) break;
-        llvm::APFloat w = v;
-        bool lost = false;
-        w.convert(llvm::APFloat::IEEEsingle(),
-                  llvm::APFloat::rmNearestTiesToEven, &lost);
-        store(i++, w.convertToFloat());
+        const uint32_t bits = (*table)[static_cast<uint8_t>(
+            v.bitcastToAPInt().getZExtValue() & 0xFFu)];
+        if (dt == mx::float32) {
+          reinterpret_cast<uint32_t*>(bytes.data())[i] = bits;
+        } else {
+          reinterpret_cast<uint16_t*>(bytes.data())[i] =
+              static_cast<uint16_t>(bits);
+        }
+        i++;
       }
       if (i != n) return Decline("a sub-byte float constant of the wrong "
                                  "length");
@@ -7756,6 +8004,11 @@ absl::StatusOr<Lowering::Region> Lowering::LowerRegion(mlir::Block& block) {
   }
   Lowering child(ctx_);
   child.region_ = true;
+  // The splices this region sits inside: what the child's subnormal-divisor
+  // fold follows a captured value back through (a constant XLA's parse
+  // hoisted out of the region is a capture here, and very often an argument
+  // of the callee being spliced).
+  child.inline_ops_ = inline_ops_;
   ASSIGN_OR_RETURN(Built built, child.LowerBlock(block, out.free, npacks));
   out.program = std::move(built.program);
   out.outputs = built.outputs;
@@ -7819,6 +8072,12 @@ absl::Status Lowering::LowerWhile(mlir::Operation* op) {
         return Decline("while cond does not return one value");
       if (!b.ok()) return b.status();
       return Decline("while body result count mismatch");
+    } else if (const absl::Status& st = !c.ok() ? c.status() : b.status();
+               !st.ok() && absl::StrContains(st.message(),
+                                             kSubnormalSelectOutOfReach)) {
+      // ...except the subnormal-divisor fold's decline: the kernel would
+      // divide by the same flushed constant the decline is there to avoid.
+      return st;
     } else if (kDumpTape || MslDebug()) {
       std::fprintf(stderr,
                    "[metaljax] msl_scan loop lowered without an interpreted "
@@ -8464,7 +8723,9 @@ absl::Status Lowering::Inline(mlir::Operation* op, llvm::StringRef attr) {
   }
 
   calls_.push_back(name);
+  inline_ops_.push_back(op);
   absl::Status status = InlineBlock(block, {}, op->getResults());
+  inline_ops_.pop_back();
   calls_.pop_back();
   return status;
 }
@@ -8905,6 +9166,11 @@ absl::Status Lowering::LowerOpImpl(mlir::Operation* op) {
     return Decline(absl::StrCat("op ", name, " with ", op->getNumResults(),
                                 " results"));
 
+  if (name == "stablehlo.divide") {
+    ASSIGN_OR_RETURN(bool folded, LowerDivideFold(op));
+    if (folded) return absl::OkStatus();
+  }
+
   std::vector<int64_t> attrs;
   if (name == "stablehlo.compare") {
     ASSIGN_OR_RETURN(attrs, LowerCompare(op));
@@ -8997,7 +9263,10 @@ absl::Status Lowering::LowerOpImpl(mlir::Operation* op) {
              name == "stablehlo.shift_right_arithmetic") {
     ASSIGN_OR_RETURN(attrs, LowerShift(op));
   } else if (name == "stablehlo.bitcast_convert") {
-    ASSIGN_OR_RETURN(attrs, LowerBitcastConvert(op));
+    int enc = -1, dec = -1;
+    ASSIGN_OR_RETURN(attrs, LowerBitcastConvert(op, &enc, &dec));
+    if (enc >= 0 || dec >= 0)
+      return LowerNarrowBitcast(op, std::move(attrs), enc, dec);
   } else if (name == "stablehlo.reverse") {
     ASSIGN_OR_RETURN(attrs, LowerReverse(op));
   } else if (name == "stablehlo.popcnt" ||
@@ -9031,9 +9300,884 @@ absl::Status Lowering::LowerOpImpl(mlir::Operation* op) {
   std::vector<int> outs{Bind(op->getResult(0))};
   TaintResults(op, name, ins, outs);
   ProveFloatRemainder(op, name);
+  // The subnormal-divisor fold's facts about the new slot.
+  if (kSubnormalDivFold && name == "stablehlo.select" && ins.size() == 3 &&
+      ElementName(op->getResult(0)) == std::string("f32")) {
+    select_recs_[outs[0]] =
+        SelectRec{ins[0], ins[1], ins[2], op,
+                  UniformF32(op->getOperand(1), inline_ops_),
+                  UniformF32(op->getOperand(2), inline_ops_)};
+  } else if (kSubnormalDivFold &&
+             (name == "stablehlo.broadcast_in_dim" ||
+              name == "stablehlo.reshape" || name == "stablehlo.transpose") &&
+             ins.size() == 1) {
+    move_recs_[outs[0]] = MoveRec{ins[0], op};
+  }
   Emit(opcode, std::move(ins), outs, std::move(attrs), std::nullopt,
        ResultBytes(op), {}, {}, {}, RegridOf(op, name));
   return absl::OkStatus();
+}
+
+int Lowering::F32Constant(float v) {
+  // `LowerConstant`'s rank-0 rule: a value that `%.7g` does not round-trip
+  // rides in a one-element buffer the entry reshapes to rank 0 (2^127 is
+  // one: it prints as 1.701412e+38).
+  const bool literal = RoundTripsAsLiteral(v);
+  mx::array value =
+      OwnedArray(reinterpret_cast<const char*>(&v), sizeof(v),
+                 literal ? mx::Shape{} : mx::Shape{1}, mx::float32);
+  const int out = nslots_++;
+  const_view_.insert(out);
+  const_payloads_.emplace(out, value);
+  std::vector<int64_t> attrs;
+  if (!literal) attrs.push_back(1);
+  Emit(kConstant, {}, {out}, std::move(attrs), std::move(value),
+       sizeof(float));
+  return out;
+}
+
+namespace {
+
+// The block a call-like op splices -- a func.call's callee, a composite's
+// decomposition, `Inline`'s two attributes -- or nullptr.
+mlir::Block* SplicedBlock(mlir::ModuleOp module, mlir::Operation* op) {
+  llvm::StringRef attr;
+  if (mlir::isa<mlir::func::CallOp>(op)) {
+    attr = "callee";
+  } else if (op->getName().getStringRef() == "stablehlo.composite") {
+    attr = "decomposition";
+  } else {
+    return nullptr;
+  }
+  auto sym = op->getAttrOfType<mlir::FlatSymbolRefAttr>(attr);
+  if (!sym) return nullptr;
+  auto fn = module.lookupSymbol<mlir::func::FuncOp>(sym.getValue());
+  if (!fn || fn.getBody().getBlocks().size() != 1) return nullptr;
+  return &fn.getBody().front();
+}
+
+// XLA's one-use test, which it asks after its CSE: a value read by exactly
+// one op once structurally identical readers IN ONE BLOCK are merged --
+// jax's value_and_grad of `x / s[:, None]` broadcasts the divisor once for
+// the forward divide and again, identically, for the VJP's, and XLA:CPU
+// folds both (~/.cache/metaljax-bench/logs/jax0120/narrowfloat/round3/
+// ir_a12-cpu.log).  XLA's CSE works within one computation, so an
+// identical reader inside a region (a cond branch reading the value as a
+// capture) is a second use; so is one op reading the value twice.
+bool OneUse(mlir::Value v) {
+  if (v.hasOneUse()) return true;
+  mlir::Operation* first = nullptr;
+  for (mlir::OpOperand& use : v.getUses()) {
+    mlir::Operation* user = use.getOwner();
+    if (first == nullptr) {
+      first = user;
+      continue;
+    }
+    if (user == first || user->getBlock() != first->getBlock() ||
+        !mlir::OperationEquivalence::isEquivalentTo(
+            first, user, mlir::OperationEquivalence::IgnoreLocations))
+      return false;
+  }
+  return first != nullptr;
+}
+
+bool IsMove(llvm::StringRef n) {
+  return n == "stablehlo.broadcast_in_dim" || n == "stablehlo.reshape" ||
+         n == "stablehlo.transpose";
+}
+
+// `MslEnv::subnormal_f32`: whether `v` may be a uniform f32 subnormal
+// constant the way `Lowering::UniformF32` sees one, from ANY frame -- the
+// same walk (sharding annotations, moves, slices and negates, calls, while
+// invariant carries),
+// except that a callee's argument is followed to EVERY call site, since an
+// msl plan is shared by every splice of its loop.  Over-inclusive is the
+// safe direction: a loop that loses its kernel runs folded or not, and
+// either way divides as its interpreted body does.
+bool MaySubnormalF32(mlir::ModuleOp module, mlir::Value v, int depth) {
+  for (; depth < 64; depth++) {
+    if (auto arg = mlir::dyn_cast<mlir::BlockArgument>(v)) {
+      mlir::Block* owner = arg.getOwner();
+      mlir::Operation* parent = owner->getParentOp();
+      if (auto fn = mlir::dyn_cast_or_null<mlir::func::FuncOp>(parent)) {
+        if (fn.isPublic()) return false;   // an argument of the program
+        auto uses = mlir::SymbolTable::getSymbolUses(fn.getOperation(),
+                                                     module.getOperation());
+        if (!uses.has_value()) return false;
+        for (const mlir::SymbolTable::SymbolUse& use : *uses) {
+          mlir::Operation* call = use.getUser();
+          if (SplicedBlock(module, call) != owner ||
+              arg.getArgNumber() >= call->getNumOperands())
+            continue;
+          if (MaySubnormalF32(module, call->getOperand(arg.getArgNumber()),
+                              depth + 1))
+            return true;
+        }
+        return false;
+      }
+      auto loop = mlir::dyn_cast_or_null<mlir::stablehlo::WhileOp>(parent);
+      if (!loop || loop.getBody().empty()) return false;
+      mlir::Block& body = loop.getBody().front();
+      const unsigned i = arg.getArgNumber();
+      if (body.empty() || i >= body.getNumArguments() ||
+          i >= loop->getNumOperands() || i >= body.back().getNumOperands() ||
+          PeelShardingAliases(body.back().getOperand(i)) !=
+              body.getArgument(i))
+        return false;
+      v = loop->getOperand(i);
+      continue;
+    }
+    mlir::Operation* d = v.getDefiningOp();
+    const unsigned r = mlir::cast<mlir::OpResult>(v).getResultNumber();
+    if (IsShardingAlias(d)) {
+      v = d->getOperand(r);
+      continue;
+    }
+    if (mlir::Block* callee = SplicedBlock(module, d)) {
+      if (callee->empty() || r >= callee->back().getNumOperands())
+        return false;
+      v = callee->back().getOperand(r);
+      continue;
+    }
+    const llvm::StringRef n = d->getName().getStringRef();
+    if ((IsMove(n) || n == "stablehlo.slice" || n == "stablehlo.negate") &&
+        d->getNumOperands() == 1) {
+      v = d->getOperand(0);
+      continue;
+    }
+    if (n != "stablehlo.constant") return false;
+    auto dense =
+        mlir::dyn_cast_or_null<mlir::DenseElementsAttr>(d->getAttr("value"));
+    if (!dense || !dense.getElementType().isF32() ||
+        dense.getNumElements() < 1 ||
+        !(dense.isSplat() || dense.getNumElements() == 1))
+      return false;
+    const llvm::APFloat f = *dense.getValues<llvm::APFloat>().begin();
+    return f.isDenormal();
+  }
+  return false;
+}
+
+int64_t StaticNumel(mlir::Value v) {
+  auto t = mlir::dyn_cast<mlir::RankedTensorType>(v.getType());
+  return t && t.hasStaticShape() ? t.getNumElements() : -1;
+}
+
+// 1/c, rounded to nearest-even exactly as XLA's InvertConstant and LLVM's
+// constant folder compute it, for an f32 SUBNORMAL c whose reciprocal is
+// finite: |c| above 2^-128 or so (2^-127, jax's E8M0 floor, has the exact
+// 2^127).  Smaller ones overflow to an infinity, and there x * inf is what
+// Metal's x / (flushed) 0 already gives, so they are left alone.
+std::optional<float> ReciprocalOfSubnormal(uint32_t bits) {
+  llvm::APFloat c(llvm::APFloat::IEEEsingle(), llvm::APInt(32, bits));
+  if (!c.isDenormal()) return std::nullopt;
+  llvm::APFloat r(1.0f);
+  const llvm::APFloat::opStatus st =
+      r.divide(c, llvm::APFloat::rmNearestTiesToEven);
+  if ((st & ~llvm::APFloat::opInexact) != 0 || !r.isFiniteNonZero())
+    return std::nullopt;
+  return r.convertToFloat();
+}
+
+}  // namespace
+
+mlir::Value Lowering::SeeThrough(mlir::Value v,
+                                 std::vector<mlir::Operation*>* calls,
+                                 bool* one_use) const {
+  for (int depth = 0; depth < 64; depth++) {
+    if (one_use != nullptr && !OneUse(v)) *one_use = false;
+    if (auto arg = mlir::dyn_cast<mlir::BlockArgument>(v)) {
+      mlir::Block* owner = arg.getOwner();
+      // A spliced callee's argument: the operand of the call splicing it,
+      // the innermost such call (a callee re-entered deeper would be a
+      // recursion, which `Inline` declines).
+      bool moved = false;
+      for (size_t i = calls->size(); i-- > 0;) {
+        if (SplicedBlock(ctx_->module, (*calls)[i]) != owner) continue;
+        if (arg.getArgNumber() >= (*calls)[i]->getNumOperands()) return v;
+        v = (*calls)[i]->getOperand(arg.getArgNumber());
+        calls->resize(i);
+        moved = true;
+        break;
+      }
+      if (moved) continue;
+      // A while loop's INVARIANT carry -- the body hands the argument back
+      // unchanged -- seen from its cond or its body: the loop's init, which
+      // is what XLA's WhileLoopConstantSinking sinks into both.
+      auto loop = mlir::dyn_cast_or_null<mlir::stablehlo::WhileOp>(
+          owner->getParentOp());
+      if (loop && !loop.getBody().empty()) {
+        mlir::Block& body = loop.getBody().front();
+        const unsigned i = arg.getArgNumber();
+        if (!body.empty() && i < body.getNumArguments() &&
+            i < loop->getNumOperands()) {
+          mlir::Operation& ret = body.back();
+          if (i < ret.getNumOperands() &&
+              PeelShardingAliases(ret.getOperand(i)) == body.getArgument(i)) {
+            v = loop->getOperand(i);
+            if (one_use != nullptr) *one_use = false;
+            continue;
+          }
+        }
+      }
+      return v;
+    }
+    mlir::Operation* d = v.getDefiningOp();
+    // A sharding annotation (metal_alias.h): the identity on one device,
+    // which XLA drops before its simplifier runs -- and which jax 0.12 puts
+    // on nearly every value under an explicit mesh (`jax.make_mesh`'s
+    // default), the select's arms, the select and each broadcast included.
+    // An optimization_barrier is NOT one: XLA cannot see past it either.
+    if (IsShardingAlias(d)) {
+      v = d->getOperand(mlir::cast<mlir::OpResult>(v).getResultNumber());
+      continue;
+    }
+    mlir::Block* callee = SplicedBlock(ctx_->module, d);
+    if (callee == nullptr || callee->empty()) return v;
+    mlir::Operation& ret = callee->back();
+    const unsigned i = mlir::cast<mlir::OpResult>(v).getResultNumber();
+    if (i >= ret.getNumOperands()) return v;
+    calls->push_back(d);
+    v = ret.getOperand(i);
+  }
+  return v;
+}
+
+mlir::Operation* Lowering::DefiningOpThroughCalls(
+    mlir::Value v, std::vector<mlir::Operation*>* calls, bool* one_use) const {
+  return SeeThrough(v, calls, one_use).getDefiningOp();
+}
+
+std::optional<uint32_t> Lowering::UniformF32(
+    mlir::Value v, std::vector<mlir::Operation*> calls) const {
+  // A negate on the way flips the sign: XLA's constant folder evaluates it
+  // (review-4 P21 `x / -C`, P24 `where(z == 0, -C, z)`), as it does a
+  // slice of a splat (P20).
+  uint32_t sign = 0;
+  for (int depth = 0; depth < 64; depth++) {
+    mlir::Operation* d = DefiningOpThroughCalls(v, &calls, nullptr);
+    if (d == nullptr) return std::nullopt;
+    const llvm::StringRef n = d->getName().getStringRef();
+    if ((IsMove(n) || n == "stablehlo.slice" || n == "stablehlo.negate") &&
+        d->getNumOperands() == 1) {
+      if (n == "stablehlo.negate") sign ^= 0x80000000u;
+      v = d->getOperand(0);
+      continue;
+    }
+    if (n != "stablehlo.constant") return std::nullopt;
+    auto dense = mlir::dyn_cast_or_null<mlir::DenseElementsAttr>(
+        d->getAttr("value"));
+    if (!dense || !dense.getElementType().isF32() ||
+        dense.getNumElements() < 1 ||
+        !(dense.isSplat() || dense.getNumElements() == 1))
+      return std::nullopt;
+    const llvm::APFloat f = *dense.getValues<llvm::APFloat>().begin();
+    return static_cast<uint32_t>(f.bitcastToAPInt().getZExtValue()) ^ sign;
+  }
+  return std::nullopt;
+}
+
+namespace {
+
+// A block as the fold's walks see it: with the splices it sits inside.
+struct Place {
+  mlir::Block* block;
+  std::vector<mlir::Operation*> calls;
+};
+
+// The blocks enclosing `op`, innermost first.  A spliced callee's block
+// continues at the call splicing it -- the innermost such call in `calls` --
+// since XLA inlines calls; the walk ends at a function nobody splices.
+std::vector<Place> Enclosing(mlir::ModuleOp module, mlir::Operation* op,
+                             std::vector<mlir::Operation*> calls) {
+  std::vector<Place> out;
+  mlir::Block* b = op->getBlock();
+  for (int depth = 0; b != nullptr && depth < 64; depth++) {
+    out.push_back({b, calls});
+    mlir::Operation* parent = b->getParentOp();
+    if (parent == nullptr) break;
+    if (mlir::isa<mlir::func::FuncOp>(parent)) {
+      mlir::Operation* call = nullptr;
+      for (size_t i = calls.size(); i-- > 0;) {
+        if (SplicedBlock(module, calls[i]) != b) continue;
+        call = calls[i];
+        calls.resize(i);
+        break;
+      }
+      if (call == nullptr) break;
+      b = call->getBlock();
+    } else {
+      b = parent->getBlock();
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
+// The computation XLA sees `op` in -- found at the splices `calls` -- after
+// it inlines calls (CallInliner) and the branch a case / if takes at compile
+// time (ConditionalSimplifier, on an index `CompileTimeConstant` sees): the
+// innermost enclosing block whose region is neither.  Two ops XLA's
+// simplifier can rewrite together sit in the same one.
+bool Lowering::SameXlaComputation(
+    mlir::Operation* a, const std::vector<mlir::Operation*>& a_calls,
+    mlir::Operation* b, const std::vector<mlir::Operation*>& b_calls) const {
+  auto root = [&](mlir::Operation* op,
+                  const std::vector<mlir::Operation*>& calls)
+      -> std::optional<Place> {
+    const std::vector<Place> up = Enclosing(ctx_->module, op, calls);
+    for (size_t i = 0; i < up.size(); i++) {
+      mlir::Operation* parent = up[i].block->getParentOp();
+      if (parent == nullptr) return std::nullopt;
+      const bool last = i + 1 == up.size();
+      if (mlir::isa<mlir::func::FuncOp>(parent)) {
+        if (last) return up[i];   // a function nobody splices: the top
+        continue;                 // a call
+      }
+      if (!last && mlir::isa<mlir::stablehlo::CaseOp, mlir::stablehlo::IfOp>(
+                       parent) &&
+          parent->getNumOperands() >= 1 &&
+          CompileTimeConstant(parent->getOperand(0), up[i + 1].calls))
+        continue;
+      return up[i];
+    }
+    return std::nullopt;
+  };
+  const std::optional<Place> ra = root(a, a_calls), rb = root(b, b_calls);
+  return ra.has_value() && rb.has_value() && ra->block == rb->block &&
+         ra->calls == rb->calls;
+}
+
+// XLA's simplifier merges consecutive broadcasts into one, and its broadcast
+// sinking (`TryToSinkBroadcastAfterElementwiseOps`) compares two by their
+// operand's shape and their dimension maps.  The root's unit dims are
+// dropped: XLA:CPU treats `broadcast_to(x[:, :1], (4, 16))` and
+// `s[:, None]`, s of shape (4,), as the same broadcast (both divide at run
+// time: ~/.cache/metaljax-bench/logs/jax0120/narrowfloat/round4/
+// cpu_hlo_b6-cpu.log).  `shape` empty: a broadcast scalar.
+//
+// All of it within ONE computation: a value from outside the region the
+// divide is in -- a capture, a loop-invariant carry -- is a parameter
+// there, whatever broadcast made it, and XLA sinks nothing past the divide
+// (review-4 P1-P3: a closed-over `broadcast(a)` divided by a broadcast of
+// a select made in the body folds on XLA:CPU; P1k: an in-body broadcast of
+// a closed-over broadcast of the select merges no further than the
+// closed-over value).  So the walk -- through calls and sharding
+// annotations -- stops at the first link outside the divide's XLA
+// computation (`SameXlaComputation`), which reaches out of a branch only
+// when XLA inlines it, taken at compile time (round-4b probe P2c: a
+// dividend made outside `lax.cond(True, ..)` merges there, inf on
+// XLA:CPU; ~/.cache/metaljax-bench/logs/jax0120/narrowfloat/round4/
+// probe_r4b-2fdd8e05.log).
+//
+// Any op other than a broadcast_in_dim stops the walk too.  XLA does turn
+// a reshape of a broadcast SCALAR, and a transpose of any broadcast, into
+// a broadcast it then sinks (review-4 P7, P8: a run-time divide there);
+// this does not follow them -- a Metal-favoured difference, listed at
+// `LowerDivideFold` with why it is left so.
+Lowering::MergedBcast Lowering::MergedBroadcast(mlir::Operation* divide,
+                                                unsigned operand) const {
+  MergedBcast out;
+  mlir::Value v = divide->getOperand(operand);
+  std::vector<mlir::Operation*> calls = inline_ops_;
+  std::vector<int64_t> dims;   // root dim -> result dim, of the chain so far
+  for (int depth = 0; depth < 16; depth++) {
+    std::vector<mlir::Operation*> below = calls;
+    auto b = mlir::dyn_cast_or_null<mlir::stablehlo::BroadcastInDimOp>(
+        DefiningOpThroughCalls(v, &below, nullptr));
+    if (!b || !SameXlaComputation(divide, inline_ops_, b, below)) break;
+    const llvm::ArrayRef<int64_t> bd = b.getBroadcastDimensions();
+    if (!out.is) {
+      dims.assign(bd.begin(), bd.end());
+    } else {
+      std::vector<int64_t> composed;
+      for (int64_t k : bd) {
+        if (k < 0 || k >= static_cast<int64_t>(dims.size())) return {};
+        composed.push_back(dims[k]);
+      }
+      dims = std::move(composed);
+    }
+    out.is = true;
+    v = b.getOperand();
+    calls = std::move(below);
+  }
+  if (!out.is) return out;
+  out.root = v;
+  out.root_calls = calls;
+  auto t = mlir::dyn_cast<mlir::RankedTensorType>(v.getType());
+  if (!t || !t.hasStaticShape() ||
+      t.getRank() != static_cast<int64_t>(dims.size()))
+    return {};
+  for (int64_t i = 0; i < t.getRank(); i++) {
+    if (t.getDimSize(i) == 1) continue;
+    out.shape.push_back(t.getDimSize(i));
+    out.dims.push_back(dims[i]);
+  }
+  return out;
+}
+
+namespace {
+
+// What XLA's HloConstantFolding never evaluates, whatever its operands:
+// side effects, control flow, an optimization_barrier (XLA cannot see past
+// one), an fft.  Anything else of compile-time constants it folds.
+bool XlaConstantFolds(mlir::Operation* d) {
+  const llvm::StringRef n = d->getName().getStringRef();
+  if (!n.starts_with("stablehlo.") && !n.starts_with("chlo.")) return false;
+  static const auto* const kNever = new absl::flat_hash_set<std::string>{
+      "stablehlo.custom_call",    "stablehlo.rng",
+      "stablehlo.rng_bit_generator", "stablehlo.infeed",
+      "stablehlo.outfeed",        "stablehlo.send",
+      "stablehlo.recv",           "stablehlo.after_all",
+      "stablehlo.create_token",   "stablehlo.optimization_barrier",
+      "stablehlo.while",          "stablehlo.if",
+      "stablehlo.case",           "stablehlo.fft",
+      "stablehlo.all_reduce",     "stablehlo.all_gather",
+      "stablehlo.all_to_all",     "stablehlo.reduce_scatter",
+      "stablehlo.collective_permute", "stablehlo.collective_broadcast",
+      "stablehlo.partition_id",   "stablehlo.replica_id"};
+  return !kNever->contains(n.str());
+}
+
+}  // namespace
+
+bool Lowering::CompileTimeConstant(mlir::Value v,
+                                   std::vector<mlir::Operation*> calls) const {
+  // Over-inclusive is the safe direction for both readers (the out-of-reach
+  // decline, and the B6 rule's constant dividend): either way Metal then
+  // does not divide by its flushed constant where XLA:CPU folds.  A node
+  // budget bounds the walk.
+  int budget = 256;
+  std::function<bool(mlir::Value, std::vector<mlir::Operation*>, int)> walk =
+      [&](mlir::Value v, std::vector<mlir::Operation*> calls,
+          int depth) -> bool {
+    if (depth > 16 || --budget < 0) return false;
+    mlir::Operation* d = DefiningOpThroughCalls(v, &calls, nullptr);
+    if (d == nullptr) return false;   // an argument, a carry that changes
+    const llvm::StringRef n = d->getName().getStringRef();
+    if (n == "stablehlo.constant" || n == "stablehlo.iota") return true;
+    if (!XlaConstantFolds(d)) return false;
+    // A reduce's (a sort's, ...) body: pure, and reading nothing from
+    // outside the op.
+    for (mlir::Region& r : d->getRegions()) {
+      bool pure = true;
+      r.walk([&](mlir::Operation* o) {
+        if (o->getName().getStringRef() != "stablehlo.return" &&
+            !XlaConstantFolds(o))
+          pure = false;
+        for (mlir::Value x : o->getOperands()) {
+          mlir::Region* xr = x.getParentRegion();
+          if (xr == nullptr || !r.isAncestor(xr)) pure = false;
+        }
+      });
+      if (!pure) return false;
+    }
+    for (mlir::Value o : d->getOperands())
+      if (!walk(o, calls, depth + 1)) return false;
+    return true;
+  };
+  return walk(v, std::move(calls), 0);
+}
+
+// XLA:CPU rewrites `x / broadcast(B)` as `x * broadcast(1/B)` wherever the
+// divide is (B of one use: here a loop parameter or a branch argument),
+// and the question is whether `1/B` then meets the select it divides by.
+// It does when every region boundary between the divide and the block it
+// shares with the select is a while BODY -- WhileLoopInvariantCodeMotion
+// hoists the invariant `1/B` out, loop by loop -- or a case on an index
+// XLA knows at compile time (ConditionalSimplifier inlines the taken
+// branch; jax emits one for a Python bool or int passed to lax.cond /
+// lax.switch); a call is no boundary (CallInliner).  A while's COND
+// region, a case on a run-time index (D6 of the round-3 review: a select
+// outside a cond with a loop in the branch) or any other region keeps
+// `1/B` where it is, a run-time divide by the flushed constant on XLA:CPU
+// too, which is what the plain divide here computes.
+// (~/.cache/metaljax-bench/logs/jax0120/narrowfloat-review3-sem/
+// probe_r3-6af424e0.log, D1-D6.)
+bool Lowering::XlaJoinsTheSelect(
+    mlir::Operation* divide, mlir::Operation* select,
+    const std::vector<mlir::Operation*>& select_calls) const {
+  const std::vector<Place> up = Enclosing(ctx_->module, divide, inline_ops_);
+  const std::vector<Place> at = Enclosing(ctx_->module, select, select_calls);
+  size_t common = up.size();
+  for (size_t i = 0; i < up.size() && common == up.size(); i++) {
+    for (const Place& p : at) {
+      if (p.block == up[i].block && p.calls == up[i].calls) {
+        common = i;
+        break;
+      }
+    }
+  }
+  if (common == up.size()) return false;
+  int crossed = 0;
+  for (size_t i = 0; i < common; i++) {
+    mlir::Block* b = up[i].block;
+    mlir::Operation* parent = b->getParentOp();
+    if (mlir::isa<mlir::func::FuncOp>(parent)) continue;   // a call
+    if (auto w = mlir::dyn_cast<mlir::stablehlo::WhileOp>(parent)) {
+      if (w.getBody().empty() || b != &w.getBody().front()) return false;
+    } else if (mlir::isa<mlir::stablehlo::CaseOp, mlir::stablehlo::IfOp>(
+                   parent)) {
+      if (parent->getNumOperands() < 1 ||
+          !CompileTimeConstant(parent->getOperand(0), up[i + 1].calls))
+        return false;
+    } else {
+      return false;
+    }
+    crossed++;
+  }
+  return crossed > 0;
+}
+
+// The subnormal-divisor fold.  Metal's f32 arithmetic flushes subnormals
+// (operands and results), so a divisor that IS one divides by zero.  jax's MX
+// `quantize` (cudnn/scaled_matmul_stablehlo.py, the mxfp8/mxfp4 modes of
+// jax.nn.scaled_dot_general) does exactly that: it divides each 32-element
+// block by `e8m0_to_dtype(scale)` = `where(s == 0, 2^-127, s)`, and an
+// all-zero (or all-subnormal) block takes the 2^-127 -- 0/0, NaN, where
+// XLA:CPU answers 0.  The CPU backend flushes at run time as well (DAZ: its
+// own `x / where(z == 0, 2^-127, z)` is NaN); it answers 0 because it never
+// divides by the constant.  AlgebraicSimplifier rewrites `A / Const` as
+// `A * (1/Const)`, inverted at compile time, and -- on CPU only -- `A /
+// broadcast(B)` with B of one use as `A * broadcast(1/B)`, after which LLVM
+// folds `1 / select(p, C, y)` into `select(p, 1/C, 1/y)` with 1/C computed
+// exactly.  quantize's divisor is the second form (the block scale is
+// broadcast over the block).
+//
+// What this matches, all of it f32 and all of it static (a big divide
+// becomes a big multiply; the reciprocal is taken at the block scale's
+// shape), and only where the constant C is a UNIFORM f32 SUBNORMAL whose
+// reciprocal is finite -- where Metal's own divide is wrong rather than at
+// most an ULP from the CPU's product, as it is for a normal constant:
+//   * `x / C`, C a splat (or a broadcast / reshape / transpose / slice /
+//     negate of one: XLA's constant folder evaluates those);
+//   * `x / broadcast(B)`, the broadcast ADDING elements (one that only adds
+//     unit dims is a reshape to XLA, and the rule does not fire), B a chain
+//     of broadcast / reshape / transpose down to `select(p, C, y)` or
+//     `select(p, y, C)` (y a constant too: both reciprocals folded), every
+//     value on the chain of one use as jax emitted
+//     it -- up to identical readers in one block, which XLA's CSE merges
+//     (`OneUse`) -- and x not a broadcast XLA sinks past the divide with
+//     this one (below).
+// C is seen through calls, through every sharding annotation (jax 0.12
+// wraps nearly every value in one under an explicit mesh, `jax.make_mesh`'s
+// default; XLA drops them on one device), through a constant XLA's parse
+// hoisted out of a while body, a cond / case branch or any other region (a
+// capture here), and through a while loop's invariant carry (`UniformF32`);
+// never through an optimization_barrier, which XLA cannot see past either.
+//
+// The invariant carry goes further than XLA:CPU does.  WhileLoopConstantSinking
+// sinks a kConstant init into the body, but the CPU pipeline runs it with
+// sink_broadcast_of_constants=false (xla/service/cpu/cpu_compiler.cc and
+// xla/service/while_loop_constant_sinking.cc at jax 0.12's XLA), so an
+// init that is a BROADCAST of the
+// constant stays a loop parameter there: XLA:CPU's `1/select(p, param, y)`
+// is a run-time divide by its DAZ-flushed 2^-127, NaN.  jax's value_and_grad
+// through a scan or a map hoists exactly that -- quantize's broadcast
+// 2^-127 -- out of the forward loop as an invariant carry, so on every MX
+// training step through a loop with a zero block XLA:CPU's scan is NaN
+// (loss, and dW on 8192 of 24576 in the test's mxfp8 program) where its
+// unrolled program is finite, and this fold, looking through the carry to
+// the broadcast's constant, makes Metal's scan the finite one -- equal to
+// that unrolled program.  A known, Metal-favoured deviation, pinned (strict
+// xfail) by tests/test_narrow_bitcast.py
+// test_scan_over_layers_value_and_grad_vs_cpus_own_scan
+// (~/.cache/metaljax-bench/logs/jax0120/narrowfloat/round4/
+// cpu_scan_layers-cpu.log; the HLO: ~/.cache/metaljax-bench/logs/jax0120/
+// narrowfloat-review3-sem/f9_vg_opt_hlo.txt).  Limiting the carry rule to
+// inits that are a constant through calls only would reproduce XLA:CPU's
+// NaN.
+//
+// The select must be computed in THIS frame (where the slots of p and y
+// are); one computed outside the region -- a capture or an invariant carry
+// -- has the fold's shape but is out of its reach.  Where XLA:CPU brings
+// `1/B` back to the select and folds it after all (`XlaJoinsTheSelect`: out
+// of while bodies, or out of a branch taken at compile time) the divide
+// DECLINES rather than give the NaN -- an msl_scan kernel is no way around
+// that (`LowerWhile`); elsewhere XLA:CPU divides at run time too, and so
+// does this.  The decline does not ask XLA's one-use condition of the
+// select it reaches, so it also fires where XLA:CPU leaves a run-time
+// divide after all -- an over-decline, never a wrong answer: a select made
+// outside a scan and also returned (review-4 R4a: CPU's NaN / inf, which
+// 0.11.9 matched), or read by two divides in the body (R4b: CPU folds one
+// of them).  One-use as XLA sees it there depends on which divide it
+// rewrites first and on fusion, which this does not model.  An msl_scan
+// kernel whose body divides by a subnormal constant is declined in favour
+// of the interpreted (folded) body (metal_msl.cc `ReadsSubnormalF32`, and
+// `MslEnv::subnormal_f32` for a constant reaching the kernel as an input).
+//
+// Forms where XLA:CPU and this differ, all of them plain f32 unless said,
+// and none a regression from 0.11.9 unless said:
+//   * XLA:CPU folds, this does not (Metal inf / NaN where CPU is finite;
+//     older than the fold): a non-uniform constant holding a subnormal (`x
+//     / [C, 1, 2, 3]`), a bf16 / f16 subnormal divisor, `x / sqrt(select(p,
+//     C, y))[:, None]` (LLVM folds the sqrt into the select); a constant C
+//     behind arithmetic XLA's constant folder evaluates (`C * 1.0`, review-4
+//     P22); a CONSTANT dividend over the select with no broadcast that adds
+//     elements (`0.25 / where(z == 0, C, z)`, and jax's VJP of an
+//     unbroadcast `x / where(..)`, `broadcast(1.0) / select`: LLVM folds `c
+//     / select` there -- review-4 D1 / D2); a divisor XLA simplifies into
+//     the fold's form (`d[:, None] * ones((1, 16))`, review-4 R5b); a select
+//     also read by a jitted callee (P15: after inlining, XLA's CSE merges
+//     the callee's identical broadcast, where `OneUse` counts the call's
+//     operand as a second use);
+//   * this folds, XLA:CPU does not (Metal finite where CPU is NaN / inf):
+//     one broadcast read by two divides (B1: XLA's `A / broadcast(B)` gives
+//     B a second use at the first divide it rewrites, so only that one
+//     folds; this folds both); a dividend XLA turns into a broadcast it then
+//     sinks with the divisor's -- a reshape or a transpose of a broadcast
+//     scalar, a transpose of a broadcast (review-4 P7, P8), a reshape of one
+//     whose dims survive it (MX quantize of `jnp.repeat(v, 32, -1)` with a
+//     zero block: CPU's codes NaN, Metal's 0).  Left Metal-favoured on
+//     purpose: following P7 would also make the MX gradient through a zero
+//     broadcast-scalar cotangent (a loss weight of 0) NaN, XLA:CPU's answer
+//     (~/.cache/metaljax-bench/logs/jax0120/narrowfloat/round4/
+//     {ir_,}mx_zero_weight-cpu.log) -- the same choice as the scan carry
+//     above, for Oleg;
+//   * 1 ULP: a normal constant (x / y here, x * (1/y) there); a COMPUTED B
+//     under a broadcast (CPU's x * broadcast(1/B) for x / B); a constant
+//     dividend over an inexact reciprocal (XLA's `A / Const` needs a
+//     non-constant A, so the CPU folds the exact quotient where this
+//     multiplies by the rounded 1/C -- ±inf on 0.11.9), and the y arm under
+//     a constant broadcast dividend c that is not a power of two (CPU's
+//     c / y, this c * (1/y): jnp.mean over 3 columns, round-4b probe V3);
+//   * a subnormal divisor that is not a constant to XLA either (behind an
+//     optimization_barrier, or computed) is a run-time divide on both
+//     sides, where Metal flushes it and XLA:CPU's generated code sometimes
+//     does not (a barrier'd 2^-127 captured into a scan divides exactly on
+//     CPU) -- Metal's flush-to-zero, per element.
+// METALJAX_SUBNORMAL_DIV_FOLD=0 turns the fold, its decline and the msl
+// decline off.  Measured against jax 0.12's XLA:CPU
+// (tests/test_narrow_bitcast.py; logs in ~/.cache/metaljax-bench/logs/
+// jax0120/narrowfloat-fix, .../narrowfloat/round3, .../narrowfloat/round4,
+// .../narrowfloat-review3-sem/probe_r3*-6af424e0.log, and the review-4
+// forms named above: .../narrowfloat-review4-semantics/
+// probe_r4{,c}-0946b827.log and .../narrowfloat-review4-regression/
+// {ab,c,d}-0946b827.log).
+absl::StatusOr<bool> Lowering::LowerDivideFold(mlir::Operation* op) {
+  if (!kSubnormalDivFold) return false;
+  auto is_f32 = [](mlir::Value v) {
+    auto t = mlir::dyn_cast<mlir::RankedTensorType>(v.getType());
+    return t && t.hasStaticShape() && t.getElementType().isF32();
+  };
+  if (op->getNumOperands() != 2 || op->getNumResults() != 1 ||
+      !is_f32(op->getResult(0)) || !is_f32(op->getOperand(0)) ||
+      !is_f32(op->getOperand(1)) || Narrowed(op->getResult(0)) ||
+      Narrowed(op->getOperand(0)) || Narrowed(op->getOperand(1)))
+    return false;
+  ASSIGN_OR_RETURN(int x, Slot(op->getOperand(0)));
+  ASSIGN_OR_RETURN(int ds, Slot(op->getOperand(1)));
+  ASSIGN_OR_RETURN(int mul_op, Opcode("stablehlo.multiply"));
+
+  // `A / Const`: a uniform constant divisor.
+  if (std::optional<uint32_t> c = UniformF32(op->getOperand(1), inline_ops_)) {
+    std::optional<float> k = ReciprocalOfSubnormal(*c);
+    if (!k.has_value()) return false;
+    const int ks = F32Constant(*k);
+    Emit(mul_op, {x, ks}, {Bind(op->getResult(0))}, {}, std::nullopt,
+         ResultBytes(op));
+    return true;
+  }
+
+  // `A / broadcast(select(p, C, y))`, possibly through more movement (jax's
+  // `s[:, None]` is a broadcast of a broadcast, which XLA merges; a reshape
+  // or a transpose between fuses into the same CPU kernel, where LLVM's
+  // select fold still sees `1 / select`).  Walked on SLOTS, each link
+  // checked against the MLIR op that made it -- through the calls, which
+  // XLA inlines -- and against XLA's one-use condition.  `calls` follows
+  // the walk: the splices the current link sits inside.
+  std::vector<mlir::Operation*> calls = inline_ops_;
+  // The top broadcast's own uses are not checked: one broadcast read by two
+  // divides folds both (B1 in the known differences below).
+  mlir::Operation* top_op =
+      DefiningOpThroughCalls(op->getOperand(1), &calls, nullptr);
+  auto top = move_recs_.find(ds);
+  if (top_op == nullptr || top == move_recs_.end() ||
+      top->second.op != top_op ||
+      top_op->getName().getStringRef() != "stablehlo.broadcast_in_dim")
+    return false;
+  const int64_t top_in = StaticNumel(top_op->getOperand(0));
+  if (top_in < 0 || StaticNumel(top_op->getResult(0)) <= top_in) return false;
+  // A broadcast dividend that XLA's simplifier merges with this one --
+  // a broadcast scalar, or the same broadcast of the same shape, both in
+  // the divide's computation (`MergedBroadcast`) -- sinks both past the
+  // divide first (`broadcast(a) / broadcast(b)` -> `broadcast(a / b)`).  The
+  // divide left is by the select itself: LLVM still folds `a / select(p, C, y)`
+  // when a is a constant, and divides at run time when it is not (B6 of the
+  // round-3 review: NaN / inf on XLA:CPU too) -- so does the plain divide
+  // here.  "A constant" as XLA's constant folder makes one: a scalar root
+  // it EVALUATES (`CompileTimeConstant`: jax's VJP seed of `jnp.mean` is
+  // `1.0 / n`, of `sum(..) / 4` a product -- review-4 B1e / B1h, where a
+  // literal-only rule gave inf), or a uniform array (`UniformF32`; a
+  // non-uniform constant array stays an array, divided at run time).  A
+  // dividend broadcast along other dims stays, and folds
+  // (~/.cache/metaljax-bench/logs/jax0120/narrowfloat/round4/
+  // cpu_hlo_b6-cpu.log).
+  {
+    const MergedBcast a = MergedBroadcast(op, 0);
+    if (a.is) {
+      const MergedBcast b = MergedBroadcast(op, 1);
+      const bool merges =
+          a.shape.empty() || (a.shape == b.shape && a.dims == b.dims);
+      const bool constant =
+          a.shape.empty() ? CompileTimeConstant(a.root, a.root_calls)
+                          : UniformF32(a.root, a.root_calls).has_value();
+      if (merges && !constant) return false;
+    }
+  }
+  std::vector<MoveRec> chain{top->second};
+  std::optional<SelectRec> sel;
+  while (!sel.has_value()) {
+    const MoveRec& link = chain.back();
+    const mlir::Value below = link.op->getOperand(0);
+    const std::vector<mlir::Operation*> at_link = calls;
+    bool one_use = true;
+    mlir::Operation* next = DefiningOpThroughCalls(below, &calls, &one_use);
+    auto s = select_recs_.find(link.in);
+    auto m = move_recs_.find(link.in);
+    if (next != nullptr && s != select_recs_.end() && s->second.op == next) {
+      if (!one_use || Narrowed(below)) return false;
+      sel = s->second;
+      break;
+    }
+    if (next != nullptr && m != move_recs_.end() && m->second.op == next &&
+        chain.size() < 16) {
+      if (!one_use || Narrowed(below)) return false;
+      chain.push_back(m->second);
+      continue;
+    }
+    // The value below is not one this frame computed: a capture or an
+    // invariant carry of the region this frame lowers.  If it is (through
+    // more movement) a select of a subnormal constant, this is the fold's
+    // shape with the select out of reach.  What XLA:CPU does then depends
+    // on the regions in between (`XlaJoinsTheSelect`): out of while bodies
+    // -- and out of a branch taken at compile time -- its `1/B` meets the
+    // select and folds (finite), so Metal's divide by the flushed constant
+    // would differ: decline.  Otherwise the CPU divides at run time by its
+    // own flushed constant (inf / NaN, measured), and so does the plain
+    // divide here.
+    std::vector<mlir::Operation*> walk = at_link;
+    mlir::Value v = below;
+    for (int depth = 0; depth < 16; depth++) {
+      mlir::Operation* d = DefiningOpThroughCalls(v, &walk, nullptr);
+      if (d == nullptr) break;
+      const llvm::StringRef n = d->getName().getStringRef();
+      if (IsMove(n) && d->getNumOperands() == 1) {
+        v = d->getOperand(0);
+        continue;
+      }
+      if (n != "stablehlo.select" || d->getNumOperands() != 3) break;
+      for (unsigned arm : {1u, 2u}) {
+        std::optional<uint32_t> b = UniformF32(d->getOperand(arm), walk);
+        if (b.has_value() && ReciprocalOfSubnormal(*b).has_value()) {
+          if (!XlaJoinsTheSelect(op, d, walk)) return false;
+          return Decline(absl::StrCat(
+              "an f32 divide by ", kSubnormalSelectOutOfReach,
+              " (XLA:CPU moves 1/select next to the select -- out of a loop "
+              "body, or by inlining a branch taken at compile time -- and "
+              "folds it; metaljax's subnormal-divisor fold cannot reach "
+              "it)"));
+        }
+      }
+      break;
+    }
+    return false;
+  }
+  std::optional<float> k;
+  bool const_on_true = true;
+  for (bool on_true : {true, false}) {
+    const std::optional<uint32_t>& arm =
+        on_true ? sel->true_bits : sel->false_bits;
+    if (!arm.has_value()) continue;
+    k = ReciprocalOfSubnormal(*arm);
+    if (k.has_value()) {
+      const_on_true = on_true;
+      break;
+    }
+  }
+  if (!k.has_value()) return false;
+  // Every link's attributes first (each one already lowered once, as itself).
+  std::vector<std::vector<int64_t>> link_attrs;
+  std::vector<int> link_ops;
+  for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+    const llvm::StringRef n = it->op->getName().getStringRef();
+    ASSIGN_OR_RETURN(int code, Opcode(View(n)));
+    link_ops.push_back(code);
+    std::vector<int64_t> a;
+    if (n == "stablehlo.broadcast_in_dim") {
+      ASSIGN_OR_RETURN(a, LowerBroadcastInDim(it->op));
+    } else if (n == "stablehlo.reshape") {
+      ASSIGN_OR_RETURN(a, LowerReshape(it->op));
+    } else {
+      ASSIGN_OR_RETURN(a, LowerTranspose(it->op));
+    }
+    link_attrs.push_back(std::move(a));
+  }
+  ASSIGN_OR_RETURN(int div_op, Opcode("stablehlo.divide"));
+  ASSIGN_OR_RETURN(int select_op, Opcode("stablehlo.select"));
+  const int64_t small = ValueBytes(sel->op->getResult(0));
+  // 1/y at the select's shape -- or, when y is a uniform constant too (a
+  // select of two constants), its reciprocal taken here as LLVM folds it
+  // there, rounded once (review-3 H2: two subnormals, the second divided
+  // at run time by its flushed value, inf) -- then the select with 1/C in
+  // C's arm...
+  const std::optional<uint32_t>& other =
+      const_on_true ? sel->false_bits : sel->true_bits;
+  auto pred_t = mlir::dyn_cast<mlir::RankedTensorType>(
+      sel->op->getOperand(0).getType());
+  auto sel_t =
+      mlir::dyn_cast<mlir::RankedTensorType>(sel->op->getResult(0).getType());
+  // Two scalar reciprocals under a rank-0 predicate select a rank-0 value,
+  // broadcast back to the select's shape below (review-4 P9; a predicate of
+  // the select's own shape broadcasts the scalars itself).
+  const bool both_constant =
+      other.has_value() && pred_t && sel_t && sel_t.hasStaticShape() &&
+      (pred_t.getShape() == sel_t.getShape() || pred_t.getRank() == 0);
+  int recip;
+  if (both_constant) {
+    llvm::APFloat r(1.0f);
+    r.divide(llvm::APFloat(llvm::APFloat::IEEEsingle(), llvm::APInt(32, *other)),
+             llvm::APFloat::rmNearestTiesToEven);
+    recip = F32Constant(r.convertToFloat());
+  } else {
+    const int one = F32Constant(1.0f);
+    recip = nslots_++;
+    Emit(div_op, {one, const_on_true ? sel->on_false : sel->on_true}, {recip},
+         {}, std::nullopt, small);
+  }
+  const int ks = F32Constant(*k);
+  int cur = nslots_++;
+  const bool scalar_select =
+      both_constant && pred_t.getRank() == 0 && sel_t.getRank() > 0;
+  Emit(select_op,
+       {sel->pred, const_on_true ? ks : recip, const_on_true ? recip : ks},
+       {cur}, {}, std::nullopt,
+       scalar_select ? static_cast<int64_t>(sizeof(float)) : small);
+  if (scalar_select) {
+    // `LowerBroadcastInDim`'s attributes for a rank-0 operand: no
+    // transpose, an all-ones interim shape, the select's shape.
+    ASSIGN_OR_RETURN(int bcast_op, Opcode("stablehlo.broadcast_in_dim"));
+    const int64_t rank = sel_t.getRank();
+    std::vector<int64_t> attrs{0, 0, rank};
+    attrs.insert(attrs.end(), static_cast<size_t>(rank), 1);
+    attrs.insert(attrs.end(), sel_t.getShape().begin(),
+                 sel_t.getShape().end());
+    const int next = nslots_++;
+    Emit(bcast_op, {cur}, {next}, std::move(attrs), std::nullopt, small);
+    cur = next;
+  }
+  // ...moved exactly as the select was, and the product.
+  size_t i = 0;
+  for (auto it = chain.rbegin(); it != chain.rend(); ++it, ++i) {
+    const int next = nslots_++;
+    Emit(link_ops[i], {cur}, {next}, std::move(link_attrs[i]), std::nullopt,
+         ValueBytes(it->op->getResult(0)));
+    cur = next;
+  }
+  Emit(mul_op, {x, cur}, {Bind(op->getResult(0))}, {}, std::nullopt,
+       ResultBytes(op));
+  return true;
 }
 
 // tape.py `_absorbed_slot`.  A region's `free_values` is purely syntactic, so

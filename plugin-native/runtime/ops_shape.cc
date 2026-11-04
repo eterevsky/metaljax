@@ -13,6 +13,7 @@
 #include <cstring>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace metaljax {
@@ -230,9 +231,11 @@ bool Program::step_shape(const Entry& e,
       // (four) per byte along the minor-most dimension, lowest bits first
       // -- so a row-major flatten makes the packed stream contiguous and the
       // pack or unpack is one linear reinterpretation. The field width is
-      // the last attribute. Every emulated type OTHER than the integer
-      // grids is declined at lowering: a value stored in a wider float has
-      // no bit pattern on this device to read.
+      // the last attribute. The narrow FLOAT grids (f8/f6/f4) hold a VALUE
+      // in a wider float, so they never reach this entry as themselves: the
+      // lowering wraps it in kNarrowCodec entries that encode the value to
+      // its uint8 code ahead of it and decode codes after it, and this core
+      // sees codes -- a whole byte for f8, a 4- or 6-bit field for f4/f6.
       mx::Dtype dt = dtype_of(at[0]);
       if (at[1] == 0) {
         env[e.outs[0]] = mx::view(in(0), dt);
@@ -263,12 +266,43 @@ bool Program::step_shape(const Entry& e,
         return mx::reshape(a, mx::Shape{-1});
       };
       if (at[1] == 3) {
-        // i4 <-> ui4 (i2 <-> ui2): reinterpret the field in place. The
-        // entry's regrid turns the fields into the result type's storage
-        // values.
+        // Same-width sub-byte ends -- i4 <-> ui4 (i2 <-> ui2), and the
+        // codes of f4 <-> i4/ui4/f4 and f6 <-> f6: reinterpret the field in
+        // place. The entry's regrid (or, for a float grid, the decode after
+        // it) turns the fields into the result type's storage values.
         env[e.outs[0]] = mx::reshape(
             mx::bitwise_and(mx::astype(flat(in(0)), mx::uint8), u8(mask)),
             out_shape);
+        break;
+      }
+      if (at[1] == 7) {
+        // Fields into fields (i4/ui4/f4 <-> i2/ui2): the operand's
+        // `ib`-bit fields split into ib/ob fields of `ob` bits, lowest
+        // first, or ob/ib consecutive ones join into one -- the byte arms
+        // below with a sub-byte field in the byte's place. Again the regrid
+        // (or the decode after it) makes the result type's storage values.
+        const int ib = static_cast<int>(at[4 + at[2]]);
+        const int ob = static_cast<int>(at[5 + at[2]]);
+        mx::array f = mx::bitwise_and(mx::astype(flat(in(0)), mx::uint8),
+                                      u8((int64_t{1} << ib) - 1));
+        if (ib > ob) {
+          std::vector<mx::array> parts;
+          for (int j = 0; j < ib / ob; j++)
+            parts.push_back(mx::bitwise_and(mx::right_shift(f, u8(j * ob)),
+                                            u8(mask)));
+          env[e.outs[0]] =
+              mx::reshape(flat(mx::stack(parts, -1)), out_shape);
+        } else {
+          const mx::Shape stop{f.shape()[0]};
+          const int n = ob / ib;
+          mx::array joined = mx::slice(f, mx::Shape{0}, stop, mx::Shape{n});
+          for (int j = 1; j < n; j++)
+            joined = mx::bitwise_or(
+                joined,
+                mx::left_shift(mx::slice(f, mx::Shape{j}, stop, mx::Shape{n}),
+                               u8(j * ib)));
+          env[e.outs[0]] = mx::reshape(joined, out_shape);
+        }
         break;
       }
       if (at[1] == 4) {
@@ -296,6 +330,50 @@ bool Program::step_shape(const Entry& e,
         fields.push_back(
             mx::bitwise_and(mx::right_shift(b, u8(j * bits)), u8(mask)));
       env[e.outs[0]] = mx::reshape(flat(mx::stack(fields, -1)), out_shape);
+      break;
+    }
+
+    case kNarrowCodec: {
+      // A narrow float grid's storage holds the VALUE (float16; float32 for
+      // E8M0), so the bitcast around this entry needs the CODE: the lowering
+      // built the tables (metal_dtypes.h, the same ones the host transfer
+      // reads) and this is the lookup. Gathers move bits and do no
+      // arithmetic, so a NaN payload or E8M0's subnormal 2^-127 comes
+      // through exactly. Each mode checks the storage it was promised: a
+      // view of anything wider would silently rescale the last axis.
+      auto expect = [&](const mx::array& a, mx::Dtype d, const char* what) {
+        if (a.dtype() != d)
+          throw std::invalid_argument(
+              std::string("tape: narrow codec: unexpected ") + what +
+              " dtype");
+      };
+      switch (at[0]) {
+        case 0:
+          // float16 storage bits -> code: one gather over all 65536.
+          expect(in(0), mx::float16, "storage");
+          expect(in(1), mx::uint8, "table");
+          env[e.outs[0]] = mx::take(in(1), mx::view(in(0), mx::uint16));
+          break;
+        case 1:
+          // E8M0's float32 storage -> code, by XLA's rule on the bits
+          // (`e8m0_code`, the device twin of metal_dtypes.h `E8m0Code`,
+          // which the host transfer uses).
+          expect(in(0), mx::float32, "storage");
+          env[e.outs[0]] = mx::astype(
+              e8m0_code(mx::view(in(0), mx::uint32)), mx::uint8);
+          break;
+        case 2: {
+          // code -> storage bits, viewed as the storage dtype.
+          const mx::Dtype out = dtype_of(at[1]);
+          expect(in(0), mx::uint8, "code");
+          expect(in(1), out == mx::float32 ? mx::uint32 : mx::uint16,
+                 "table");
+          env[e.outs[0]] = mx::view(mx::take(in(1), in(0)), out);
+          break;
+        }
+        default:
+          throw std::invalid_argument("tape: bad narrow codec mode");
+      }
       break;
     }
 
