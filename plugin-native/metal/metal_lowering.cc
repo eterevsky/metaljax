@@ -1211,6 +1211,190 @@ std::optional<int64_t> ReduceKind(absl::string_view body_op, bool is_bool) {
   return std::nullopt;
 }
 
+// Whether XLA:CPU returns a ONE-ELEMENT window's input x for an identity
+// init of ReduceKind `kind` on element type `el` -- the types whose unit
+// windows LowerReduceWindow may fold to a reshape.  x itself, bitwise,
+// except that for the f16 product the fold hands a signalling NaN back as
+// it came where CPU, computing 1 * x, quiets it (pinned; identical on
+// 0.11.9, whose 1 * x on Metal does not quiet it either); and, for a float
+// or complex sum, only for a +0 init (`IsPositiveZeroInit`) and where
+// `FoldIsCpuInput` says so.  XLA's
+// HandleReduceWindow turns a 1x1 window (no stride, base OR window
+// dilation) with an add / min / max body into op(x, broadcast(init)),
+// which HandleAdd / HandleMaximum / HandleMinimum then reduce to x -- but
+// XLA:CPU runs float normalization FIRST: bf16 and float8_e8m0fnu are
+// computed in f32 and the other floats
+// narrower than 16 bits in f16, so the body there reads convert(op(convert,
+// convert)), the rule does not match, and CPU computes init op x in the
+// wider type (-0 + 0 is +0 for a sum; FTZ flushes a bf16 denormal through
+// f32 even for a max), which the windowed arm computes too.  A product is
+// outside the rule on every type: CPU computes 1 * x, which is x on the
+// integers and on f16 (an f16 denormal is an f32 normal; a signalling NaN
+// comes back quiet), but flushes an f32 denormal (FTZ) and is not x at a
+// complex pole.  So: integers and pred for every kind, f32 for add / min /
+// max, f16 for those and the product, complex64 for the sum (a float or
+// complex sum with a +0 init alone, the one zero HandleAdd drops); measured
+// per dtype and kind against CPU in
+// ~/.cache/metaljax-bench/logs/jax0120/int1/round4/probe_unit-*.log.
+bool CpuUnitWindowIsInput(mlir::Type el, int64_t kind) {
+  if (mlir::isa<mlir::IntegerType>(el)) return true;
+  if (el.isF32()) return kind == 0 || kind == 2 || kind == 3;
+  if (el.isF16()) return kind >= 0 && kind <= 3;
+  if (auto ct = mlir::dyn_cast<mlir::ComplexType>(el))
+    return kind == 0 && ct.getElementType().isF32();
+  return false;
+}
+
+// Defined further down, next to `Lowering::SeeThrough` (the walk across
+// the call boundaries XLA's inlining removes); declared here for the folds'
+// classifier below and for MslPlanFor.
+namespace {
+mlir::Block* SplicedBlock(mlir::ModuleOp module, mlir::Operation* op);
+mlir::Value SeeThroughCalls(mlir::ModuleOp module, mlir::Value v,
+                            std::vector<mlir::Operation*>* calls,
+                            bool* one_use, bool loop_carries);
+int64_t StaticNumel(mlir::Value v);
+bool MaySubnormalF32(mlir::ModuleOp module, mlir::Value v, int depth = 0);
+}  // namespace
+
+// Whether `v` is an argument of the program MOVED -- through reshape,
+// transpose, reverse, slice, dynamic_slice, a bitcast_convert that keeps the
+// element count, a broadcast_in_dim that does too (any broadcast, when `v`
+// has one element), and the identity aliases -- and nothing else.  Then its
+// bits are the argument's on both backends, and XLA:CPU cannot see it as
+// the broadcast of a scalar: past one element no op on the way reads an
+// element of the argument twice, and a `v` of one element XLA reshapes
+// instead of broadcasting.  HandleBroadcast does that to a broadcast with
+// as many elements as its operand directly, and to one with more through
+// its scalar rule: a scalar's broadcast that feeds a slice, dynamic slice,
+// transpose, reverse or reshape becomes the broadcast of that scalar to the
+// user's shape (bcast(s, (4, 1))[:1], bcast(s, (4, 3)).T[:1, :1]), which the
+// simplifier's fixpoint then reshapes -- measured over those forms in
+// ~/.cache/metaljax-bench/logs/jax0120/int1-review5b-semantics/logs/
+// probe_s5b-*.log (group A).
+//
+// The walk crosses the call boundaries the lowering inlines -- jax wraps
+// cumsum, where, clip, ... in private functions, and XLA:CPU inlines them
+// before it simplifies -- and the sharding annotations XLA:CPU strips
+// before it simplifies (metal_alias.h `IsShardingAlias`), through
+// `SeeThroughCalls` from `calls`, the splices around `v` (the lowering's
+// `inline_ops_`, outermost first).  Not a while loop's carry, invariant or
+// not: a region argument is not the program argument here, and the folds
+// over one keep 0.11.9's body(init, x).
+bool MovesProgramArgument(mlir::ModuleOp module, mlir::Value v,
+                          std::vector<mlir::Operation*> calls) {
+  const int64_t top = StaticNumel(v);
+  const bool one = top >= 0 && top <= 1;
+  for (int hops = 0; hops < 64; hops++) {
+    v = SeeThroughCalls(module, v, &calls, /*one_use=*/nullptr,
+                        /*loop_carries=*/false);
+    if (auto arg = mlir::dyn_cast<mlir::BlockArgument>(v)) {
+      if (!calls.empty()) return false;
+      auto fn = mlir::dyn_cast<mlir::func::FuncOp>(
+          arg.getOwner()->getParentOp());
+      return fn && fn.getSymName() == "main" &&
+             mlir::isa<mlir::ModuleOp>(fn->getParentOp());
+    }
+    mlir::Operation* def = v.getDefiningOp();
+    if (mlir::isa<mlir::stablehlo::BroadcastInDimOp,
+                  mlir::stablehlo::BitcastConvertOp>(def)) {
+      const int64_t vn = StaticNumel(v);
+      const int64_t on = StaticNumel(def->getOperand(0));
+      if (vn < 0 || on < 0 ||
+          (vn != on &&
+           !(one && mlir::isa<mlir::stablehlo::BroadcastInDimOp>(def))))
+        return false;
+    } else if (IsIdentityAlias(def)) {
+      // The aliases `SeeThroughCalls` keeps (optimization_barrier,
+      // LayoutConstraint): XLA keeps them too, and they move the same bits.
+      v = def->getOperand(mlir::cast<mlir::OpResult>(v).getResultNumber());
+      continue;
+    } else if (!mlir::isa<mlir::stablehlo::ReshapeOp,
+                          mlir::stablehlo::TransposeOp,
+                          mlir::stablehlo::ReverseOp, mlir::stablehlo::SliceOp,
+                          mlir::stablehlo::DynamicSliceOp>(def)) {
+      return false;
+    }
+    v = def->getOperand(0);
+  }
+  return false;
+}
+
+// Whether a fold that hands a FLOAT or COMPLEX operand back as its result
+// may be taken -- a one-element sum window (x for 0 + x), a rank-0
+// reduce_window (x for body(init, x)), a reduce whose result has as many
+// elements as its operand (x for init op x, any body): whether XLA:CPU's
+// answer there is x, bit for bit, as a move of the same bits on Metal.
+// Three things make CPU's answer something else, which 0.11.9 computed
+// (body(init, x) on Metal: -0 + 0 is +0, its add flushes a denormal) and,
+// wherever x is not the program argument, matched by coincidence:
+//  * HandleReduceWindow's "cumsum-like reduce-window on broadcasted
+//    constants" block runs BEFORE its 1x1 rule, and returns early -- the
+//    window kept and computed -- when the operand is (through reshape,
+//    same-type bitcast, convert, slice, copy) the broadcast of a scalar that
+//    is not a constant, the init a constant zero and the body an add
+//    (algebraic_simplifier.cc).  Which operands XLA sees that way depends on
+//    its whole simplifier: every elementwise op it sinks a broadcast
+//    through, a select on a constant predicate, a slice of a concatenate, a
+//    dynamic_update_slice that overwrites everything, sharding annotations
+//    it strips -- and a scalar computed from constants that constant
+//    folding skips (cholesky and triangular_solve, which XLA:CPU expands
+//    into while loops) is not a constant to it.
+//  * When x is COMPUTED, Metal's x and CPU's can differ at zero and among
+//    the denormals: CPU flushes denormals in every op it computes and some
+//    Metal kernels pass them through (tan, log1p, max, min), MLX's max / min
+//    return their second operand on a signed-zero tie where CPU's follow
+//    IEEE (max(0., -0.) is -0 on Metal, +0 on CPU: jnp.clip, jnp.maximum,
+//    x * (x > 0)), and the CPU compile folds constant arithmetic with IEEE
+//    semantics (max(0., full(-0.)) is a literal +0 there).  body(init, x) on
+//    Metal can hide those differences (-0 + 0 is +0, the add flushes the
+//    denormal, a max with a +0 init returned +0 for -0) where the fold
+//    shows them.
+//  * When x is a LITERAL on CPU (a constant, even one reached through moves
+//    alone), XLA's HandleConstant turns an R1 literal that compares equal
+//    to 0, 1, 2, ... into an iota, which reads +0 where the literal had -0
+//    (a gather from the constant table [-0., 1.] reads +0 there) -- and
+//    constant folding builds such a literal out of the fold's result
+//    downstream (a reshape to R1, a concatenate or stack with another
+//    constant), a splat jnp.full((1, 1), -0.) included.
+// So a float or complex fold is taken only over the program argument moved
+// (`MovesProgramArgument`: u[:, None], a slice or transpose of it, the same
+// under a sharding constraint or set_mesh) -- not over a constant, a region
+// argument (loop carries) or a computed value, where the arms below compute
+// body(init, x) as 0.11.9 did.  The cost: forms where CPU's answer IS x get
+// 0.11.9's body(init, x) too -- uniform operands (an expanding broadcast,
+// clip of a broadcast), the argument through any elementwise op
+// (u[:, None] * 2, -u, a where= mask), loop carries, constants, in a
+// reduce a non-identity init over any of those, and every program called
+// through a jax.export round trip, whose call_exported wraps each argument
+// in a shape-refining `stablehlo.convert` that is a same-type identity once
+// refined -- not a move here, so no float fold fires there
+// (int1-review5c-regression/ir_export_call.log).  The max, min and product
+// reduces decline the same way.  With any init but the identity their arm
+// can match CPU where the fold does not (lax.reduce(jnp.maximum(0., x), 0.,
+// lax.max, ...) of x = -0 over a unit dim: CPU +0, a fold -0, 0.11.9 +0).
+// With the identity init that costs measured rows instead: the fold matched
+// CPU where the arm does not on a max, min or argmax of a bf16 denormal
+// broadcast over a unit dim (the arm flushes it) and on complex64 products
+// of computed values ((1, 0) * x loses a -0 imaginary part), and no such row
+// was worse than 0.11.9 under the fold (int1-review5b-regression/
+// identity-init-cost-rows.log).  They stay declined all the same: the arm
+// flushes a bf16 denormal, so over a COMPUTED one that CPU's FTZ flushed and
+// Metal's op kept, only the arm would give CPU's answer -- not measured
+// either way.
+// Measured on XLA:CPU form by form: ~/.cache/metaljax-bench/logs/jax0120/
+// int1/round5/cpu_forms5.log (the expanding broadcast:
+// int1/round4b/cpu_forms.log); the computed and constant operands in
+// int1-review5-semantics/table3-94139d67-55adf5f5-c8577cab.log and
+// int1-review5-regression/probe_rv5raw-*.log; the literal
+// canonicalizations, the rank-0 window and the non-identity inits in
+// int1/round5/r5b/probe-logs/probe_r5b_const-*.log and
+// probe_r5b_more-*.log.
+bool FoldIsCpuInput(mlir::ModuleOp module, mlir::Value operand,
+                    const std::vector<mlir::Operation*>& calls) {
+  return MovesProgramArgument(module, operand, calls);
+}
+
 int64_t Product(const std::vector<int64_t>& xs) {
   int64_t p = 1;
   for (int64_t x : xs) p *= x;
@@ -1497,8 +1681,8 @@ mlir::DenseElementsAttr SplatAttr(mlir::Value v) {
 // value jax's argmax/argmin and max-pool lowerings start from: -inf (+inf),
 // the lowest (highest) finite value on a float grid without infinities, the
 // type's minimum (maximum) on integers.  Bitwise, so -0 is not +0.
-bool IsOrderIdentity(mlir::Value init, mlir::Type el, bool is_max) {
-  mlir::DenseElementsAttr a = SplatAttr(init);
+bool IsOrderIdentityAttr(mlir::DenseElementsAttr a, mlir::Type el,
+                         bool is_max) {
   if (!a) return false;
   if (auto ft = mlir::dyn_cast<mlir::FloatType>(el)) {
     const llvm::fltSemantics& sem = ft.getFloatSemantics();
@@ -1521,6 +1705,9 @@ bool IsOrderIdentity(mlir::Value init, mlir::Type el, bool is_max) {
     return *a.getValues<llvm::APInt>().begin() == want;
   }
   return false;   // complex: not an ordered reduction
+}
+bool IsOrderIdentity(mlir::Value init, mlir::Type el, bool is_max) {
+  return IsOrderIdentityAttr(SplatAttr(init), el, is_max);
 }
 
 // jax's lexicographic comparator (`LowerSort`'s select trees): `lax.py`
@@ -1857,13 +2044,168 @@ bool IsRank0(mlir::Value v) {
 }
 
 // tape.py `_CUM_KINDS`: the monoid of a cumulative reduce_window, which jax
-// lowers as a full-width window with prefix (or suffix) padding.
-std::optional<int64_t> CumKind(absl::string_view body_op) {
+// lowers as a full-width window with prefix (or suffix) padding -- in
+// ReduceKind's numbering, because the executor folds the init in with
+// `reduce_combine`.  On a predicate every body is one of the two lattice
+// operations (add and max are `or`, multiply and min are `and`: XLA's PRED
+// arithmetic, and what jax-CPU returns for lax.cumsum / cummax / cumprod /
+// cummin of a pred-backed int1), and the scan keeps the predicate dtype --
+// MLX's cumsum would widen it to int32.
+std::optional<int64_t> CumKind(absl::string_view body_op, bool is_bool) {
+  if (is_bool) {
+    if (body_op == "stablehlo.add" || body_op == "stablehlo.or" ||
+        body_op == "stablehlo.maximum")
+      return 4;
+    if (body_op == "stablehlo.multiply" || body_op == "stablehlo.and" ||
+        body_op == "stablehlo.minimum")
+      return 5;
+    return std::nullopt;
+  }
   if (body_op == "stablehlo.add") return 0;
-  if (body_op == "stablehlo.maximum") return 1;
-  if (body_op == "stablehlo.minimum") return 2;
-  if (body_op == "stablehlo.multiply") return 3;
+  if (body_op == "stablehlo.multiply") return 1;
+  if (body_op == "stablehlo.maximum") return 2;
+  if (body_op == "stablehlo.minimum") return 3;
   return std::nullopt;
+}
+
+// The splat constant a reduce init is, through the value-preserving wrappers
+// jax puts around one (a rank-0 `broadcast_in_dim`: every cumsum, cummax,
+// cummin and pooling window gets its init that way; a reshape; a same-type
+// convert), as XLA's own init matcher looks through them -- or null.
+mlir::DenseElementsAttr SplatInit(mlir::Value init) {
+  auto element = [](mlir::Value v) -> mlir::Type {
+    auto t = mlir::dyn_cast<mlir::RankedTensorType>(v.getType());
+    return t ? t.getElementType() : mlir::Type();
+  };
+  for (int hops = 0; hops < 8; hops++) {
+    mlir::Operation* def = init.getDefiningOp();
+    if (def == nullptr || def->getNumOperands() != 1 ||
+        def->getNumResults() != 1)
+      break;
+    const mlir::Type el = element(def->getResult(0));
+    if (!el || element(def->getOperand(0)) != el ||
+        !mlir::isa<mlir::stablehlo::BroadcastInDimOp,
+                   mlir::stablehlo::ReshapeOp, mlir::stablehlo::ConvertOp>(
+            def))
+      break;
+    init = def->getOperand(0);
+  }
+  auto cst = init.getDefiningOp<mlir::stablehlo::ConstantOp>();
+  if (!cst) return nullptr;
+  auto dense = mlir::dyn_cast<mlir::DenseElementsAttr>(cst.getValue());
+  return dense && dense.isSplat() ? dense : nullptr;
+}
+
+// Whether `init` is a constant equal to the IDENTITY of reduce kind `kind`
+// (ReduceKind's numbering) for its element type, so that folding it into a
+// result is a no-op: 0 for a sum, either zero (by VALUE: what the scan
+// peephole's fold flag and the skip-holes prototype ask; the unit-window
+// fold asks for +0 alone -- `IsPositiveZeroInit` says why), 1 for a
+// product, the type's lowest value for a maximum and its highest for a
+// minimum (-inf / +inf, or the extreme finite value on a float type with no
+// infinity: `IsOrderIdentityAttr`), false for `or` and true for `and`; on a complex type, a sum's
+// (0, 0) -- either zero in either part -- and a product's (1, 0).  Anything
+// else -- another value, a value computed at run time, a maximum's bound on
+// an UNSIGNED float format -- is false, which costs the fold it would have
+// saved: the init is then combined as written.
+bool IsIdentityInit(mlir::Value init, int64_t kind) {
+  const mlir::DenseElementsAttr dense = SplatInit(init);
+  if (!dense) return false;
+  mlir::Type el = dense.getElementType();
+  if (auto ft = mlir::dyn_cast<mlir::FloatType>(el)) {
+    const llvm::APFloat v = *dense.value_begin<llvm::APFloat>();
+    switch (kind) {
+      case 0: return v.isZero();
+      case 1: return v.isExactlyValue(1.0);
+      case 2:
+      case 3: {
+        // An UNSIGNED format (float8_e8m0fnu: jax's lax.cummax / cummin init
+        // there is its NaN) has no negative largest value, and asking LLVM
+        // for one is `llvm_unreachable` -- undefined behaviour in this
+        // optimized build.  Its minimum's identity is the largest finite
+        // value as on any other format; its maximum's would be the smallest
+        // POSITIVE one, which nothing emits, so that bound is simply not
+        // recognized (the init is folded: still the right answer).  Every
+        // other format's bound is the argmax arms' (`IsOrderIdentityAttr`).
+        const llvm::fltSemantics& sem = ft.getFloatSemantics();
+        if (!llvm::APFloat::semanticsHasSignedRepr(sem))
+          return kind == 3 &&
+                 v.bitwiseIsEqual(llvm::APFloat::getLargest(sem, false));
+        return IsOrderIdentityAttr(dense, el, /*is_max=*/kind == 2);
+      }
+      default: return false;
+    }
+  }
+  if (mlir::isa<mlir::ComplexType>(el)) {
+    // jnp.cumsum / cumprod of a complex64 seed the scan with (0, 0) / (1, 0).
+    if (kind != 0 && kind != 1) return false;
+    auto values = dense.tryGetValues<mlir::Complex<llvm::APFloat>>();
+    if (mlir::failed(values)) return false;
+    const mlir::Complex<llvm::APFloat> v = *values->begin();
+    if (!v.imag().isZero()) return false;
+    return kind == 0 ? v.real().isZero() : v.real().isExactlyValue(1.0);
+  }
+  if (auto it = mlir::dyn_cast<mlir::IntegerType>(el)) {
+    const llvm::APInt v = *dense.value_begin<llvm::APInt>();
+    if (it.getWidth() == 1) {
+      if (kind == 4) return v.isZero();
+      if (kind == 5) return v.isAllOnes();
+      return false;
+    }
+    switch (kind) {
+      case 0: return v.isZero();
+      case 1: return v.isOne();
+      case 2:
+      case 3: return IsOrderIdentityAttr(dense, el, /*is_max=*/kind == 2);
+      default: return false;
+    }
+  }
+  return false;
+}
+
+// Whether a FLOAT or COMPLEX sum's init is +0 bit for bit -- each part +0
+// on a complex type -- the one zero XLA:CPU's HandleAdd drops: the 1x1-window
+// rule rewrites a unit sum window to add(x, broadcast(init)), and `A + 0 =>
+// A` tests the init with IsAll(0), which compares BITS (Literal's
+// AllElementsEqualValue is a memcmp).  A -0 init, or a complex one with a -0
+// part, keeps the add in XLA's HLO, and CPU's x then rests on its LLVM
+// codegen folding `fadd x, -0.0` -- which it does in every shape probed but
+// one: a 1-D window directly over a one-element argument computes x + -0
+// under FTZ, so a positive f32 or complex64 denormal comes back +0 on CPU,
+// as from 0.11.9's x + -0 on Metal, where the fold returns the denormal (a
+// negative one comes back -0 on CPU and +0 from the windowed arm, as on
+// 0.11.9: DIFF either way).  One-element 1-D windows over SLICES of a
+// larger argument (u[2:3], a dynamic slice, index_in_dim, split) keep the
+// denormal on CPU, so the cause is narrower than this rule, which is
+// conservative there.  A mixed-sign complex zero is computed as x + init in
+// every shape probed (init (-0, +0), x = (1, -0): CPU (1, +0), the fold
+// (1, -0), 0.11.9 (1, +0)).  Measured in
+// ~/.cache/metaljax-bench/logs/jax0120/int1/round5/r5c/probe-logs/
+// probe_r5c_neg0-*.log and probe_r5c_cinit-*.log, in
+// int1-review5b-semantics/logs/probe_s5b_cinit-*.log, and, for the slice
+// forms, int1-review5c-semantics/logs/probe_s5c-a-*.log (group M1).  So the
+// unit-window fold takes a float or complex sum only for this init, and
+// the windowed arm computes x + init, 0.11.9's answer, for any other zero.
+// f16 takes the rule for uniformity, with no measured benefit: an f16
+// denormal is an f32 normal, so CPU's x + -0 is x bit for bit whether LLVM
+// folds the add or not (the one exception would be a signalling NaN quieted
+// in the one-element shape, not measured).  Its measured cost is 43 rows
+// back to 0.11.9's answer (int1-review5c-regression/f16-cost-rows.log),
+// pinned by an f16 row of tests/test_reduction.py
+// test_unit_add_window_decline_cost.
+bool IsPositiveZeroInit(mlir::Value init) {
+  const mlir::DenseElementsAttr dense = SplatInit(init);
+  if (!dense) return false;
+  const mlir::Type el = dense.getElementType();
+  if (mlir::isa<mlir::FloatType>(el))
+    return (*dense.value_begin<llvm::APFloat>()).isPosZero();
+  if (mlir::isa<mlir::ComplexType>(el)) {
+    auto values = dense.tryGetValues<mlir::Complex<llvm::APFloat>>();
+    if (mlir::failed(values)) return false;
+    const mlir::Complex<llvm::APFloat> v = *values->begin();
+    return v.real().isPosZero() && v.imag().isPosZero();
+  }
+  return false;
 }
 
 // ops/linalg.py `_exact_f32_chunk`: the contraction-dim chunk that keeps an
@@ -1923,6 +2265,24 @@ const bool kDumpModule = [] {
 
 const bool kDebug = [] {
   const char* v = std::getenv("METALJAX_DEBUG");
+  return v != nullptr && std::string(v) == "1";
+}();
+
+// METALJAX_REDUCE_WINDOW_SKIP_HOLES=1: a MEASURED PROTOTYPE, off by default
+// and not a supported mode.  XLA:CPU's reduce_window reads nothing at a
+// padded or base-dilated position (the init is folded in once per window),
+// where the StableHLO spec -- and every arm here by default -- reads such a
+// hole as an init value.  The two differ only for an init that is not the
+// body's identity.  On, a window with holes takes CPU's reading: the monoid
+// arm pads with the monoid's identity instead (free), and the generic arm
+// carries a per-element validity mask through its pairwise fold (not free:
+// two selects and two logical ops per element per halving level, on every
+// padded custom-body window -- cumlogsumexp and the JVP of a reduce_window
+// among them).  Off by default by Oleg's decision (2026-11-03: decision
+// (d) stays unimplemented); the cost is measured in
+// ~/.cache/metaljax-bench/logs/jax0120/int1/round3/bench_mask-*.log.
+const bool kSkipWindowHoles = [] {
+  const char* v = std::getenv("METALJAX_REDUCE_WINDOW_SKIP_HOLES");
   return v != nullptr && std::string(v) == "1";
 }();
 
@@ -2504,11 +2864,6 @@ std::optional<Counted> AnalyzeCounted(LowerContext& ctx, mlir::Operation* op) {
 // Python has, through the same cache, because a loop that takes a kernel on
 // one engine and an interpreted loop on the other would compute its carries by
 // different arithmetic.
-namespace {
-mlir::Block* SplicedBlock(mlir::ModuleOp module, mlir::Operation* op);
-bool MaySubnormalF32(mlir::ModuleOp module, mlir::Value v, int depth = 0);
-}  // namespace
-
 std::shared_ptr<MslPlanned> MslPlanFor(LowerContext& ctx,
                                        mlir::Operation* op) {
   if (!MslEnabled()) return nullptr;
@@ -4368,7 +4723,9 @@ class Lowering {
   // `IsShardingAlias`: to its operand).  `calls` is the stack of calls the walk is
   // inside, outermost first; it starts as `inline_ops_`.  `one_use`, when
   // given, is cleared unless every value on the way has one use (up to
-  // `OneUse`'s CSE rule; an invariant carry never does).
+  // `OneUse`'s CSE rule; an invariant carry never does).  The walk is
+  // `SeeThroughCalls`, which the reduce folds' `MovesProgramArgument` takes
+  // too, without the loop carries.
   mlir::Value SeeThrough(mlir::Value v, std::vector<mlir::Operation*>* calls,
                          bool* one_use) const;
   // The op that defines `v` under `SeeThrough` (nullptr for a block
@@ -4690,7 +5047,8 @@ class Lowering {
   // ...and the call (or composite) ops splicing them, outermost first -- a
   // child frame starts with its parent's, since a region is lowered inside
   // whatever splice encloses it.  What resolves a callee's block argument
-  // to the operand of THIS splice (`SeeThrough`).
+  // to the operand of THIS splice (`SeeThrough`, and the reduce folds'
+  // `FoldIsCpuInput`).
   std::vector<mlir::Operation*> inline_ops_;
   // The two aliasing taints, consumed by the output-copy rule in `Run` and
   // carried across frames by `MapTaint`.  `arg_alias_` maps a slot to the
@@ -7720,13 +8078,64 @@ absl::Status Lowering::LowerReduce(mlir::Operation* op) {
     ins.push_back(s);
   }
 
+  // XLA:CPU's AlgebraicSimplifier (HandleReduce) replaces a reduce whose
+  // result has as many elements as its operand -- every reduced dim of
+  // extent 1, or no dim reduced at all -- by a RESHAPE of each operand,
+  // dropping the body and the init, on the assumption that the init is the
+  // body's identity.  For an init that is not (any lax.reduce init;
+  // jnp.max / jnp.min of an int1, whose iinfo bound is the PREDICATE
+  // true / false) that changes the answer, and jax-CPU's answer is the bar:
+  // so the same fold, statically, for every body -- on the integer and
+  // predicate types for every operand, and on a FLOAT or COMPLEX operand
+  // only where `FoldIsCpuInput` holds (the program argument moved: XLA's
+  // reshape of it and Metal's carry the same bits).  Over anything else --
+  // a computed value, a constant, a loop carry -- CPU's x can differ from
+  // Metal's at a signed zero or a denormal where 0.11.9's init op x on
+  // Metal matched it (jnp.sum(jnp.clip(x, 0, 1), -1) of x = [[-0.]] is +0
+  // on CPU, the fold -0, 0.11.9 +0), so the arms below compute init op x
+  // there as 0.11.9 did -- for every body, a max, min or product and a
+  // non-identity init included (`FoldIsCpuInput` says why).  An empty
+  // operand is left to the arms below -- XLA broadcasts the init there
+  // before this rule is reached, which is what the executor does too.
+  if (op->getNumResults() == n) {
+    bool same_count = true;
+    for (size_t i = 0; i < n && same_count; i++) {
+      auto it = mlir::dyn_cast<mlir::RankedTensorType>(
+          op->getOperand(i).getType());
+      auto rt = mlir::dyn_cast<mlir::RankedTensorType>(
+          op->getResult(i).getType());
+      same_count = it && rt && it.hasStaticShape() && rt.hasStaticShape() &&
+                   it.getElementType() == rt.getElementType() &&
+                   it.getNumElements() > 0 &&
+                   it.getNumElements() == rt.getNumElements() &&
+                   (mlir::isa<mlir::IntegerType>(it.getElementType()) ||
+                    FoldIsCpuInput(ctx_->module, op->getOperand(i), inline_ops_));
+    }
+    if (same_count) {
+      ASSIGN_OR_RETURN(int op_reshape, Opcode("stablehlo.reshape"));
+      for (size_t i = 0; i < n; i++) {
+        ASSIGN_OR_RETURN(std::vector<int64_t> shape, Dims(op->getResult(i)));
+        std::vector<int64_t> attrs{static_cast<int64_t>(shape.size())};
+        attrs.insert(attrs.end(), shape.begin(), shape.end());
+        std::vector<int> outs{Bind(op->getResult(i))};
+        // Every operand shares operand 0's shape and every result result
+        // 0's, so the reshape's own taint rule reads them off the reduce.
+        TaintResults(op, "stablehlo.reshape", {ins[i]}, outs);
+        Emit(op_reshape, {ins[i]}, std::move(outs), std::move(attrs),
+             std::nullopt, ValueBytes(op->getResult(i)));
+      }
+      return absl::OkStatus();
+    }
+  }
+
   // The order of the tests is the Python handler's: the single-operand
   // monoid first, then the (values, indices) pair jax lowers argmax/argmin
   // to.  Anything else is `_generic_reduce`, which runs the body block on
   // whole arrays as a sub-Program.  The monoid arm names its reduction by the
   // body's op and never runs the body, so the body must BE that op over both
   // arguments (`BinaryBodyOp`): `max(b, b)` or `a + a` is not a max or a
-  // sum, and only the generic fold computes it.
+  // sum (lax.reduce([1, 2, 3], 0, lambda a, b: a + a) is 0 on XLA:CPU, and
+  // was the sum 6 here), and only the generic fold computes it.
   mlir::Operation* monoid = n == 1 ? BinaryBodyOp(body) : nullptr;
   if (monoid != nullptr) {
     std::optional<int64_t> kind =
@@ -7855,8 +8264,17 @@ absl::Status Lowering::LowerReduceWindow(mlir::Operation* op) {
   mlir::Block& body = rw.getBody().front();
   // The cumulative and monoid arms name their reduction by the body's op and
   // never run the body: only a body that IS that op over both arguments
-  // qualifies (`BinaryBodyOp`, as in `LowerReduce`).
+  // qualifies (`BinaryBodyOp`, as in `LowerReduce`; identity aliases looked
+  // through, so a body jax wraps in `sdy.sharding_constraint` under an
+  // explicit mesh still qualifies -- they compute the same values whatever
+  // the aliases).  The unit-window fold below reproduces an XLA:CPU rule on
+  // the body's SPELLING instead, and asks for the body as that rule sees it:
+  // sharding annotations, which XLA:CPU strips before it simplifies, looked
+  // through, and nothing else -- not an `optimization_barrier` or a
+  // `LayoutConstraint`, which XLA:CPU keeps there (`unit_op`).
   mlir::Operation* monoid = n == 1 ? BinaryBodyOp(body) : nullptr;
+  mlir::Operation* unit_op =
+      n == 1 ? BinaryBodyOp(body, /*sharding_only=*/true) : nullptr;
 
   std::vector<int> ins;
   for (mlir::Value v : op->getOperands()) {
@@ -7877,11 +8295,149 @@ absl::Status Lowering::LowerReduceWindow(mlir::Operation* op) {
     return absl::OkStatus();
   };
 
+  // Whether every result has its operand's element type -- the condition
+  // for either fold below to hand an operand back as the result.  A
+  // promotable reduce_window (the spec allows, say, a bf16 operand with an
+  // f32 init, body and result; jax never emits one) keeps the arms below.
+  bool same_types = true;
+  for (size_t i = 0; i < n && same_types; i++) {
+    auto it = mlir::dyn_cast<mlir::RankedTensorType>(
+        op->getOperand(i).getType());
+    auto rt = mlir::dyn_cast<mlir::RankedTensorType>(
+        op->getResult(i).getType());
+    same_types = it && rt && it.getElementType() == rt.getElementType();
+  }
+
+  // XLA:CPU's AlgebraicSimplifier (HandleReduceWindow) hands a RANK-0
+  // reduce_window's operands straight back, whatever the body: the window is
+  // empty of dims, and the init -- assumed the identity -- is dropped.  The
+  // same here, statically, so that a non-identity init gives jax-CPU's
+  // answer (x, not body(init, x)) -- on a FLOAT or COMPLEX operand only
+  // where `FoldIsCpuInput` holds, for the reasons it gives (CPU's x of a
+  // computed scalar or a constant is not always Metal's x, and 0.11.9's
+  // body(init, x) matched it there).  Otherwise the arms below compute
+  // body(init, x), 0.11.9's answer.
+  bool rank0_fold = rank == 0 && same_types;
+  for (size_t i = 0; i < n && rank0_fold; i++) {
+    rank0_fold = mlir::isa<mlir::IntegerType>(
+                     mlir::cast<mlir::ShapedType>(op->getOperand(i).getType())
+                         .getElementType()) ||
+                 FoldIsCpuInput(ctx_->module, op->getOperand(i), inline_ops_);
+  }
+  if (rank0_fold) {
+    ASSIGN_OR_RETURN(int op_reshape, Opcode("stablehlo.reshape"));
+    for (size_t i = 0; i < n; i++) {
+      ASSIGN_OR_RETURN(std::vector<int64_t> other, Dims(op->getOperand(i)));
+      if (!other.empty())
+        return Decline("reduce_window inputs of different shapes");
+      std::vector<int> outs{Bind(op->getResult(i))};
+      TaintResults(op, "stablehlo.reshape", {ins[i]}, outs);
+      Emit(op_reshape, {ins[i]}, std::move(outs), {0}, std::nullopt,
+           ValueBytes(op->getResult(i)));
+    }
+    return absl::OkStatus();
+  }
+
+  // A window of ONE element everywhere: every output is body(init, x) of
+  // its own input, x itself for an identity init.  XLA:CPU's 1x1-window
+  // rule (HandleReduceWindow: window size 1, no stride, no base or WINDOW
+  // dilation -- a window dilation of a one-element window is still a
+  // dilation to XLA, and turns the rule off -- and an add / min / max body
+  // of the two parameters) rewrites it to op(x, init), which its add /
+  // max / min rules reduce to x: so a -0 survives where computing x + 0
+  // would make it +0 (jnp.cumsum over a length-1 axis is the common case),
+  // and a denormal survives where FTZ arithmetic would flush it.  That holds
+  // only where `CpuUnitWindowIsInput` says so -- not for bf16 or any
+  // narrower float, which XLA:CPU upcasts before the rule can fire, and not
+  // for a product of an f32 or a complex -- and only for an identity init,
+  // and, for a float or complex sum, only for an init of +0 bit for bit
+  // (`IsPositiveZeroInit`: XLA drops the add for no other zero) and only
+  // over the program argument moved
+  // (`FoldIsCpuInput`: it rules out an early return before the rule -- the
+  // operand seen as the broadcast of a run-time scalar, jnp.full of a
+  // traced value, a sum's cotangent --, a computed x on which Metal and
+  // CPU can disagree at zero and among the denormals, and a literal XLA
+  // canonicalizes); everywhere else the windowed arm computes body(init,
+  // x), 0.11.9's answer, and CPU's wherever CPU computes the window.  (A
+  // maximum, a minimum and the f16 product keep the fold on every operand:
+  // the fold and their windowed arm with an identity init, max(-inf, x) /
+  // 1 * x, match CPU on the same rows -- measured over computed, constant
+  // and uniform operands in ~/.cache/metaljax-bench/logs/jax0120/int1/
+  // round5/probe-logs/probe_r5ftz-*.log, group C of int1-review5-semantics/
+  // logs/probe_rv5-*.log and int1/round5/r5b/table3-*.log.)  Where the fold
+  // applies it is a static reshape, like the same-count reduce.  A rank-0
+  // window the fold above declined reaches this one as a window of one
+  // element, under the same rule.  (A PADDED unit window is the same rule
+  // plus a pad of the init on CPU; that is not reproduced -- the windowed
+  // arm reads init + x there.)  The body test is the rule's own (`unit_op`):
+  // its pattern -- `Match(root, AddAnyOrder(Parameter(0), Parameter(1)))`
+  // and the like -- reads the body as it stands once XLA:CPU has stripped
+  // its sharding annotations, so an `optimization_barrier` anywhere in it
+  // (`optimization_barrier(a + b)`, `optimization_barrier(a) + b`, a barrier
+  // of the pair) or a `LayoutConstraint` turns the rule off, CPU computes
+  // init op x, and the fold declines too: the windowed arm computes
+  // body(init, x) there, as CPU does and as 0.11.9 did
+  // (~/.cache/metaljax-bench/logs/jax0120/int1port/review1-fidelity/logs/
+  // probe_fid_optbar-*.log; a lambda body under an explicit mesh, its
+  // arguments and result wrapped in `sdy.sharding_constraint`, still folds:
+  // probe_fid_mesh-*.log there).
+  bool unit_window = unit_op != nullptr && same_types;
+  for (int64_t i = 0; i < rank && unit_window; i++) {
+    const size_t k = static_cast<size_t>(i);
+    unit_window = wd[k] == 1 && strides[k] == 1 && bdil[k] == 1 &&
+                  wdil[k] == 1 && pad[k].first == 0 && pad[k].second == 0;
+  }
+  if (unit_window) {
+    std::optional<int64_t> kind =
+        ReduceKind(View(unit_op->getName().getStringRef()),
+                   IsBoolElement(op->getOperand(0)));
+    auto et = mlir::cast<mlir::RankedTensorType>(op->getOperand(0).getType())
+                  .getElementType();
+    if (kind.has_value() && CpuUnitWindowIsInput(et, *kind) &&
+        IsIdentityInit(op->getOperand(1), *kind) &&
+        (*kind != 0 || mlir::isa<mlir::IntegerType>(et) ||
+         (IsPositiveZeroInit(op->getOperand(1)) &&
+          FoldIsCpuInput(ctx_->module, op->getOperand(0), inline_ops_)))) {
+      ASSIGN_OR_RETURN(int op_reshape, Opcode("stablehlo.reshape"));
+      ASSIGN_OR_RETURN(std::vector<int64_t> shape, Dims(op->getResult(0)));
+      std::vector<int64_t> attrs{static_cast<int64_t>(shape.size())};
+      attrs.insert(attrs.end(), shape.begin(), shape.end());
+      std::vector<int> outs{Bind(op->getResult(0))};
+      TaintResults(op, "stablehlo.reshape", {ins[0]}, outs);
+      Emit(op_reshape, {ins[0]}, std::move(outs), std::move(attrs),
+           std::nullopt, ValueBytes(op->getResult(0)));
+      return absl::OkStatus();
+    }
+  }
+
   // The cumulative pattern, recognized exactly as the handler does: one axis
   // of full width, padded on one side by width-1, everything else trivial.
+  //
+  // The scan runs over the operand alone, and the init is folded into the
+  // result ONCE -- which is XLA:CPU's answer, and not the spec's: CPU skips a
+  // window's padding rather than reading it as init values, so for a sum
+  // with init 1 it returns cumsum(x) + 1 where the StableHLO spec would add
+  // the 1 once per padded position too.  (Past 16 elements XLA:CPU's
+  // ReduceWindowRewriter tiles the scan and folds a non-identity sum or
+  // product init in once per tile level as well; that size-dependent
+  // answer is not reproduced.  The windowed arms below keep the spec's
+  // reading -- see there -- so a sum or product scan with a non-identity
+  // init is one shape where the two arms of this plugin disagree.)  When
+  // the init is a constant identity -- every cumsum / cumprod / cummax /
+  // cummin jax emits, bar the predicate bounds of an int1 and float8_e8m0fnu's
+  // NaN -- there is nothing to fold, and the entry says so.
+  //
+  // NOT the same answer as the windowed arms for NaN DATA in a max / min
+  // scan: MLX's cummax / cummin (0.32 and the vendored fork as of 0.12.0)
+  // drop a NaN -- [1, nan, 0, 2] scans to [1, 1, 1, 2], and a leading NaN to
+  // -inf / +inf -- where XLA and every windowed arm here propagate it.
+  // Pre-existing silent wrongness in MLX's scan kernel, pinned as strict
+  // xfails in tests/test_reduction.py and fixed in the fork (item 'cumnan'),
+  // not here: a plugin-side fix is per-element work on the scan.
   if (monoid != nullptr) {
     std::optional<int64_t> cum =
-        CumKind(View(monoid->getName().getStringRef()));
+        CumKind(View(monoid->getName().getStringRef()),
+                IsBoolElement(op->getOperand(0)));
     bool trivial = true;
     for (int64_t s : strides) trivial = trivial && s == 1;
     for (int64_t d : bdil) trivial = trivial && d == 1;
@@ -7901,10 +8457,11 @@ absl::Status Lowering::LowerReduceWindow(mlir::Operation* op) {
                    pad[static_cast<size_t>(i)].second == 0;
         }
         if (others && wd[ax] == size) {
+          const int64_t fold = IsIdentityInit(op->getOperand(1), *cum) ? 0 : 1;
           if (pad[ax].first == size - 1 && pad[ax].second == 0)
-            return emit({0, *cum, big[0], 0}, {}, {}, false);
+            return emit({0, *cum, big[0], 0, fold}, {}, {}, false);
           if (pad[ax].first == 0 && pad[ax].second == size - 1)
-            return emit({0, *cum, big[0], 1}, {}, {}, false);
+            return emit({0, *cum, big[0], 1, fold}, {}, {}, false);
         }
       }
     }
@@ -7918,6 +8475,15 @@ absl::Status Lowering::LowerReduceWindow(mlir::Operation* op) {
                    BuildWindowPlan(rank, src, wd, strides, bdil, wdil, pad));
   std::vector<int64_t> attrs{1, static_cast<int64_t>(n)};
   attrs.insert(attrs.end(), plan.attrs.begin(), plan.attrs.end());
+  // Whether a window can cover a HOLE -- a padded position or a base-dilation
+  // gap -- which is where the spec's reading and XLA:CPU's differ
+  // (`kSkipWindowHoles`).  Static, so the prototype's modes below are never
+  // emitted for a window without one.
+  bool holes = false;
+  for (int64_t i = 0; i < rank; i++) {
+    const size_t k = static_cast<size_t>(i);
+    holes = holes || pad[k].first > 0 || pad[k].second > 0 || bdil[k] > 1;
+  }
 
   if (n >= 2) {
     // select_and_gather_add: one compare on the first pair picks a single
@@ -7935,7 +8501,21 @@ absl::Status Lowering::LowerReduceWindow(mlir::Operation* op) {
         ReduceKind(View(monoid->getName().getStringRef()),
                    IsBoolElement(op->getOperand(0)));
     if (kind.has_value()) {
-      attrs.push_back(0);
+      // Padding and base-dilation holes hold the init here, as the
+      // StableHLO spec (and jax's own numpy reference) has it.  XLA:CPU
+      // reads nothing at those positions instead -- a sum with init 1 over
+      // a padded window gets the 1 once, not once per padded slot -- but
+      // matching that in this arm alone would split it from the generic
+      // arm below, which jax's generic JVP rule runs the same window
+      // through as a variadic reduce (upstream lax_test
+      // testReduceWindowGeneralJVP1/6/7 measured the split), and the
+      // generic arm knows no identity to pad with: it would need a
+      // per-element validity mask.  Left as it was (Oleg, 2026-11-03),
+      // with the mask prototyped behind `kSkipWindowHoles` (mode 3 here:
+      // the holes padded with the monoid's identity, the init folded once).
+      const bool skip = kSkipWindowHoles && holes &&
+                        !IsIdentityInit(op->getOperand(1), *kind);
+      attrs.push_back(skip ? 3 : 0);
       attrs.push_back(*kind);
       return emit(std::move(attrs), {}, {}, false);
     }
@@ -7949,7 +8529,10 @@ absl::Status Lowering::LowerReduceWindow(mlir::Operation* op) {
       GenericBody gb,
       LowerGenericBody(n, {static_cast<int64_t>(plan.out_sizes.size())}, body,
                        wrank));
-  attrs.push_back(2);
+  // Mode 4 (`kSkipWindowHoles`, off by default) is the same fold with a
+  // validity mask carried through it, so that holes are skipped as on
+  // XLA:CPU rather than read as init values.
+  attrs.push_back(kSkipWindowHoles && holes ? 4 : 2);
   attrs.insert(attrs.end(), gb.attrs.begin(), gb.attrs.end());
   ins.insert(ins.end(), gb.caps.begin(), gb.caps.end());
   std::vector<DumpNode> dumps;
@@ -10286,11 +10869,15 @@ std::optional<float> ReciprocalOfSubnormal(uint32_t bits) {
   return r.convertToFloat();
 }
 
-}  // namespace
-
-mlir::Value Lowering::SeeThrough(mlir::Value v,
-                                 std::vector<mlir::Operation*>* calls,
-                                 bool* one_use) const {
+// `Lowering::SeeThrough`'s walk, and the folds' (`MovesProgramArgument`):
+// `v` followed up through the boundaries XLA's inlining and simplifier see
+// through, `calls` the splices it is inside (outermost first).
+// `loop_carries` says whether a while loop's invariant carry counts as one
+// (constant sinking does that to a constant only, which is all the
+// subnormal-divisor fold asks about; the reduce folds do not follow it).
+mlir::Value SeeThroughCalls(mlir::ModuleOp module, mlir::Value v,
+                            std::vector<mlir::Operation*>* calls,
+                            bool* one_use, bool loop_carries) {
   for (int depth = 0; depth < 64; depth++) {
     if (one_use != nullptr && !OneUse(v)) *one_use = false;
     if (auto arg = mlir::dyn_cast<mlir::BlockArgument>(v)) {
@@ -10300,7 +10887,7 @@ mlir::Value Lowering::SeeThrough(mlir::Value v,
       // recursion, which `Inline` declines).
       bool moved = false;
       for (size_t i = calls->size(); i-- > 0;) {
-        if (SplicedBlock(ctx_->module, (*calls)[i]) != owner) continue;
+        if (SplicedBlock(module, (*calls)[i]) != owner) continue;
         if (arg.getArgNumber() >= (*calls)[i]->getNumOperands()) return v;
         v = (*calls)[i]->getOperand(arg.getArgNumber());
         calls->resize(i);
@@ -10313,7 +10900,7 @@ mlir::Value Lowering::SeeThrough(mlir::Value v,
       // is what XLA's WhileLoopConstantSinking sinks into both.
       auto loop = mlir::dyn_cast_or_null<mlir::stablehlo::WhileOp>(
           owner->getParentOp());
-      if (loop && !loop.getBody().empty()) {
+      if (loop_carries && loop && !loop.getBody().empty()) {
         mlir::Block& body = loop.getBody().front();
         const unsigned i = arg.getArgNumber();
         if (!body.empty() && i < body.getNumArguments() &&
@@ -10339,7 +10926,7 @@ mlir::Value Lowering::SeeThrough(mlir::Value v,
       v = d->getOperand(mlir::cast<mlir::OpResult>(v).getResultNumber());
       continue;
     }
-    mlir::Block* callee = SplicedBlock(ctx_->module, d);
+    mlir::Block* callee = SplicedBlock(module, d);
     if (callee == nullptr || callee->empty()) return v;
     mlir::Operation& ret = callee->back();
     const unsigned i = mlir::cast<mlir::OpResult>(v).getResultNumber();
@@ -10348,6 +10935,15 @@ mlir::Value Lowering::SeeThrough(mlir::Value v,
     v = ret.getOperand(i);
   }
   return v;
+}
+
+}  // namespace
+
+mlir::Value Lowering::SeeThrough(mlir::Value v,
+                                 std::vector<mlir::Operation*>* calls,
+                                 bool* one_use) const {
+  return SeeThroughCalls(ctx_->module, v, calls, one_use,
+                         /*loop_carries=*/true);
 }
 
 mlir::Operation* Lowering::DefiningOpThroughCalls(

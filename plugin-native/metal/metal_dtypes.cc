@@ -38,13 +38,30 @@ namespace {
 // integer grids (i4/ui4, and i2/ui2 since jax 0.11.2 exposes jnp.int2), whose
 // encoding is the low `bits` of the byte, two's complement for the signed
 // pair, and needs no float machinery.
+//
+// `wire_only` marks a type that crosses the PJRT wire but has no element type
+// of its own in a program, so the lowering must never find it by name:
+// jnp.int1 / jnp.uint1 (ml_dtypes >= 0.6, which a fresh jax 0.12 install
+// pulls in).  jax lowers int1 to `i1`, which IS the predicate -- StableHLO
+// and XLA cannot tell the two apart, and a bool program must never be read as
+// an int1 one -- and uint1 to `ui1`, which VHLO has no spelling for (jax's
+// serialization to the plugin fails before the module gets here).  What is
+// left is the buffer: an S1/U1 array transfers in and out exactly like the
+// i2/i4 grids (the VALUE in an int8/uint8, so -1 for an int1 one), and a
+// program handed one of two or more elements fails its argument check, as it
+// does on XLA:CPU (whose E0102 `RuntimeProgramInputMismatch` compares byte
+// sizes; this plugin's own INVALID_ARGUMENT "argument i is s1[n], the
+// program expects pred[n]" compares element types) -- except for the <= 1
+// element case CPU's byte-size check lets through, which metal_executable.cc
+// `int1_as_pred` copies.
 struct EmulatedWire {
   const char* name;
   xla::PrimitiveType wire;
   int bits;
   const llvm::fltSemantics& (*sem)();
-  bool integer;   // i4 / ui4 / i2 / ui2
+  bool integer;   // i4 / ui4 / i2 / ui2 / s1 / u1
   bool is_signed;
+  bool wire_only = false;
 };
 
 const EmulatedWire kEmulated[] = {
@@ -67,6 +84,12 @@ const EmulatedWire kEmulated[] = {
     {"ui4", xla::U4, 4, nullptr, true, false},
     {"i2", xla::S2, 2, nullptr, true, true},
     {"ui2", xla::U2, 2, nullptr, true, false},
+    // Wire-only (see `wire_only`).  The names are placeholders that match no
+    // MLIR spelling (TapeElementName never produces a parenthesis), so they
+    // cannot be found by name anyway; `wire_only` is the belt to that
+    // braces, should anyone rename them to the `i1` / `ui1` they stand for.
+    {"s1(wire)", xla::S1, 1, nullptr, true, true, /*wire_only=*/true},
+    {"u1(wire)", xla::U1, 1, nullptr, true, false, /*wire_only=*/true},
 };
 constexpr int kNumEmulated = sizeof(kEmulated) / sizeof(kEmulated[0]);
 
@@ -74,7 +97,7 @@ constexpr int kNumEmulated = sizeof(kEmulated) / sizeof(kEmulated[0]);
 
 int EmulatedKindOfName(const std::string& name) {
   for (int i = 0; i < kNumEmulated; i++)
-    if (name == kEmulated[i].name) return i;
+    if (!kEmulated[i].wire_only && name == kEmulated[i].name) return i;
   return -1;
 }
 
@@ -96,7 +119,8 @@ float EmulatedDecode(int kind, uint8_t code) {
   if (w.integer) {
     if (!w.is_signed) return static_cast<float>(masked);
     // Two's complement in the low `bits`: for i4 0x8..0xF are -8..-1, for
-    // i2 0b10..0b11 are -2..-1.
+    // i2 0b10..0b11 are -2..-1, for int1 0b1 is -1 (ml_dtypes' own byte for
+    // an int1 -1 is 0x01, and it reads any byte by its low bit).
     const int half = 1 << (w.bits - 1);
     return static_cast<float>(static_cast<int>(masked) >= half
                                   ? static_cast<int>(masked) - 2 * half
@@ -311,7 +335,13 @@ std::optional<std::string> TapeElementName(mlir::Type type) {
     // seen, so it declines rather than being mapped to its signless twin.
     const unsigned w = it.getWidth();
     if (it.isSigned()) return std::nullopt;
-    if (w == 1) return std::string("i1");
+    // `i1` is the predicate.  `ui1` is jnp.uint1, which no VHLO version
+    // jaxlib serializes to can spell, so it has never reached this plugin;
+    // should one ever arrive it declines, rather than being read as a pred.
+    if (w == 1) {
+      if (it.isUnsigned()) return std::nullopt;
+      return std::string("i1");
+    }
     if (w != 2 && w != 4 && w != 8 && w != 16 && w != 32 && w != 64)
       return std::nullopt;
     return absl::StrCat(it.isUnsigned() ? "ui" : "i", w);

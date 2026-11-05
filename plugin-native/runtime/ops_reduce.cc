@@ -62,6 +62,35 @@ mx::array reduce_combine(int64_t kind, const mx::array& a,
   }
 }
 
+// The identity of reduce kind `kind` in storage dtype `dt`: what a hole of a
+// window holds when holes are SKIPPED rather than read as the init (the
+// METALJAX_REDUCE_WINDOW_SKIP_HOLES prototype, metal_lowering.cc
+// `kSkipWindowHoles`).  An emulated type's storage is wider than the type,
+// and its extremes (-inf in an f16 holding an f8 grid, -128 in an int8
+// holding an int4) are outside the grid -- harmless, since an identity never
+// wins a fold unless the whole window is holes, and then the init is what
+// comes back.
+mx::array monoid_identity(int64_t kind, mx::Dtype dt) {
+  switch (kind) {
+    case 0: return mx::zeros({}, dt);
+    case 1: return mx::ones({}, dt);
+    case 4: return mx::array(false);
+    case 5: return mx::array(true);
+    case 2:
+    case 3: {
+      const bool lowest = kind == 2;
+      if (is_bool(dt)) return mx::array(!lowest);
+      if (is_float(dt))
+        return mx::array(lowest ? -std::numeric_limits<float>::infinity()
+                                : std::numeric_limits<float>::infinity(),
+                         dt);
+      const mx::iinfo info(dt);
+      return lowest ? mx::array(info.min, dt) : mx::array(info.max, dt);
+    }
+    default: throw std::invalid_argument("tape: bad reduce kind");
+  }
+}
+
 // --------------------------------------------------------------------------
 // reduce_window (src/metaljax/ops/reduction.py `_extract_windows`)
 // --------------------------------------------------------------------------
@@ -250,16 +279,35 @@ bool Program::step_reduce(const Entry& e,
       // (select_and_gather_add), or the body itself.
       Cursor c(at);
       if (c.next() == 0) {
-        int64_t cum = c.next();
+        // The scan, in ReduceKind's numbering (a predicate's or / and are
+        // its max / min, which keep the dtype where MLX's cumsum would
+        // widen it), then the init folded in ONCE when it is not the
+        // identity (metal_lowering.cc `LowerReduceWindow`).
+        int64_t kind = c.next();
         int ax = static_cast<int>(c.next());
         bool rev = c.flag();
+        bool fold = c.flag();
         const mx::array& x = in(0);
-        switch (cum) {
-          case 0: env[e.outs[0]] = mx::cumsum(x, ax, rev, true); break;
-          case 1: env[e.outs[0]] = mx::cummax(x, ax, rev, true); break;
-          case 2: env[e.outs[0]] = mx::cummin(x, ax, rev, true); break;
-          default: env[e.outs[0]] = mx::cumprod(x, ax, rev, true); break;
+        mx::array out = [&]() -> mx::array {
+          switch (kind) {
+            case 0: return mx::cumsum(x, ax, rev, true);
+            case 1: return mx::cumprod(x, ax, rev, true);
+            case 2:
+            case 4: return mx::cummax(x, ax, rev, true);
+            case 3:
+            case 5: return mx::cummin(x, ax, rev, true);
+            default: throw std::invalid_argument("tape: bad scan kind");
+          }
+        }();
+        if (out.dtype() != x.dtype()) out = mx::astype(out, x.dtype());
+        if (fold) {
+          const mx::array& init = in(1);
+          out = reduce_combine(kind, out,
+                               init.dtype() == x.dtype()
+                                   ? init
+                                   : mx::astype(init, x.dtype()));
         }
+        env[e.outs[0]] = out;
         break;
       }
       size_t n = static_cast<size_t>(c.next());
@@ -270,12 +318,25 @@ bool Program::step_reduce(const Entry& e,
               mx::astype(in(n + i), in(i).dtype()), plan.out_sizes);
         break;
       }
+      // Modes 0-2 read a window's holes (padding, base-dilation gaps) as
+      // init values, the StableHLO spec's reading; 3 and 4 are the
+      // METALJAX_REDUCE_WINDOW_SKIP_HOLES prototype's monoid and generic
+      // arms, which skip them as XLA:CPU does (metal_lowering.cc
+      // `kSkipWindowHoles`; never emitted by default).
+      const int64_t mode = c.next();
+      const int last = static_cast<int>(plan.flat.size()) - 1;
+      if (mode == 3) {
+        int64_t kind = c.next();
+        mx::array w = extract_windows(
+            plan, in(0), monoid_identity(kind, in(0).dtype()));
+        env[e.outs[0]] = reduce_combine(
+            kind, reduce_apply(kind, w, std::vector<int>{last}), in(n));
+        break;
+      }
       std::vector<mx::array> wins;
       wins.reserve(n);
       for (size_t i = 0; i < n; i++)
         wins.push_back(extract_windows(plan, in(i), in(n + i)));
-      int last = static_cast<int>(wins[0].ndim()) - 1;
-      int64_t mode = c.next();
       if (mode == 0) {
         // Monoid: reduce the flattened window axis, then fold the init.
         int64_t kind = c.next();
@@ -301,8 +362,15 @@ bool Program::step_reduce(const Entry& e,
         for (size_t i = 0; i < bn; i++) inits.push_back(in(n + i));
         for (int64_t i = 0; i < ncaps; i++)
           caps.push_back(in(2 * n + static_cast<size_t>(i)));
+        // Mode 4: which window positions hold an operand element -- the
+        // same extraction run over an all-true array, its holes false.
+        std::optional<mx::array> valid;
+        if (mode == 4)
+          valid = extract_windows(plan, mx::ones(in(0).shape(), mx::bool_),
+                                  mx::array(false));
         std::vector<mx::array> outs = generic_reduce(
-            wins, inits, caps, keep, dims, e.regions[0].get(), in_trace);
+            wins, inits, caps, keep, dims, e.regions[0].get(), in_trace,
+            valid.has_value() ? &*valid : nullptr);
         if (outs.size() != e.outs.size())
           throw std::runtime_error("tape: reduce_window result count");
         for (size_t i = 0; i < outs.size(); i++) env[e.outs[i]] = outs[i];
@@ -447,16 +515,35 @@ bool Program::step_reduce(const Entry& e,
 // ops/reduction.py `_generic_reduce`: any associative body, any number of
 // operands. The reduced dims move to one trailing axis and the body runs
 // on the two halves of it until one element is left, carrying an odd
-// level's last element up unchanged; the init is folded in once at the end,
-// as the left (accumulator) argument (XLA leaves the order unspecified; the
-// tree keeps the elements in order, so for an associative body it is a
-// re-bracketing of XLA's left-to-right fold from the init).
+// level's last element up unchanged; the init is folded in ONCE, at the
+// end, as the left (accumulator) argument.  XLA leaves the order
+// unspecified; the tree keeps the elements in order, so for an associative
+// body it is a re-bracketing of XLA's left-to-right fold from the init.
+// XLA:CPU folds the init once, first, over up to 32 elements -- past that
+// its TreeReductionRewriter may tile the reduce by 32, as measured for
+// every int32 extent and f32 up to 1000, and then folds a non-identity init
+// in once per tile and once more; not reproduced, tests/test_reduction.py
+// test_xla_cpu_graph_rewrites_not_reproduced.
 // The body is a sub-Program whose arguments are the 2n operands and whose
 // trailing arguments are the values it captures from the enclosing block.
+// A body need not combine its arguments elementwise: one that returns its
+// accumulator (`lambda a, b: a`, the init at the final fold) or a captured
+// or constant value comes back rank-0, and `run_body` broadcasts every
+// level's results and the final ones to the shape they stand for (a no-op
+// for the usual body; such a reduce used to fail with "result 0 came back
+// as []").
+//
+// `valid` (the METALJAX_REDUCE_WINDOW_SKIP_HOLES prototype, off by default)
+// says which elements exist at all, shaped like the inputs: a pair folds
+// only where both halves exist and otherwise passes the existing one on,
+// and an output none of whose elements exists is the init.  That is two
+// selects per operand and two logical ops per element per level -- the
+// measured cost of matching XLA:CPU's hole-skipping reduce_window.
 std::vector<mx::array> Program::generic_reduce(
     const std::vector<mx::array>& inputs, const std::vector<mx::array>& inits,
     const std::vector<mx::array>& caps, const std::vector<int>& keep,
-    const std::vector<int>& dims, Program* body, bool in_trace) const {
+    const std::vector<int>& dims, Program* body, bool in_trace,
+    const mx::array* valid) const {
   const size_t n = inputs.size();
   int64_t r = 1;
   for (int d : dims) r *= inputs[0].shape()[d];
@@ -477,6 +564,8 @@ std::vector<mx::array> Program::generic_reduce(
       outs.push_back(mx::broadcast_to(init, kept));
     return outs;
   }
+  std::optional<mx::array> ok;
+  if (valid != nullptr) ok = mx::reshape(mx::transpose(*valid, perm), flat);
   // The body is scalar code run on whole arrays, so an output that does not
   // depend on the array arguments -- `max(a, a)` folding in the rank-0 init,
   // a body returning a constant -- comes back at the shape of what it does
@@ -508,20 +597,28 @@ std::vector<mx::array> Program::generic_reduce(
     // An odd level's last element has no partner: it is CARRIED up a level
     // unchanged (and pairs at a later one), never padded with the init.
     // Through 0.11.9 it was padded, which folds the init in again as an
-    // ELEMENT, on the right -- harmless only for a two-sided identity:
-    // `max(b, b)` with init -inf returned the init where XLA returns the
-    // last element, and a GE select-gather body with a NaN init (jax's
-    // max-pool JVP on an infinity-free f8 grid, if it reaches this fold)
-    // returned the init's tangent for every odd window, since `GE(k, NaN)`
-    // is false.  Carrying keeps the elements in order and lets the init
-    // enter exactly once, as the accumulator on the left (below) -- where
-    // XLA folds it.
+    // ELEMENT, on the right, once per odd level -- harmless only for a
+    // two-sided identity: lax.reduce([1, 2, 3], 5, a custom add) gave 16
+    // where XLA gives 11, the variadic (primal, tangent) reduce jax's JVP of
+    // a reduce_window runs disagreed with the plain window's monoid arm the
+    // same way, `max(b, b)` with init -inf returned the init where XLA
+    // returns the last element, and a GE select-gather body with a NaN init
+    // (jax's max-pool JVP on an infinity-free f8 grid, if it reaches this
+    // fold) returned the init's tangent for every odd window, since
+    // `GE(k, NaN)` is false.  Carrying keeps the elements in order and lets
+    // the init enter exactly once, as the accumulator on the left (below)
+    // -- where XLA folds it.  Static, and a little cheaper than the padding.
     std::vector<mx::array> tail;
+    std::optional<mx::array> tail_ok;
     if (r % 2) {
       tail.reserve(n);
       for (size_t j = 0; j < n; j++) {
         tail.push_back(span(xs[j], r - 1, r));
         xs[j] = span(xs[j], 0, r - 1);
+      }
+      if (ok) {
+        tail_ok = span(*ok, r - 1, r);
+        ok = span(*ok, 0, r - 1);
       }
       r -= 1;
     }
@@ -530,19 +627,42 @@ std::vector<mx::array> Program::generic_reduce(
     for (size_t j = 0; j < n; j++) args.push_back(half(xs[j], 0));
     for (size_t j = 0; j < n; j++) args.push_back(half(xs[j], 1));
     const mx::Shape shape = args[0].shape();
+    // The halves again, for the validity mask only (the prototype).
+    const std::vector<mx::array> halves =
+        ok ? args : std::vector<mx::array>{};
     xs = run_body(std::move(args), shape);
+    if (ok) {
+      const mx::array va = half(*ok, 0), vb = half(*ok, 1);
+      const mx::array both = mx::logical_and(va, vb);
+      for (size_t j = 0; j < n; j++)
+        xs[j] = mx::where(
+            both, xs[j],
+            mx::astype(mx::where(va, halves[j], halves[n + j]),
+                       xs[j].dtype()));
+      ok = mx::logical_or(va, vb);
+    }
     r /= 2;
     if (!tail.empty()) {
       for (size_t j = 0; j < n; j++)
         xs[j] = mx::concatenate(
             {xs[j], mx::astype(tail[j], xs[j].dtype())}, -1);
+      if (ok) ok = mx::concatenate({*ok, *tail_ok}, -1);
       r += 1;
     }
   }
   for (size_t j = 0; j < n; j++) xs[j] = mx::squeeze(xs[j], -1);
   std::vector<mx::array> args(inits.begin(), inits.end());
   args.insert(args.end(), xs.begin(), xs.end());
-  return run_body(std::move(args), kept);
+  std::vector<mx::array> outs = run_body(std::move(args), kept);
+  if (ok) {
+    const mx::array any = mx::squeeze(*ok, -1);
+    for (size_t j = 0; j < n; j++)
+      outs[j] = mx::where(
+          any, outs[j],
+          mx::broadcast_to(mx::astype(inits[j], outs[j].dtype()),
+                           outs[j].shape()));
+  }
+  return outs;
 }
 
 }  // namespace metaljax

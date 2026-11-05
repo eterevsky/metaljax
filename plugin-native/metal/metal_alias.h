@@ -12,7 +12,16 @@ jax emits for a mesh silently loses a fast path -- or declines outright.  The
 readers: in metal_lowering.cc the argmax-pair, monoid, cumulative,
 select-and-gather, select-and-scatter and sort arms, the scatter combiner and
 the counted-loop analysis; in metal_msl.cc the analyzer (every op of a
-planned loop body).
+planned loop body).  And the reduce folds, which reproduce an XLA:CPU
+simplifier rule rather than compute a value, and so see only what that rule
+sees: the unit-window fold's body test (`BinaryBodyOp` with
+`sharding_only`) looks through the SHARDING annotations alone
+(`IsShardingAlias`) -- XLA:CPU strips those before it simplifies, but keeps
+an `optimization_barrier` (expanded only after scheduling) or a
+`LayoutConstraint`, and its 1x1-window rule then does not match the body;
+the folds' program-argument walk (metal_lowering.cc `MovesProgramArgument`,
+through `SeeThroughCalls`) steps through the sharding annotations and takes
+the other aliases for moves of the value they carry.
 
 The alias set is the lowering's own: `stablehlo.optimization_barrier`,
 `sdy.sharding_constraint`, `sdy.reshard`, and the `Sharding`,
@@ -53,7 +62,10 @@ inline bool IsIdentityAlias(mlir::Operation* op) {
 // the `Sharding` / `annotate_device_placement` custom calls) -- not
 // `optimization_barrier` (jax's remat emits it with no mesh in sight) nor
 // `LayoutConstraint`.  The loop analyses look through these only, so that a
-// program WITHOUT a mesh lowers exactly as before.
+// program WITHOUT a mesh lowers exactly as before; and so do the readers that
+// reproduce an XLA:CPU pattern rule on a body's spelling (the unit-window
+// fold), since XLA:CPU strips exactly these -- ShardingRemover and
+// StripMemoryPlacementAnnotations -- before its AlgebraicSimplifier.
 inline bool IsShardingAlias(mlir::Operation* op) {
   if (!IsIdentityAlias(op)) return false;
   const llvm::StringRef n = op->getName().getStringRef();
@@ -106,21 +118,37 @@ inline bool UnusedThroughAliases(mlir::Value v, int depth = 0) {
 // this shape: `max(b, b)`, `a + a` or a body that returns an argument are not
 // that monoid, and only the generic fold, which lowers the body, computes
 // them.
-inline mlir::Operation* BinaryBodyOp(mlir::Block& body) {
+//
+// `sharding_only`: look through the SHARDING annotations alone
+// (`IsShardingAlias`), and take a body with any other alias in it --
+// `optimization_barrier(a + b)`, `optimization_barrier(a) + b`, a
+// `LayoutConstraint` -- for no binary op.  That is the body as XLA:CPU's
+// AlgebraicSimplifier matches it (`AddAnyOrder(Parameter(0), Parameter(1))`
+// on the root, after ShardingRemover), for a reader that reproduces one of
+// its rules rather than the value the body computes: there a barrier turns
+// the rule off on CPU, and the reader must decline too.
+inline mlir::Operation* BinaryBodyOp(mlir::Block& body,
+                                     bool sharding_only = false) {
+  auto peel = [sharding_only](mlir::Value v) {
+    return sharding_only ? PeelShardingAliases(v) : PeelAliases(v);
+  };
+  auto alias = [sharding_only](mlir::Operation* o) {
+    return sharding_only ? IsShardingAlias(o) : IsIdentityAlias(o);
+  };
   if (body.getNumArguments() != 2 || body.empty()) return nullptr;
   mlir::Operation* ret = &body.back();
   if (ret->getNumOperands() != 1) return nullptr;
-  mlir::Value r = PeelAliases(ret->getOperand(0));
+  mlir::Value r = peel(ret->getOperand(0));
   mlir::Operation* d = r.getDefiningOp();
   if (d == nullptr || d->getBlock() != &body || d->getNumOperands() != 2 ||
       d->getNumResults() != 1 || d->getNumRegions() != 0)
     return nullptr;
   const mlir::Value a = body.getArgument(0), b = body.getArgument(1);
-  const mlir::Value x = PeelAliases(d->getOperand(0));
-  const mlir::Value y = PeelAliases(d->getOperand(1));
+  const mlir::Value x = peel(d->getOperand(0));
+  const mlir::Value y = peel(d->getOperand(1));
   if (!((x == a && y == b) || (x == b && y == a))) return nullptr;
   for (mlir::Operation& o : body)
-    if (&o != d && &o != ret && !IsIdentityAlias(&o)) return nullptr;
+    if (&o != d && &o != ret && !alias(&o)) return nullptr;
   return d;
 }
 

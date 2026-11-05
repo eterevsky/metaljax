@@ -1180,7 +1180,8 @@ class Program {
       const std::vector<mx::array>& inputs,
       const std::vector<mx::array>& inits,
       const std::vector<mx::array>& caps, const std::vector<int>& keep,
-      const std::vector<int>& dims, Program* body, bool in_trace) const;
+      const std::vector<int>& dims, Program* body, bool in_trace,
+      const mx::array* valid = nullptr) const;
 
   // A counted loop msl_scan planned into one generated kernel, and the
   // loop it falls back to when the kernel dies (msl.cc, control.cc).

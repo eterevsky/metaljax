@@ -51,6 +51,7 @@ Licensed under the Apache License, Version 2.0.
 #include "xla/pjrt/mlir_to_hlo.h"
 #include "xla/pjrt/pjrt_layout.h"
 #include "xla/pjrt/utils.h"
+#include "xla/primitive_util.h"
 #include "xla/service/computation_layout.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_module_config.h"
@@ -383,9 +384,42 @@ MetalLoadedExecutable::RunOnce(
     }
     const mx::array& a = *buffer->array();
     const ValueSpec& spec = lowered_->parameters[i];
-    if (a.dtype() != spec.dtype || !SameShape(a, spec)) {
+    // The ELEMENT TYPE is checked as well as the storage, because several
+    // wire types share one: an int1 buffer holds its value in an int8, as
+    // int2/int4 do, so storage alone would let an s1[n] into an s8[n]
+    // parameter.  (Into a pred one the int8-vs-bool storage catches it.)
+    // XLA:CPU refuses such pairs only when their BYTE sizes differ -- n >= 2
+    // after its sub-byte packing -- and runs an s1/s2/s4[1] buffer through
+    // an s8[1] parameter as the packed byte; this checks the element type
+    // outright.  A deliberate divergence, stricter than CPU and never
+    // silent, on raw PJRT calls jax never makes (it checks avals first); the
+    // same goes for the other byte-size coincidences CPU accepts -- s1[1]
+    // into pred[], s1[2..8] into pred[1].  Tokens are exempt either way
+    // round: jax hands a TOKEN parameter the empty pred array `kTokenShape`
+    // describes, and a token this plugin returned is that same array under
+    // a token shape.
+    const xla::PrimitiveType given = handle->on_device_shape().element_type();
+    const bool token = spec.type == xla::TOKEN || given == xla::TOKEN;
+    // jnp.int1 / jnp.uint1 lower to the PREDICATE (metal_dtypes.cc
+    // `wire_only`), so jax hands an s1/u1 buffer to a pred parameter.
+    // XLA:CPU's argument check compares on-device BYTE SIZES, and it packs
+    // int1 eight elements to a byte: an s1/u1 buffer of at most one element
+    // is exactly the size of the pred one, so CPU runs it, reading the bit as
+    // the predicate (that is how jnp.zeros/ones/full(..., int1) and a 0-d
+    // numpy int1 argument work there -- the fill value is a 0-d int1
+    // argument), and refuses two or more.  The same here: the bit is the
+    // stored value's != 0.  (Which makes int1(-1).astype(int32) a 1 on both
+    // backends -- the predicate's answer, not the int's: CPU's semantics,
+    // copied on purpose; accepted by Oleg, 2026-11-03.)
+    const bool int1_as_pred = spec.type == xla::PRED &&
+                              (given == xla::S1 || given == xla::U1) &&
+                              a.size() <= 1 && SameShape(a, spec);
+    if (!int1_as_pred &&
+        (a.dtype() != spec.dtype || !SameShape(a, spec) ||
+         (!token && given != spec.type))) {
       return absl::InvalidArgumentError(absl::StrFormat(
-          "metaljax-native: argument %d is %s, the program expects %s", i,
+          "metaljax-native: argument %d is %s%s, the program expects %s", i,
+          xla::primitive_util::LowercasePrimitiveTypeName(given),
           ShapeString(a), xla::ShapeUtil::HumanString(spec.shape())));
     }
     // The argument's LAYOUT is not compared with the parameter's: every
@@ -399,7 +433,24 @@ MetalLoadedExecutable::RunOnce(
     RETURN_IF_ERROR(xla::TestBufferDonationClashes(
         handle, donation_clashes, must_donate, static_cast<int>(i),
         /*replica=*/0, /*partition=*/0));
-    inputs.push_back(a);
+    if (int1_as_pred) {
+      // The one MLX work in this loop, and it is outside the run's own
+      // exception mapping below: a refusal here (the governor's, or Metal's
+      // resource limit) must come back as a status like one there, never
+      // escape Execute -- XLA's C-API wrapper does not catch, and an escape
+      // is std::terminate.
+      try {
+        mx::array bit = mx::not_equal(a, mx::zeros({}, a.dtype()));
+        bit.eval();   // a settled input, like every other one a tape sees
+        inputs.push_back(std::move(bit));
+      } catch (const std::exception& e) {
+        if (is_oom(e)) return absl::ResourceExhaustedError(e.what());
+        return absl::InternalError(absl::StrCat(
+            "metaljax-native: ", name_, " argument ", i, ": ", e.what()));
+      }
+    } else {
+      inputs.push_back(a);
+    }
   }
 
   const int64_t t_args = kTiming ? timing_now_ns() : 0;

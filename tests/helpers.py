@@ -81,7 +81,7 @@ def check(f, *args, rtol=1e-5, atol=1e-6):
             np.testing.assert_array_equal(g, w)
 
 
-def tape_of(src, debug=False, timeout=300):
+def tape_of(src, debug=False, timeout=300, env=None, argv=()):
     """The tape the plugin builds for the programs `src` (Python source) runs.
 
     A value check cannot see a lost fast path -- the slow paths are bit-exact
@@ -89,16 +89,22 @@ def tape_of(src, debug=False, timeout=300):
     `src` runs in a fresh interpreter with METALJAX_DUMP_TAPE=1 (and, with
     `debug`, METALJAX_DEBUG=1), on the same plugin as this process
     (METALJAX_PLUGIN_PATH is inherited); its stderr, where the dump goes, is
-    returned.  `src` must exit 0.
+    returned.  `src` must exit 0.  `env` overrides variables of the child's
+    environment (a None value unsets one); `argv` is its sys.argv[1:].
     """
     import os
     import subprocess
     import sys
 
-    env = dict(os.environ, METALJAX_DUMP_TAPE="1")
+    child = dict(os.environ, METALJAX_DUMP_TAPE="1")
     if debug:
-        env["METALJAX_DEBUG"] = "1"
-    r = subprocess.run([sys.executable, "-c", src], env=env,
+        child["METALJAX_DEBUG"] = "1"
+    for k, v in (env or {}).items():
+        if v is None:
+            child.pop(k, None)
+        else:
+            child[k] = v
+    r = subprocess.run([sys.executable, "-c", src, *argv], env=child,
                        capture_output=True, text=True, timeout=timeout,
                        cwd=os.path.dirname(os.path.abspath(__file__)))
     assert r.returncode == 0, (r.stdout[-2000:], r.stderr[-4000:])
