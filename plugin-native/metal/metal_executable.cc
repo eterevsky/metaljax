@@ -9,8 +9,12 @@ Licensed under the Apache License, Version 2.0.
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -119,6 +123,7 @@ std::string StatsDelta(const Stats& before, const Stats& after) {
       "serial_loops=%d pipelined_loops=%d pipelined_steps=%d"
       "(+ahead %d, declined %d) "
       "compiles=%d compiled_calls=%d unrolls=%d drops=%d/%d "
+      "dealias=%d(+checked %d, internal %d) "
       "spec=%d/%d(+folds %d, declined %d)",
       after.flushes - before.flushes,
       after.cache_trims - before.cache_trims,
@@ -147,6 +152,16 @@ std::string StatsDelta(const Stats& before, const Stats& after) {
       after.unrolls - before.unrolls,
       after.compile_drops - before.compile_drops,
       after.chunk_drops - before.chunk_drops,
+      // XLA's no-alias contract on the storage (`DealiasOutputs`): outputs
+      // copied because their bytes overlapped a live argument's or another
+      // kept output's, or a pack or held constant was on their allocation
+      // (the executable would hand it out again); whether this
+      // execute had to look at all; and the held outputs alone on storage
+      // nothing jax can reach.  Ahead of `spec`, whose field execute_test.py
+      // reads up to the dispatch stats.
+      after.dealias_copies - before.dealias_copies,
+      after.dealias_checks - before.dealias_checks,
+      after.dealias_internal - before.dealias_internal,
       // P49 (METALJAX_LOOP_SPECIALIZE=1): position-specialized body traces
       // BUILT, replays of one, dynamic slice/update starts they resolved on
       // the host, and loops that asked and were declined.
@@ -154,6 +169,543 @@ std::string StatsDelta(const Stats& before, const Stats& after) {
       after.spec_calls - before.spec_calls,
       after.spec_folds - before.spec_folds,
       after.spec_declines - before.spec_declines);
+}
+
+// One argument as RunOnce took it, recorded at ENTRY: what `DealiasOutputs`
+// asks about the caller's holders.  Recorded, not read from the MetalBuffers
+// after the run, because those can change while it runs: a host callback
+// yields the submission lock (runtime/host_callback.cc), and another thread
+// -- or the callback itself -- may meanwhile DONATE an argument this run
+// takes undonated, deleting its buffer and handing its storage to that
+// program's output.  The run still reads the argument, and a view of it
+// among this run's outputs would then overlap that other output (logs/
+// jax0120/viewalias/review3-semantics/r3race2.py; XLA:CPU orders the
+// donation after the run).  So an argument live at entry stays live here.
+// Raw pointers, no refcounts: the run's inputs keep each Data alive until
+// the outputs exist, so a stale `data` could only match a newer allocation
+// (a conservative copy, never a miss).  `id` is compared only for a DONATED
+// argument, whose descriptor its buffer or the run's inputs hold until the
+// run returns; only an array made after that (the materialization's
+// `contiguous`, the retraction's copy) can reuse the address -- fresh
+// storage, so such a match skips a check on bytes nobody else holds.
+struct ArgEntry {
+  const mx::array::Data* data;   // its storage (nullptr: none)
+  std::uintptr_t id;             // the array: a donated identity output IS it
+  int64_t begin, end;            // the bytes of `data` it covers
+  bool donated;                  // donated by this call (not taken back)
+};
+
+ArgEntry EntryOf(const mx::array& a, bool donated) {
+  const int64_t begin = a.offset();
+  // An argument's array is dense (an ingest, a materialized output, a copy),
+  // and then its bytes are exactly nbytes; `data_size` widens the span for
+  // any array that is not, so it can only over-cover (a conservative copy).
+  const int64_t bytes = static_cast<int64_t>(
+      std::max(a.nbytes(), a.data_size() * a.itemsize()));
+  return ArgEntry{a.data_shared_ptr().get(), a.id(), begin, begin + bytes,
+                  donated};
+}
+
+// Where RunOnce keeps that record: one list per NESTING LEVEL of this
+// thread, reused call to call (no allocation once warm).  Per level because a
+// host callback can run another execute on this very thread (a pure_callback
+// that calls jax), which must not overwrite the record of the run it sits in.
+// A deque, so a deeper level's first use never moves a shallower one's list.
+thread_local std::deque<std::vector<ArgEntry>> t_entries;
+thread_local size_t t_entry_depth = 0;
+
+class EntryRecord {
+ public:
+  explicit EntryRecord(size_t n) : level_(t_entry_depth++) {
+    if (t_entries.size() <= level_) t_entries.emplace_back();
+    list_ = &t_entries[level_];
+    list_->clear();
+    list_->reserve(n);
+  }
+  ~EntryRecord() { t_entry_depth--; }
+  EntryRecord(const EntryRecord&) = delete;
+  EntryRecord& operator=(const EntryRecord&) = delete;
+  std::vector<ArgEntry>& list() { return *list_; }
+
+ private:
+  size_t level_;
+  std::vector<ArgEntry>* list_;
+};
+
+// The "nearest kept neighbour" questions of `DealiasOutputs`' greedy pass,
+// over positions 0..m-1 with marks added one at a time: a Fenwick tree of
+// mark counts, O(log m) per question and per mark, reused call to call.
+class MarkSet {
+ public:
+  void reset(size_t m) {
+    m_ = m;
+    total_ = 0;
+    tree_.assign(m + 1, 0);
+    top_ = 1;
+    while (top_ * 2 <= m_) top_ *= 2;
+  }
+  void mark(size_t p) {
+    total_++;
+    for (size_t i = p + 1; i <= m_; i += i & (~i + 1)) tree_[i]++;
+  }
+  // The nearest marked position before p, or -1.
+  int64_t before(size_t p) const {
+    const int32_t c = count_below(p);
+    return c == 0 ? -1 : static_cast<int64_t>(kth(c));
+  }
+  // The nearest marked position after p, or -1.
+  int64_t after(size_t p) const {
+    const int32_t c = count_below(p + 1);
+    return c == total_ ? -1 : static_cast<int64_t>(kth(c + 1));
+  }
+
+ private:
+  int32_t count_below(size_t p) const {   // marks in [0, p)
+    int32_t s = 0;
+    for (size_t i = p; i > 0; i -= i & (~i + 1)) s += tree_[i];
+    return s;
+  }
+  size_t kth(int32_t k) const {           // the k-th mark (1-based)
+    size_t pos = 0;
+    for (size_t step = top_; step > 0; step >>= 1)
+      if (pos + step <= m_ && tree_[pos + step] < k) {
+        pos += step;
+        k -= tree_[pos];
+      }
+    return pos;
+  }
+  size_t m_ = 0, top_ = 1;
+  int32_t total_ = 0;
+  std::vector<int32_t> tree_;
+};
+
+// The half of XLA's no-alias contract only the STORAGE can answer: an
+// output's BYTES may overlap nothing the caller still holds -- not a live
+// argument's, not another output's of the same call, not those of a buffer
+// the executable keeps and would hand out again -- except a DONATED
+// argument's, which may back one output each (that is what donation
+// licenses, and it stays zero-copy).  XLA:CPU never hands out anything else.
+//
+// The lowering's copy rule (`Lowering::Run`, the `copies` Program::run makes)
+// catches, statically, the outputs that ARE an argument's array and the views
+// of a held constant along the ops it calls views.  What it cannot see is
+// everything that hands storage on without being one of those: MLX evaluates
+// reshape, a contiguous slice (any offset), a bitcast, a unit-dim transpose
+// or broadcast, expand/squeeze as `copy_shared_buffer` -- the result shares
+// its operand's `array::Data`, offset included -- and handlers hand an
+// operand straight back where the op changes nothing (a zero pad, a reverse
+// of unit axes, an exact reduce_precision, a tile by one, a reduce that keeps
+// every element, a unit window), through every region, call and barrier
+// around them; whether storage is shared at all is often a RUNTIME fact (a
+// reshape of a non-contiguous array copies).  So it is decided here, on the
+// evaluated arrays: before this, a view of a live argument handed jax that
+// argument's storage (a raw-pointer write through `jit(reshape)(x)` changed
+// `x`), two outputs where one viewed the other shared theirs, and a zero pad
+// of a constant handed out the executable's own payload on every call.
+//
+// The cost where nothing aliases is a few loads per output: MLX's own
+// sole-holder test, `array::is_donatable` -- one handle on the descriptor (an
+// output that IS an argument's or a constant's array shares the descriptor,
+// not just the Data) and no other descriptor on the Data (a view shares the
+// Data).  In its fork form (`through_stream_pins`), because every output IS
+// held a moment longer: `mx::eval` evaluates a Synchronizer whose inputs are
+// the outputs, which pins each of them until its command buffer's completion
+// handler runs -- usually just after the wait returns (measured: the first
+// output of every execute still had the pin).  A pin keeps the storage alive
+// but is not an array anyone holds, so the test sees through pins on THIS
+// thread's stream (`BoundStreamIndex`, the one the outputs were built on),
+// and only those: a pin from another stream, or a word that saturated, makes
+// it say "held".  It reads the holder count before the pin word, and nothing
+// can pin the storage in between (the submission lock is held), so a skew
+// only ever makes it say "held".  Only an output it cannot clear builds the
+// holder table, once per execute.
+//
+// A DONATED identity -- an output that IS a donated argument's array, the
+// LoRA row's 2,255 of them -- is cleared without the table: the lowering
+// names the one donated argument each such output may be
+// (`LoweredProgram::output_donor`), and the array's identity at entry says it
+// is.  That rests on an invariant this function keeps: no two live buffers'
+// BYTES overlap (two may share an allocation -- disjoint pieces of one value,
+// below -- but never a byte), so a donated argument's bytes are its own and
+// handing them out overlaps nothing jax holds.  A zero-copy import that put
+// two buffers on the same bytes would break it.  Any other output on those
+// bytes is then a second one on them, which the table sees (with the
+// identity's bytes already taken).
+//
+// The table, then: the held outputs' byte spans, one row per allocation they
+// are on, and on each row the bytes no output may overlap -- the LIVE
+// arguments' (the entry record's: a live argument's bytes are its own by the
+// same invariant, so a view of a donated piece next to its live sibling
+// overlaps nothing and stays on the donated bytes) and the donated
+// identities' (kept already).  A row a pack (the tape keeps those for every
+// later call) or a held constant (`Program::held_storage`) is on is copied
+// whole: those are the executable's own, and a view of any part of one would
+// be handed out again.  On every other row an output keeps its storage unless
+// its bytes overlap one of those or an output kept before it -- the largest
+// first (the first of equals).  Disjoint pieces of one value (`jnp.split`, an
+// unstack, `unravel_pytree`'s parameters) all keep it -- the value's one
+// allocation, as before this check: copying them apart would leave one piece
+// pinning the whole allocation next to copies of the rest, up to twice the
+// memory and a copy per call for bytes nobody else reaches
+// (review2-regression/mem2.log, unravel.jsonl).
+//
+// The cost of a table is linear in the held outputs where nothing on a row
+// overlaps -- the pieces case, which builds one on every call: their spans
+// are gathered once (no pointer chasing after that), a check that they are
+// already in offset order (they are, for every split, unstack and unravel)
+// stands in for the sort, and one sweep finds no overlap and keeps them all.
+// Only a row where bytes DO overlap runs the largest-first pass, and only
+// over each connected stretch of overlapping bytes, O(k log k) for a stretch
+// of k with `MarkSet` (a sorted insert over the whole row was quadratic:
+// 3,000 unravel leaves spent 451 us per call in it, review3-regression/
+// timing.log; now 31 us, against 10 us of materialization check before this
+// change, logs/jax0120/viewalias/r4/timing-FINAL.log).  The copies
+// themselves are `CopyApart`'s.  Empty outputs have no storage to share and
+// are skipped (each empty buffer reports its own MetalBuffer's address as its
+// pointer: metal_buffer.cc `MetalExternalReference`).
+//
+// `copy` receives the positions to copy, in order; the return value is
+// their bytes.
+int64_t DealiasOutputs(const std::vector<mx::array>& outs,
+                       absl::Span<const ArgEntry> args,
+                       const LoweredProgram& tape,
+                       std::vector<size_t>* copy) {
+  // The outputs some other array may hold, gathered with their bytes: an
+  // output's are [offset, offset + nbytes) of its allocation (RunOnce's
+  // materialization made every output row-contiguous over exactly its own
+  // elements), and gathering them here touches each descriptor once.
+  // `is_donatable(true)` reads the eval context the Metal backend sets around
+  // a primitive's eval (array.h `EvalContext`): set it to this thread's
+  // stream for the length of the test, and put it back -- nothing below
+  // evaluates (and the flag a see-through donation raises there is the
+  // backend's, so it goes back too).  The scratch lists are this thread's,
+  // reused call to call (no allocation once warm; nothing below re-enters).
+  struct Span {
+    const mx::array::Data* data;
+    int64_t begin, end;
+    size_t j;
+  };
+  static thread_local std::vector<Span> spans;     // the held outputs
+  // The donated identities, by the argument each is: its entry has the
+  // storage and the bytes, so neither this nor the table touches the
+  // output's descriptor (the LoRA row returns 2,255 of them every call).
+  static thread_local std::vector<size_t> taken;
+  spans.clear();
+  taken.clear();
+  {
+    mx::detail::EvalContext& ctx = mx::detail::eval_context();
+    const mx::detail::EvalContext saved = ctx;
+    ctx.stream = BoundStreamIndex();
+    const size_t ndonor = tape.output_donor.size();
+    for (size_t j = 0; j < outs.size(); j++) {
+      const mx::array& a = outs[j];
+      if (j < ndonor && tape.output_donor[j] >= 0) {
+        // The tape named this argument for this output only because it is
+        // one of the tape's donated parameters, so what is left to ask is
+        // whether this call kept the donation and the output is its array.
+        const size_t i = static_cast<size_t>(tape.output_donor[j]);
+        if (i < args.size() && args[i].donated && args[i].id == a.id()) {
+          taken.push_back(i);
+          continue;
+        }
+      }
+      if (a.size() == 0 || a.data_shared_ptr() == nullptr) continue;
+      if (a.is_donatable(/*through_stream_pins=*/true)) continue;
+      spans.push_back({a.data_shared_ptr().get(), a.offset(),
+                       a.offset() + static_cast<int64_t>(a.nbytes()), j});
+    }
+    ctx = saved;
+  }
+  if (spans.empty()) return 0;
+  g_stats.dealias_checks++;
+
+  // ...by allocation and then offset (they come in that order for every
+  // split, unstack and unravel, so the check stands in for the sort).
+  const std::less<const mx::array::Data*> before_data;
+  auto by_place = [&](const Span& a, const Span& b) {
+    if (a.data != b.data) return before_data(a.data, b.data);
+    if (a.begin != b.begin) return a.begin < b.begin;
+    return a.j < b.j;
+  };
+  if (!std::is_sorted(spans.begin(), spans.end(), by_place))
+    std::sort(spans.begin(), spans.end(), by_place);
+
+  // The rows: runs of one allocation in `spans`.  `whole`: a pack or a held
+  // constant is on it; `args`: an argument is (live or donated).
+  struct Row {
+    const mx::array::Data* data;
+    size_t first, last;   // its spans: [first, last)
+    bool whole, args;
+  };
+  static thread_local std::vector<Row> rows;
+  rows.clear();
+  for (size_t k = 0; k < spans.size(); k++) {
+    if (k == 0 || spans[k].data != spans[k - 1].data)
+      rows.push_back({spans[k].data, k, k, false, false});
+    rows.back().last = k + 1;
+  }
+  auto row_of = [&](const mx::array::Data* d) -> Row* {
+    if (d == nullptr) return nullptr;
+    auto it = std::lower_bound(
+        rows.begin(), rows.end(), d,
+        [&](const Row& r, const mx::array::Data* x) {
+          return before_data(r.data, x);
+        });
+    return it != rows.end() && it->data == d ? &*it : nullptr;
+  };
+
+  // The bytes no output may overlap, by row: the live arguments' and the
+  // donated identities'.  A look-up per argument and per pack, nothing
+  // inserted for those on no row: the cost grows with the HELD outputs, not
+  // with the arguments (a donated view next to 2,000 donated identities).
+  struct Block {
+    size_t row;
+    int64_t begin, end;
+  };
+  static thread_local std::vector<Block> blocked;
+  blocked.clear();
+  for (const ArgEntry& e : args) {
+    Row* r = row_of(e.data);
+    if (r == nullptr) continue;
+    r->args = true;
+    if (!e.donated && e.end > e.begin)
+      blocked.push_back({static_cast<size_t>(r - rows.data()), e.begin, e.end});
+  }
+  for (size_t i : taken) {
+    const ArgEntry& e = args[i];
+    if (e.end <= e.begin) continue;   // an empty identity: no bytes
+    if (Row* r = row_of(e.data))
+      blocked.push_back({static_cast<size_t>(r - rows.data()), e.begin, e.end});
+  }
+  for (const mx::array& p : tape.packs)
+    if (Row* r = row_of(p.data_shared_ptr().get())) r->whole = true;
+  // The next call would hand a constant's storage out again.
+  const std::vector<const void*>& constants = tape.program->held_storage();
+  for (Row& r : rows)
+    if (!r.whole && std::binary_search(constants.begin(), constants.end(),
+                                       static_cast<const void*>(r.data)))
+      r.whole = true;
+  auto by_row_begin = [](const Block& a, const Block& b) {
+    return a.row != b.row ? a.row < b.row : a.begin < b.begin;
+  };
+  if (!std::is_sorted(blocked.begin(), blocked.end(), by_row_begin))
+    std::sort(blocked.begin(), blocked.end(), by_row_begin);
+  // ...merged into disjoint runs per row (one argument passed twice blocks
+  // the same bytes twice; a conservative span may reach into a neighbour's),
+  // which is what the greedy pass's neighbour questions rely on.
+  {
+    size_t w = 0;
+    for (size_t k = 0; k < blocked.size(); k++) {
+      if (w > 0 && blocked[w - 1].row == blocked[k].row &&
+          blocked[k].begin < blocked[w - 1].end) {
+        blocked[w - 1].end = std::max(blocked[w - 1].end, blocked[k].end);
+        continue;
+      }
+      blocked[w++] = blocked[k];
+    }
+    blocked.resize(w);
+  }
+
+  // Which outputs keep their storage, row by row.
+  //
+  // A row with no overlap at all -- no output's bytes on another's, none on
+  // blocked bytes -- keeps every output: one merged sweep in offset order.
+  // Otherwise the outputs go largest first (the first of equals), each kept
+  // unless its bytes overlap blocked bytes or an output kept before it.
+  // Largest first copies the least wherever one output spans the others:
+  // `(y[-1], y)` copies the row, not y -- first-come copied y and left the
+  // row holding y's whole allocation, twice the time and the memory of the
+  // run that produced it (logs/jax0120/viewalias/review1-regression/
+  // order_cost.log) -- and a donated `(t[0], t.reshape(-1))` keeps the
+  // reshape on the donated buffer.  (Not the least copy for every tangle of
+  // partial overlaps -- that is weighted interval scheduling -- but those are
+  // a slice pattern's corner, and any choice here is correct.)  The kept and
+  // blocked spans are disjoint, so in offset order their ends rise with their
+  // begins, and a span overlaps one of them exactly when it overlaps its
+  // nearest marked neighbour on either side.
+  struct Place {
+    int64_t begin, end;
+    size_t span;   // its index in `spans`, or kBlocked
+  };
+  constexpr size_t kBlocked = static_cast<size_t>(-1);
+  static thread_local std::vector<Place> places;
+  static thread_local std::vector<size_t> by_size;   // positions in `places`
+  static thread_local MarkSet marks;
+  int64_t bytes = 0;
+  int64_t internal = 0;
+  auto copy_out = [&](size_t j) {
+    copy->push_back(j);
+    bytes += static_cast<int64_t>(outs[j].nbytes());
+    g_stats.dealias_copies++;
+  };
+  size_t blk = 0;
+  for (size_t r = 0; r < rows.size(); r++) {
+    const Row& row = rows[r];
+    while (blk < blocked.size() && blocked[blk].row < r) blk++;
+    size_t blk_end = blk;
+    while (blk_end < blocked.size() && blocked[blk_end].row == r) blk_end++;
+    if (row.whole) {
+      for (size_t k = row.first; k < row.last; k++) copy_out(spans[k].j);
+      continue;
+    }
+    // The sweep: an output overlaps what came before it in offset order when
+    // it begins before the furthest end so far (outputs' or blocked); blocked
+    // bytes only count against outputs.
+    bool overlap = false;
+    {
+      int64_t out_reach = INT64_MIN, blk_reach = INT64_MIN;
+      size_t k = row.first, b = blk;
+      while (!overlap && (k < row.last || b < blk_end)) {
+        if (b == blk_end ||
+            (k < row.last && spans[k].begin <= blocked[b].begin)) {
+          if (spans[k].begin < std::max(out_reach, blk_reach)) overlap = true;
+          out_reach = std::max(out_reach, spans[k].end);
+          k++;
+        } else {
+          if (blocked[b].begin < out_reach) overlap = true;
+          blk_reach = std::max(blk_reach, blocked[b].end);
+          b++;
+        }
+      }
+    }
+    if (!overlap) {
+      // Alone on storage nothing jax can reach: the sole-holder test failed
+      // for a reason outside this table (an encoder's temporary, another
+      // stream's pin).
+      if (!row.args && row.last - row.first == 1) internal++;
+      continue;
+    }
+    // The greedy pass, on this row's outputs and blocked runs merged in
+    // offset order (blocked first on ties: they are marked from the start),
+    // one connected stretch of overlapping bytes at a time -- a stretch of
+    // one output overlaps nothing and keeps its storage, so the pass costs
+    // what the overlaps cost (`(*pieces, a view of one piece)` decides a
+    // stretch of two), not what the row's other pieces would.
+    places.clear();
+    {
+      size_t k = row.first, b = blk;
+      while (k < row.last || b < blk_end) {
+        if (b < blk_end &&
+            (k == row.last || blocked[b].begin <= spans[k].begin)) {
+          places.push_back({blocked[b].begin, blocked[b].end, kBlocked});
+          b++;
+        } else {
+          places.push_back({spans[k].begin, spans[k].end, k});
+          k++;
+        }
+      }
+    }
+    for (size_t c0 = 0; c0 < places.size();) {
+      int64_t reach = places[c0].end;
+      size_t c1 = c0 + 1;
+      while (c1 < places.size() && places[c1].begin < reach) {
+        reach = std::max(reach, places[c1].end);
+        c1++;
+      }
+      if (c1 - c0 > 1) {
+        marks.reset(c1 - c0);
+        by_size.clear();
+        for (size_t p = c0; p < c1; p++) {
+          if (places[p].span == kBlocked)
+            marks.mark(p - c0);
+          else
+            by_size.push_back(p);
+        }
+        std::sort(by_size.begin(), by_size.end(), [&](size_t a, size_t b) {
+          const int64_t na = places[a].end - places[a].begin;
+          const int64_t nb = places[b].end - places[b].begin;
+          if (na != nb) return na > nb;
+          return spans[places[a].span].j < spans[places[b].span].j;
+        });
+        for (size_t p : by_size) {
+          const Place& s = places[p];
+          const int64_t lo = marks.before(p - c0), hi = marks.after(p - c0);
+          const bool hit =
+              (lo >= 0 && places[c0 + static_cast<size_t>(lo)].end > s.begin) ||
+              (hi >= 0 && places[c0 + static_cast<size_t>(hi)].begin < s.end);
+          if (hit)
+            copy_out(spans[s.span].j);
+          else
+            marks.mark(p - c0);
+        }
+      }
+      c0 = c1;
+    }
+  }
+  std::sort(copy->begin(), copy->end());
+  g_stats.dealias_internal += internal;
+  return bytes;
+}
+
+// The copies `DealiasOutputs` asked for, made: each output at `which` gets
+// storage of its own holding the same bits.
+//
+// A small one is a HOST copy.  The storage is unified memory, the source is
+// settled (RunOnce's eval waited for it) and dense (its materialization pass
+// made every output row-contiguous over exactly its own elements), so a
+// fresh buffer from MLX's allocator filled by `memcpy` is that output, byte
+// for byte -- every dtype, NaN payloads, -0, the wide storage of an emulated
+// grid -- without a second trip through the stream.  That trip is what a
+// device copy costs here: ~150 us of eval round trip on this machine, as
+// much as a whole small execute (measured with device copies only: decode-
+// shaped q/k/v projections returned as outputs 172 -> 336 us, jit(reshape)
+// of 4 MB 29 -> 177 us), against ~13 us per MB of memcpy (70-80 GB/s; the
+// same reshape 29 -> 86 us, the projections back at 171).  A buffer MLX's
+// allocator hands out is idle: it reaches the cache only when its last
+// holder -- the pins of the command buffers that used it included -- is gone.
+//
+// The outputs are taken in order, each on the host while the host total
+// stays within `kHostCopyBytes` and on the device otherwise (so a small one
+// after a large one can still be a host copy).  The device copies run in ONE
+// eval: `fresh_copy` (runtime/dtypes.cc: a select over unsigned-integer
+// views, bit-exact for every dtype, whose two operands are one array so it
+// can never donate either), where the GPU's bandwidth wins (256 MB: ~3.8 ms
+// of memcpy against ~1.3 ms on the device).
+//
+// ...except a source at a byte offset that is not a multiple of its element
+// size -- a bitcast view of a byte slice at an odd offset,
+// `bitcast_convert_type(t[1:n+1].reshape(-1, 4), uint32)` -- which is a host
+// copy at ANY size, and outside the host total.  MLX's View shares a buffer
+// at any byte offset, and a Metal kernel binds such an array at the
+// aligned-down address: `fresh_copy` of it read the wrong bytes (12 MB of
+// them: logs/jax0120/viewalias/review3-semantics/r3mis2-*.out), where
+// `memcpy` reads the array's own.  (Keeping such a view as an output is the
+// vendored MLX's View to fix, not this copy's.)
+//
+// Whatever MLX throws -- Metal's live-buffer cap, an allocation it cannot
+// make -- propagates to RunOnce's catch, which maps it.  Outside
+// `run_recovering`'s ladder on purpose: its rungs would buy nothing here.
+// Its rerun frees what a FAILED attempt held, and these copies hold nothing
+// but their own results (dropped with the error); its cache clear is what
+// MLX's malloc already did before it threw at the cap (allocator.cpp: at
+// `resource_limit_` it releases the cached buffers first); and its
+// `gc_collect` has no hook in this plugin (`g_gc_hook` is set by no one: jax
+// frees its arrays by reference count).  A retry would meet the same count.
+constexpr int64_t kHostCopyBytes = int64_t{8} << 20;
+
+void CopyApart(std::vector<mx::array>& outs, const std::vector<size_t>& which) {
+  int64_t host = 0;
+  std::vector<mx::array> device;
+  for (size_t j : which) {
+    const mx::array src = outs[j];
+    const int64_t n = static_cast<int64_t>(src.nbytes());
+    const bool misaligned =
+        src.offset() % static_cast<int64_t>(src.itemsize()) != 0;
+    if (misaligned || host + n <= kHostCopyBytes) {
+      if (!misaligned) host += n;
+      mx::allocator::Buffer buf = mx::allocator::malloc(static_cast<size_t>(n));
+      if (buf.ptr() == nullptr)
+        throw std::runtime_error(absl::StrCat(
+            "[malloc] Unable to allocate ", n, " bytes for an output copy"));
+      mx::array dst(buf, src.shape(), src.dtype());
+      std::memcpy(dst.data<char>(), src.data<char>(), static_cast<size_t>(n));
+      outs[j] = std::move(dst);
+    } else {
+      outs[j] = fresh_copy(src);
+      device.push_back(outs[j]);
+    }
+  }
+  if (!device.empty()) mx::eval(device);
 }
 
 }  // namespace
@@ -369,6 +921,24 @@ MetalLoadedExecutable::RunOnce(
 
   std::vector<mx::array> inputs;
   inputs.reserve(argument_handles.size());
+  // ...and what each argument was when the run took it (`ArgEntry`).
+  EntryRecord entry(argument_handles.size());
+  // The donated arguments are this run's once taken (MetalBuffer
+  // `donation_in_flight`): deleted after a run that succeeds (which disarms
+  // this), the caller's again after one that fails or is refused -- which is
+  // what this puts back, for every argument taken so far.
+  struct DonationsInFlight {
+    absl::Span<xla::PjRtBuffer* const> handles;
+    const std::vector<ArgEntry>& entries;
+    bool any = false;
+    ~DonationsInFlight() {
+      if (!any) return;
+      for (size_t i = 0; i < entries.size(); i++)
+        if (entries[i].donated)
+          static_cast<const MetalBuffer*>(handles[i])
+              ->set_donation_in_flight(false);
+    }
+  } in_flight{argument_handles, entry.list()};
   for (size_t i = 0; i < argument_handles.size(); i++) {
     xla::PjRtBuffer* handle = argument_handles[i];
     if (handle == nullptr || handle->client() != client_) {
@@ -381,6 +951,13 @@ MetalLoadedExecutable::RunOnce(
     if (!buffer->array().has_value()) {
       return absl::FailedPreconditionError(absl::StrFormat(
           "metaljax-native: argument %d has been deleted", i));
+    }
+    // A laid-out buffer whose physical bytes a pointer reader holds reads
+    // its value back from them (MetalBuffer `physical_out`: a raw write must
+    // reach the program, as on XLA:CPU).  One flag load on every other one.
+    if (buffer->physical_out()) {
+      absl::StatusOr<mx::array> logical = buffer->Logical();
+      if (!logical.ok()) return logical.status();
     }
     const mx::array& a = *buffer->array();
     const ValueSpec& spec = lowered_->parameters[i];
@@ -433,6 +1010,22 @@ MetalLoadedExecutable::RunOnce(
     RETURN_IF_ERROR(xla::TestBufferDonationClashes(
         handle, donation_clashes, must_donate, static_cast<int>(i),
         /*replica=*/0, /*partition=*/0));
+    // ...and across calls: a buffer another execute is donating right now
+    // (paused in a host callback, it yielded the lock) is that run's.
+    // Donating it here too put both runs' outputs on its bytes
+    // (logs/jax0120/viewalias/r4/dbldon-*.out); XLA:CPU deleted it at the
+    // first call.
+    if (must_donate && buffer->donation_in_flight()) {
+      return absl::FailedPreconditionError(absl::StrFormat(
+          "metaljax-native: argument %d is donated to an execute that is "
+          "still running",
+          i));
+    }
+    entry.list().push_back(EntryOf(a, must_donate));
+    if (must_donate) {
+      buffer->set_donation_in_flight(true);
+      in_flight.any = true;
+    }
     if (int1_as_pred) {
       // The one MLX work in this loop, and it is outside the run's own
       // exception mapping below: a refusal here (the governor's, or Metal's
@@ -533,6 +1126,32 @@ MetalLoadedExecutable::RunOnce(
       }
     }
     if (refreshed) mx::eval(outs);
+    // ...and OWNED: no output's bytes overlap a live argument's (live when
+    // the run took it: `entry`), a pack's, a constant's the executable holds
+    // or another output's, and a donated argument's bytes back one output
+    // each (`DealiasOutputs`).  After the
+    // materialization above, so what is compared is the storage jax will be
+    // handed.  The copies are real allocations of known size, so the
+    // governor admits them before they are made (the no-panic contract), like
+    // the copies MetalBuffer makes; what MLX throws making them (Metal's
+    // live-buffer cap) is caught below like any failure of the run.
+    //
+    // A refusal here comes AFTER the run -- after its host callbacks and
+    // ordered effects (an io_callback's write, a print) -- and a caller that
+    // retries runs them again; XLA:CPU allocates its results before it
+    // executes, so its OOM never follows an effect.  Accepted: the
+    // materialization eval above allocates after the run as well, the copy
+    // is only refused at the governor's hard line, and admitting it there
+    // unchecked would trade the no-panic contract for the ordering.
+    {
+      std::vector<size_t> copy;
+      const int64_t bytes = DealiasOutputs(outs, entry.list(), *tape, &copy);
+      if (!copy.empty()) {
+        if (std::optional<std::string> refused = governed_copy(
+                bytes, MemWhere::kExecute, [&] { CopyApart(outs, copy); }))
+          return absl::ResourceExhaustedError(*refused);
+      }
+    }
     if (kTiming) t_contig = timing_now_ns();
     // METALJAX_VERIFY_COMPILE=1: run the tape a SECOND time op by op and
     // compare.  The compiled path is the only place this plugin can be right
@@ -586,6 +1205,18 @@ MetalLoadedExecutable::RunOnce(
     // `XlaRuntimeError: RESOURCE_EXHAUSTED: ...`), and the message names what
     // was needed, what was there and which variable moves the line.
     if (is_oom(e)) return absl::ResourceExhaustedError(e.what());
+    // ...and so are MLX's own allocation failures when they survive the
+    // runtime's clear-and-retry (program.cc `run_recovering`): Metal's
+    // live-buffer limit (`is_resource_limit`) and an allocation the
+    // allocator refused ("[malloc] Unable to allocate", a buffer over the
+    // device's maximum).  The machine saying no, not a bug -- MetalBuffer's
+    // `Attempted` maps the same three.  Never a host callback's failure,
+    // whose text is the user's (program.h `is_host_callback_error`).
+    if (!is_host_callback_error(e) &&
+        (is_resource_limit(e) ||
+         std::string(e.what()).find("malloc]") != std::string::npos))
+      return absl::ResourceExhaustedError(
+          absl::StrCat("metaljax-native: ", name_, " failed: ", e.what()));
     return absl::InternalError(
         absl::StrCat("metaljax-native: ", name_, " failed: ", e.what()));
   }
@@ -633,19 +1264,21 @@ MetalLoadedExecutable::RunOnce(
 
   // The donation contract (P13), collected only after a run that succeeded:
   // an argument the module declares donated is the caller's to hand over, and
-  // XLA's rule is that they may not touch it again.  This engine never writes
-  // into an input -- the aliasing an output would need is exactly what
-  // `Lowering::Run`'s copy rule refuses -- so the buffer is simply released,
-  // which is the whole of what jax observes (a reuse raises, and the memory
-  // goes back to MLX's pool one execute earlier than the caller's own
-  // reference would have freed it).  `non_donatable_input_indices` is the
-  // caller taking the promise back for one call, and it wins.
-  for (int i : tape->donated_parameters) {
-    if (options.non_donatable_input_indices.contains(i)) continue;
-    if (static_cast<size_t>(i) < argument_handles.size() &&
-        argument_handles[i] != nullptr)
+  // XLA's rule is that they may not touch it again.  Its storage may now back
+  // ONE output, zero-copy (a donated identity, or a view or a reduce fold of
+  // it: `DealiasOutputs`; a computed output never lands on it, since the
+  // buffer holds its array through the run), and the buffer itself
+  // is released -- deleted here, so a reuse raises, and storage no output
+  // kept goes back to MLX's pool one execute earlier than the caller's own
+  // reference would have freed it.  A run that fails leaves it the caller's.
+  // `non_donatable_input_indices` is the caller taking the promise back for
+  // one call, and it wins: the arguments the entry record took as donated
+  // are the module's donated parameters this call did not take back.
+  const std::vector<ArgEntry>& took = entry.list();
+  for (size_t i = 0; i < took.size(); i++)
+    if (took[i].donated && argument_handles[i] != nullptr)
       argument_handles[i]->Delete();
-  }
+  in_flight.any = false;   // Delete cleared each flag with its buffer
   if (kTiming) {
     const int64_t t_end = timing_now_ns();
     std::fprintf(

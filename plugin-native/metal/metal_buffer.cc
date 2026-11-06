@@ -84,12 +84,27 @@ absl::Status Evaluated(mx::array& a, const char* what) {
 
 }  // namespace
 
-absl::StatusOr<mx::array> MetalBuffer::Settled() const {
+absl::StatusOr<mx::array> MetalBuffer::Settled(bool for_execute) const {
   if (deleted_ || !array_.has_value()) {
     return absl::FailedPreconditionError("metaljax: buffer has been deleted.");
   }
   BindThread();
   SubmissionGuard submission = SubmissionLock();
+  // A laid-out buffer whose physical bytes a pointer reader holds: those
+  // bytes are the value (a raw write lands there, and XLA:CPU's reads see
+  // it), so the logical array is re-derived from them on every read -- the
+  // one cost of this path, paid only by a buffer whose address was handed
+  // out (`physical_out`).  Kept as `array_`, so an execute reads the latest.
+  // A new array each time, so an executable that packs this buffer as a
+  // weight sees a new id on every call and repacks (metal_executable.cc
+  // `Tape`; past its repack limit it drops the packs): right, since
+  // the bytes may have changed, and confined to a laid-out weight whose
+  // pointer was handed out.
+  if (physical_out_ && physical_.has_value()) {
+    ASSIGN_OR_RETURN(mx::array logical, Unlaid(*physical_, for_execute));
+    array_ = logical;
+    return logical;
+  }
   // Settle the array ITSELF and build a `contiguous` only for a layout that
   // needs gathering.  Wrapping every result in a fresh `contiguous` node and
   // evaluating THAT costs a full round trip through the stream -- 20us,
@@ -155,8 +170,41 @@ absl::StatusOr<mx::array> MetalBuffer::Relaid(
   // once it is resident (program.h `governed_copy`).
   absl::Status made;
   if (std::optional<std::string> refused = governed_copy(
-          static_cast<int64_t>(logical.nbytes()), MemWhere::kIngest,
+          static_cast<int64_t>(logical.nbytes()), MemWhere::kCopy,
           [&] { made = Evaluated(t, "relaying a buffer out"); }))
+    return absl::ResourceExhaustedError(*refused);
+  RETURN_IF_ERROR(made);
+  return t;
+}
+
+absl::StatusOr<mx::array> MetalBuffer::Unlaid(const mx::array& physical,
+                                              bool for_execute) const {
+  // `Relaid` transposed by `perm` (physical dim k holds logical dim
+  // perm[k] = minor_to_major[rank-1-k]); its inverse puts every logical dim
+  // back in place, and `contiguous` makes that dense row-major again -- a
+  // pure re-layout, so bits move unchanged.  It short-circuits (shares the
+  // physical storage) exactly when `Relaid`'s did: only unit dims moved.
+  const absl::Span<const int64_t> m2m = shape_.layout().minor_to_major();
+  const size_t rank = m2m.size();
+  if (rank != physical.shape().size()) {
+    return absl::InternalError(absl::StrFormat(
+        "metaljax: a rank-%d layout over a rank-%d physical copy", rank,
+        physical.shape().size()));
+  }
+  std::vector<int> inv(rank);
+  for (size_t k = 0; k < rank; k++)
+    inv[static_cast<size_t>(m2m[rank - 1 - k])] = static_cast<int>(k);
+  BindThread();
+  SubmissionGuard submission = SubmissionLock();
+  mx::array t = mx::contiguous(mx::transpose(physical, inv));
+  absl::Status made;
+  // An execute's re-derivation is the execute's (never paced: RunOnce holds
+  // the submission lock, and an execute is not slowed under pressure, only
+  // refused at the hard line); a host read's or a copy's is a buffer copy.
+  if (std::optional<std::string> refused = governed_copy(
+          static_cast<int64_t>(physical.nbytes()),
+          for_execute ? MemWhere::kExecute : MemWhere::kCopy,
+          [&] { made = Evaluated(t, "reading a laid-out buffer back"); }))
     return absl::ResourceExhaustedError(*refused);
   RETURN_IF_ERROR(made);
   return t;
@@ -164,6 +212,14 @@ absl::StatusOr<mx::array> MetalBuffer::Relaid(
 
 absl::StatusOr<mx::array> MetalBuffer::Physical() const {
   if (HasRowMajorLayout()) return Settled();
+  {
+    // The kept copy once there is one: it is the buffer's physical bytes,
+    // and re-deriving the logical value first (`Settled`, once it has been
+    // handed out) would be a copy for nothing.
+    BindThread();
+    SubmissionGuard submission = SubmissionLock();
+    if (physical_.has_value() && !deleted_) return *physical_;
+  }
   ASSIGN_OR_RETURN(mx::array logical, Settled());   // also the deleted check
   BindThread();
   SubmissionGuard submission = SubmissionLock();
@@ -178,16 +234,16 @@ absl::StatusOr<mx::array> MetalBuffer::Physical() const {
 absl::StatusOr<mx::array> MetalBuffer::InOrder(
     absl::Span<const int64_t> minor_to_major) const {
   if (IsRowMajor(minor_to_major)) return Settled();
-  ASSIGN_OR_RETURN(mx::array logical, Settled());   // also the deleted check
   {
     // The kept physical copy, when a raw reader already made one.
     BindThread();
     SubmissionGuard submission = SubmissionLock();
-    if (physical_.has_value() && !HasRowMajorLayout() &&
+    if (physical_.has_value() && !deleted_ && !HasRowMajorLayout() &&
         minor_to_major ==
             absl::MakeConstSpan(shape_.layout().minor_to_major()))
       return *physical_;
   }
+  ASSIGN_OR_RETURN(mx::array logical, Settled());   // also the deleted check
   // Otherwise a TRANSIENT relayout, freed when the caller is done with it: a
   // host read (np.asarray of a laid-out array) must not leave a second copy
   // of the value resident for the buffer's whole life -- only the raw-pointer
@@ -395,6 +451,8 @@ xla::Future<> MetalBuffer::CopyRawToHost(void* dst, int64_t offset,
 void MetalBuffer::Delete() {
   array_.reset();
   physical_.reset();
+  physical_out_ = false;
+  donating_ = false;
   deleted_ = true;
 }
 
@@ -411,10 +469,20 @@ namespace {
 // A hold on the array's unified-memory storage.  Keeping the mx::array by
 // value is the hold: MLX frees a buffer when the last handle on it dies, so
 // while this object lives the pointer stays valid.
+//
+// An EMPTY array has no storage to point at (MLX may back it with nothing at
+// all), and it used to report null -- every empty buffer one address, where
+// XLA:CPU gives each its own (distinct, non-null: logs/jax0120/noalias/
+// empty.log), and jax reads `unsafe_buffer_pointer` as a buffer's identity.
+// So it reports `empty_address` instead: the owning MetalBuffer's own
+// address, which is distinct for every live buffer, stable for the buffer's
+// life, and costs nothing -- no allocation, no Metal buffer (the ~499k
+// live-buffer cap).  Zero bytes are ever addressed through it.
 class MetalExternalReference final : public xla::PjRtBuffer::ExternalReference {
  public:
-  explicit MetalExternalReference(mx::array array) : array_(std::move(array)) {
-    data_ptr_ = array_.size() == 0 ? nullptr
+  MetalExternalReference(mx::array array, const void* empty_address)
+      : array_(std::move(array)) {
+    data_ptr_ = array_.size() == 0 ? const_cast<void*>(empty_address)
                                    : static_cast<void*>(array_.data<char>());
   }
   ~MetalExternalReference() override = default;
@@ -435,7 +503,16 @@ MetalBuffer::AcquireExternalReference() {
   // kept relayout, one per buffer, alive as long as the buffer (the pointer
   // must stay valid and stable after this call returns).
   ASSIGN_OR_RETURN(mx::array settled, Physical());
-  return std::make_unique<MetalExternalReference>(std::move(settled));
+  // ...and from now on those bytes are the value: a raw writer writes there,
+  // and on XLA:CPU every later read sees what it wrote.  So a laid-out
+  // buffer's later reads re-derive the logical array from them (`Settled`).
+  // A row-major buffer needs nothing: its pointer is the logical storage.
+  if (!HasRowMajorLayout()) {
+    BindThread();
+    SubmissionGuard submission = SubmissionLock();
+    physical_out_ = true;
+  }
+  return std::make_unique<MetalExternalReference>(std::move(settled), this);
 }
 
 absl::StatusOr<std::unique_ptr<xla::PjRtBuffer::ExternalReference>>
@@ -510,7 +587,7 @@ absl::StatusOr<std::unique_ptr<xla::PjRtBuffer>> MetalBuffer::CopyToMemorySpace(
     // an exception crossing the C API.
     absl::Status made;
     if (std::optional<std::string> refused = governed_copy(
-            static_cast<int64_t>(settled.nbytes()), MemWhere::kIngest, [&] {
+            static_cast<int64_t>(settled.nbytes()), MemWhere::kCopy, [&] {
               made = Attempted("copying a buffer", [&] {
                 fresh = fresh_copy(settled);
                 fresh->eval();

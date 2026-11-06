@@ -577,6 +577,7 @@ std::string where_name(MemWhere where) {
     case MemWhere::kIngest: return "transfer";
     case MemWhere::kFlush: return "flush";
     case MemWhere::kExecute: return "execute";
+    case MemWhere::kCopy: return "buffer copy";
   }
   return "?";
 }
@@ -1015,14 +1016,17 @@ void admit_checked(int64_t want, MemWhere where, bool force) {
     //     machine back gigabytes),
     //   * MLX's pool only when genuinely squeezed -- dumping it is P25's
     //     70 ms-a-clear regression if it happens on a steady-state row,
-    //   * the pace only on a TRANSFER, i.e. only a load can be slowed.
+    //   * the pace only on a TRANSFER or a buffer copy, i.e. only a load
+    //     (or a loop of device_put copies, which moves as many bytes, or a
+    //     host read re-deriving a laid-out buffer) can be slowed -- never an
+    //     execute, whose own re-derivations admit as kExecute.
     sweep_page_cache(g_gov.sweep_min);
     if (being_squeezed(s)) reclaim("squeeze");
     s = governor_sample(/*force=*/true);
     if (!under_pressure(s, want)) return;
     g_stats.mem_degrades++;
     meter("pressure", s, want);
-    if (where == MemWhere::kIngest) pace(want);
+    if (where == MemWhere::kIngest || where == MemWhere::kCopy) pace(want);
     return;
   }
 

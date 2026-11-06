@@ -15,16 +15,24 @@ namespace metaljax {
 
 namespace mx = mlx::core;
 
+namespace {
+thread_local int t_bound_stream = -1;
+}  // namespace
+
 void BindThread() {
   // The initializer of a function-local thread_local runs once per thread, on
   // the thread's first arrival -- which is exactly the "bind once" the Python
   // engine gets from its threading.local flag.
   static thread_local const bool bound = [] {
-    mx::set_default_stream(mx::new_thread_unsafe_stream(mx::default_device()));
+    mx::Stream s = mx::new_thread_unsafe_stream(mx::default_device());
+    mx::set_default_stream(s);
+    t_bound_stream = s.index;
     return true;
   }();
   (void)bound;
 }
+
+int BoundStreamIndex() { return t_bound_stream; }
 
 void SubmissionMutex::lock() {
   const std::thread::id me = std::this_thread::get_id();

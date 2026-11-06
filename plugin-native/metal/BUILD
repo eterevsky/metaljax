@@ -369,9 +369,13 @@ cc_test(
         "//runtime",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
+        "@llvm-project//mlir:IR",
         "@mlx",
         "@xla//xla:literal",
         "@xla//xla:shape_util",
+        "@xla//xla/pjrt:maybe_owning_mlir_module",
+        "@xla//xla/pjrt:mlir_to_hlo",
         "@xla//xla/pjrt:pjrt_client",
+        "@xla//xla/pjrt:pjrt_executable",
     ],
 )

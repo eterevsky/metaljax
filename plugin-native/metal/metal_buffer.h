@@ -77,8 +77,38 @@ class MetalBuffer final : public xla::PjRtBuffer {
   xla::Future<> GetReadyFuture() override;
 
   // The device array, for an executable assembling a replay's inputs.  Empty
-  // once the buffer has been deleted.
+  // once the buffer has been deleted.  For a buffer whose physical bytes were
+  // handed to a pointer reader (`physical_out`) call `Logical` first: it
+  // re-derives this from those bytes.
   const std::optional<mlx::core::array>& array() const { return array_; }
+
+  // True once `unsafe_buffer_pointer` (AcquireExternalReference) has handed
+  // out the kept PHYSICAL copy of a non-row-major buffer.  Its bytes are the
+  // buffer's value from then on -- a raw-pointer writer writes there, and
+  // XLA:CPU's later reads see the write -- so every read of the logical
+  // value re-derives it from them (`Settled`).  Never set on a row-major
+  // buffer, whose pointer IS the logical array's storage.
+  bool physical_out() const { return physical_out_; }
+
+  // An execute that DONATES this buffer is running (metal_executable.cc
+  // RunOnce): set at its entry, until it deletes the buffer -- or fails, and
+  // the buffer is the caller's again.  XLA hands a donated buffer over at the
+  // CALL (XLA:CPU has deleted it by then: "Array has been deleted"), but this
+  // plugin deletes it only after the run, and a run paused in a host callback
+  // has yielded the submission lock: a second execute donating the same
+  // buffer meanwhile would put both runs' outputs on its bytes.  So that
+  // second donation is refused.  Set and read under the submission lock.
+  bool donation_in_flight() const { return donating_; }
+  void set_donation_in_flight(bool on) const { donating_ = on; }
+
+  // The logical value (dense row-major), settled -- and, once
+  // `physical_out`, re-derived from the physical bytes and kept as `array()`.
+  // For an EXECUTE (RunOnce): the re-derivation is admitted as part of the
+  // execute, never paced, where a host read's or a copy's (`Settled`) is a
+  // buffer copy, paced under memory pressure like a transfer.
+  absl::StatusOr<mlx::core::array> Logical() const {
+    return Settled(/*for_execute=*/true);
+  }
 
   // Unified memory is host-visible, but the buffer is device-resident from
   // PJRT's point of view: reporting true would let jax bypass transfers and
@@ -94,7 +124,8 @@ class MetalBuffer final : public xla::PjRtBuffer {
   // This is the LOGICAL value, dense row-major, whatever layout the buffer
   // reports: it is what an execute reads (`array()`), and every buffer this
   // plugin hands out keeps that invariant (metal_executable.cc RunOnce).
-  absl::StatusOr<mlx::core::array> Settled() const;
+  // `for_execute` names who admits a re-derivation (`Logical`).
+  absl::StatusOr<mlx::core::array> Settled(bool for_execute = false) const;
 
   // True when the buffer's layout (`shape_`) is the dense row-major order
   // MLX stores everything in -- every buffer but one a caller asked to be laid
@@ -124,6 +155,12 @@ class MetalBuffer final : public xla::PjRtBuffer {
       const mlx::core::array& logical,
       absl::Span<const int64_t> minor_to_major) const;
 
+  // ...and back: the kept physical copy (in the buffer's own layout) as the
+  // dense row-major logical value.  Governor-gated like `Relaid` -- as a
+  // buffer copy, or as part of an execute (`for_execute`).
+  absl::StatusOr<mlx::core::array> Unlaid(const mlx::core::array& physical,
+                                          bool for_execute) const;
+
   // `dst_size` bytes of the dense array `c` from `src_offset` on.  Wire
   // format, so a widened dtype (f64/c128) is not readable this way.
   static absl::StatusOr<size_t> CopyOut(const mlx::core::array& c, void* dst,
@@ -136,12 +173,18 @@ class MetalBuffer final : public xla::PjRtBuffer {
   // `layout()`): dense row-major unless the caller asked for another order.
   xla::Shape shape_;
   // Mutable because `Settled` may replace a VIEW with the dense array it
-  // gathered: the buffer's value never changes, only which storage holds it,
-  // and every path that reaches it holds the submission lock.
+  // gathered -- the value unchanged, only which storage holds it -- and,
+  // once `physical_out_`, with the value re-derived from the physical bytes,
+  // which a raw-pointer writer may have CHANGED.  Every path that reaches it
+  // holds the submission lock.
   mutable std::optional<mlx::core::array> array_;
   // The physical-order copy `Physical` keeps for a non-row-major layout.
   // Empty until someone asks for bytes in that order; same lock.
   mutable std::optional<mlx::core::array> physical_;
+  // `physical_`'s address has been handed out (`physical_out`).  Same lock.
+  mutable bool physical_out_ = false;
+  // `donation_in_flight`.  Same lock (Delete clears it unlocked, as array_).
+  mutable bool donating_ = false;
   bool deleted_ = false;
 };
 

@@ -392,6 +392,19 @@ struct Stats {
   // the timing report is on.
   int64_t flush_eval_ns = 0;    // inside eager-flush evals/submits
   int64_t loop_eval_ns = 0;     // inside loop sync evals
+  // XLA's no-alias contract on the STORAGE (metal_executable.cc
+  // `DealiasOutputs`): executes whose outputs had to be looked up in the
+  // holder table (an output's allocation had another holder), the outputs
+  // copied because their bytes overlapped a live argument's, or those of an
+  // output kept on the same allocation (a donated identity, or a larger
+  // output -- the first among equals), or because a pack or a held constant
+  // is on their allocation -- and the held outputs alone on an allocation
+  // nothing jax can reach holds (an encoder's temporary, another stream's
+  // pin), which keep it.  Disjoint pieces of one allocation keep it too
+  // (next to a live sibling as well), and count in neither.
+  int64_t dealias_checks = 0;
+  int64_t dealias_copies = 0;
+  int64_t dealias_internal = 0;
 };
 
 extern Stats g_stats;
@@ -596,7 +609,12 @@ struct MemGovernor {
 
 extern MemGovernor g_gov;
 
-enum class MemWhere { kIngest, kFlush, kExecute };
+// Where a governor admit comes from, which is also what its refusal names
+// ("metaljax out of memory at <where>").  kCopy is a buffer copy outside any
+// execute (MetalBuffer: CopyToMemorySpace -- device_put(may_alias=False), the
+// memory-kind moves -- and a layout's relayout): bulk bytes like a transfer's,
+// and paced like one under pressure, but not a transfer from the host.
+enum class MemWhere { kIngest, kFlush, kExecute, kCopy };
 
 void configure_governor(bool on, int64_t budget_bytes, int64_t sys_bytes,
                         int64_t free_floor_bytes, int64_t stall_ms,
@@ -1118,6 +1136,21 @@ class Program {
   // walk (metal_executable.cc), which must not run callbacks twice.
   bool has_host() const;
 
+  // The storage this program HOLDS for its whole life: every kConstant
+  // payload's buffer, here and in every region, as the `array::Data` it lives
+  // in (sorted, distinct).  An output on one of them would be handed out
+  // again by the next call -- two live jax arrays on one buffer, XLA's
+  // no-alias contract broken -- which is what the executable's output check
+  // compares against (metal_executable.cc `DealiasOutputs`): the static copy
+  // rule (`set_outputs`' copies) knows a constant only through the ops it
+  // calls views, and a handler that hands its operand straight back (a zero
+  // pad, a reverse of unit axes, an exact reduce_precision) is not one.
+  // Built once, on first use: payloads are settled leaves from lowering on
+  // (metal_lowering.cc `Finish`), so their storage never moves, and the
+  // Program keeps every one of them alive -- no address here is recycled
+  // while it lives.
+  const std::vector<const void*>& held_storage() const;
+
   // The op-by-op walk. `in_trace` is threaded rather than stored: the same
   // Program is walked both ways (a counted loop unrolls its body into an
   // enclosing trace and replays it eagerly on the next call), and a stored
@@ -1252,6 +1285,9 @@ class Program {
   // three rules read. See FlushState.
   FlushState flush_;
   mutable int reads_host_ = -1;   // lazily derived, never un-derived
+  mutable std::once_flag held_once_;            // held_storage, once
+  mutable std::vector<const void*> held_;
+  void collect_held(std::vector<const void*>& out) const;
   int64_t max_repeat_ = 1;
   std::vector<int> anchors_;
   std::map<int, Compiled> compiled_;

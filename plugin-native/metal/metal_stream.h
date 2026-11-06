@@ -34,6 +34,14 @@ namespace metaljax {
 // out, and execute.
 void BindThread();
 
+// The index of the MLX stream `BindThread` gave this thread (-1 before it
+// has run here).  What an execute compares the in-flight pins on its outputs
+// with (`array::is_donatable(/*through_stream_pins=*/true)` sees through the
+// pins of the stream it is told about, and only those): the stream every
+// graph this thread evaluates was built on.  A thread-local load, where
+// `mx::default_stream(...)` is a lookup in MLX's scheduler.
+int BoundStreamIndex();
+
 // Serialize MLX submission across threads.  Per-thread streams make graphs
 // EVALUABLE from any thread, but MLX 0.32 routes every stream through one
 // process-wide command-encoder map, and eight genuinely concurrent evals

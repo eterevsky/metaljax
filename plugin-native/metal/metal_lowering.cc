@@ -13242,11 +13242,16 @@ absl::StatusOr<LoweredProgram> Lowering::Run(mlir::func::FuncOp fn) {
     bool all_donated = !args.empty();
     for (int a : args)
       if (!donated_args.contains(a)) { all_donated = false; break; }
-    if (all_donated)
+    if (all_donated) {
+      if (args.size() == 1) {
+        lowered.output_donor.resize(built.outputs.size(), -1);
+        lowered.output_donor[j] = args[0];
+      }
       lowered.donated_output_aliases.emplace_back(static_cast<int>(j),
                                                   std::move(args));
-    else
+    } else {
       copies.push_back(static_cast<int>(j));
+    }
   }
   lowered.num_copies = static_cast<int64_t>(copies.size());
   built.program->set_outputs(built.outputs, copies);

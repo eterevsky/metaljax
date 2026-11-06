@@ -32,13 +32,17 @@
 #include "absl/strings/str_join.h"
 #include "metal/metal_buffer.h"
 #include "metal/metal_client.h"
+#include "mlir/IR/MLIRContext.h"
 #include "mlx/memory.h"
 #include "mlx/mlx.h"
 #include "program.h"   // the memory governor's knobs (runtime/memory.cc)
 #include "xla/layout.h"
 #include "xla/layout_util.h"
 #include "xla/literal.h"
+#include "xla/pjrt/maybe_owning_mlir_module.h"
+#include "xla/pjrt/mlir_to_hlo.h"
 #include "xla/pjrt/pjrt_client.h"
+#include "xla/pjrt/pjrt_executable.h"
 #include "xla/shape_util.h"
 
 namespace {
@@ -121,6 +125,40 @@ std::string Name(const Case& c, const std::vector<int64_t>& m2m) {
 }
 
 absl::Status Await(xla::Future<> f) { return f.Await(); }
+
+// A one-argument StableHLO program, compiled by the client the way the C
+// API's wrapper hands it one (a parsed module).  Null on failure, reported.
+std::unique_ptr<xla::PjRtLoadedExecutable> CompileText(
+    xla::PjRtClient* client, const char* what, const std::string& text) {
+  auto context = std::make_shared<mlir::MLIRContext>();
+  auto module = xla::ParseMlirModuleString(text, *context);
+  if (!module.ok()) {
+    Check(false, absl::StrCat(what, ": parse: ", module.status().ToString()));
+    return nullptr;
+  }
+  auto exe = client->CompileAndLoad(
+      xla::MaybeOwningMlirModule(context, std::move(*module)),
+      xla::CompileOptions());
+  if (!exe.ok()) {
+    Check(false, absl::StrCat(what, ": compile: ", exe.status().ToString()));
+    return nullptr;
+  }
+  return std::move(*exe);
+}
+
+// One execute of `exe` on `arg`: its single result, or the status.
+absl::StatusOr<std::unique_ptr<xla::PjRtBuffer>> RunOne(
+    xla::PjRtLoadedExecutable* exe, xla::PjRtBuffer* arg,
+    xla::PjRtDevice* device) {
+  std::optional<xla::Future<>> done;
+  std::vector<xla::PjRtBuffer*> args = {arg};
+  absl::StatusOr<std::vector<std::unique_ptr<xla::PjRtBuffer>>> outs =
+      exe->ExecuteSharded(args, device, xla::ExecuteOptions(), done,
+                          /*fill_future=*/false);
+  if (!outs.ok()) return outs.status();
+  if (outs->size() != 1) return absl::InternalError("not one result");
+  return std::move((*outs)[0]);
+}
 
 // MLX's live (non-cached) device bytes once `ok` holds or ~3 s have passed:
 // a buffer goes back to MLX's cache when its last reference dies, and the
@@ -435,12 +473,19 @@ int main() {
                       "METALJAX_MEM_BUDGET_MB") != std::string::npos,
               "governor: CopyToMemorySpace under a 1 MB budget: " +
                   copy_refused.status().ToString());
+        // ...and names what it refused: a COPY of a buffer (device_put
+        // may_alias=False, a memory-kind move), not a transfer from the host.
+        Check(!copy_refused.ok() &&
+                  copy_refused.status().message().find(
+                      "out of memory at buffer copy") != std::string::npos,
+              "governor: CopyToMemorySpace's refusal names a buffer copy: " +
+                  copy_refused.status().ToString());
         absl::Status after = Await((*fresh)->ToLiteral(&lit));
         Check(after.ok() && std::memcmp(lit.untyped_data(), phys.data(),
                                         phys.size()) == 0,
               "governor: the buffer reads back once the budget is restored: " +
                   after.ToString());
-        checked += 5;
+        checked += 6;
       }
     }
   }
@@ -534,6 +579,14 @@ int main() {
   // every jnp.ones is) and a copy (CopyToMemorySpace, whose select needs a
   // buffer for its condition before it needs one for the value).  Once
   // buffers are free again both read back.
+  //
+  // ...and an EXECUTE at the cap is RESOURCE_EXHAUSTED too, not INTERNAL:
+  // a program whose result needs a new buffer (the run fails, survives the
+  // runtime's clear-and-retry, and reaches the executable's catch), and a
+  // program whose result is a VIEW of its argument -- which allocates
+  // nothing in the run, and needs its buffer for the copy that keeps the
+  // argument's storage out of jax's hands (metal_executable.cc
+  // `DealiasOutputs`).
   {
     namespace mx = mlx::core;
     const std::vector<uint8_t> host = HostValues(xla::F32, 4, n);
@@ -543,6 +596,29 @@ int main() {
         host.data(), xla::F32, dims, std::nullopt,
         xla::PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
         nullptr, memory, &layout);
+    std::unique_ptr<xla::PjRtLoadedExecutable> add = CompileText(
+        client.get(), "limit: add",
+        "func.func public @main(%a: tensor<64xf32>) -> tensor<64xf32> {\n"
+        "  %0 = stablehlo.add %a, %a : tensor<64xf32>\n"
+        "  return %0 : tensor<64xf32>\n}\n");
+    std::unique_ptr<xla::PjRtLoadedExecutable> reshape = CompileText(
+        client.get(), "limit: reshape",
+        "func.func public @main(%a: tensor<64xf32>) -> tensor<8x8xf32> {\n"
+        "  %0 = stablehlo.reshape %a : (tensor<64xf32>) -> tensor<8x8xf32>\n"
+        "  return %0 : tensor<8x8xf32>\n}\n");
+    std::vector<float> ones(64, 1.0f);
+    auto arg = client->BufferFromHostBuffer(
+        ones.data(), xla::F32, std::vector<int64_t>{64}, std::nullopt,
+        xla::PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+        nullptr, memory, nullptr);
+    Check(arg.ok(), "limit: the program argument");
+    // Warm both (the first call proves the compiled graph), off the cap.
+    bool warm = add != nullptr && reshape != nullptr && arg.ok();
+    if (warm) {
+      warm = RunOne(add.get(), arg->get(), device).ok() &&
+             RunOne(reshape.get(), arg->get(), device).ok();
+      Check(warm, "limit: the programs run off the cap");
+    }
     Check(laid.ok(), "limit: BufferFromHostBuffer");
     const std::vector<int64_t> vdims = {64, 64};
     std::unique_ptr<xla::PjRtBuffer> view =
@@ -574,6 +650,11 @@ int main() {
       auto copied_at_cap = (*laid)->CopyToMemorySpace(memory);
       const absl::Status copy_st = copied_at_cap.status();
       copied_at_cap = absl::CancelledError("released");
+      absl::Status add_st = absl::OkStatus(), view_st = absl::OkStatus();
+      if (warm) {
+        add_st = RunOne(add.get(), arg->get(), device).status();
+        view_st = RunOne(reshape.get(), arg->get(), device).status();
+      }
       const size_t filled = fill.size();
       fill.clear();
       mx::clear_cache();
@@ -600,6 +681,14 @@ int main() {
                 gathered.ToString());
       Check(exhausted(copy_st),
             "limit: CopyToMemorySpace at the cap: " + copy_st.ToString());
+      if (warm) {
+        Check(exhausted(add_st),
+              "limit: an execute at the cap: " + add_st.ToString());
+        Check(exhausted(view_st),
+              "limit: an execute whose view result is copied at the cap: " +
+                  view_st.ToString());
+        checked += 2;
+      }
       const absl::Status after = Await((*laid)->ToLiteral(&lit));
       const std::vector<uint8_t> phys = Physical(host, dims, col, 4);
       Check(after.ok() && std::memcmp(lit.untyped_data(), phys.data(),
@@ -610,6 +699,22 @@ int main() {
       for (int64_t i = 0; twos && i < 64 * 64; i++)
         twos = vlit.data<float>()[i] == 2.5f;
       Check(twos, "limit: the view reads back after: " + vafter.ToString());
+      if (warm) {
+        // ...and both run again once buffers are free: the refusal left
+        // nothing behind (the argument is intact, the programs reusable).
+        absl::StatusOr<std::unique_ptr<xla::PjRtBuffer>> again =
+            RunOne(reshape.get(), arg->get(), device);
+        bool back = again.ok();
+        if (back) {
+          xla::Literal out(xla::ShapeUtil::MakeShape(xla::F32, {8, 8}));
+          back = Await((*again)->ToLiteral(&out)).ok();
+          for (int64_t i = 0; back && i < 64; i++)
+            back = out.data<float>()[i] == 1.0f;
+        }
+        Check(back && RunOne(add.get(), arg->get(), device).ok(),
+              "limit: the programs run again after the cap");
+        checked += 1;
+      }
       checked += 8;
     }
   }

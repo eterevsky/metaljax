@@ -395,6 +395,24 @@ bool Program::has_host() const {
   return false;
 }
 
+void Program::collect_held(std::vector<const void*>& out) const {
+  for (const Entry& e : ops_) {
+    if (e.payload.has_value() && e.payload->data_shared_ptr() != nullptr)
+      out.push_back(e.payload->data_shared_ptr().get());
+    for (const auto& r : e.regions)
+      if (r != nullptr) r->collect_held(out);
+  }
+}
+
+const std::vector<const void*>& Program::held_storage() const {
+  std::call_once(held_once_, [this] {
+    collect_held(held_);
+    std::sort(held_.begin(), held_.end());
+    held_.erase(std::unique(held_.begin(), held_.end()), held_.end());
+  });
+  return held_;
+}
+
 std::vector<mx::array> Program::run_recovering(
     const std::vector<mx::array>& inputs) {
   for (int attempt = 0;; attempt++) {

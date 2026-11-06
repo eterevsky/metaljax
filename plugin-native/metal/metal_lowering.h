@@ -114,6 +114,12 @@ struct LoweredProgram {
   // argument has to be copied after all -- which is `RunOnce`'s job, since
   // only the call knows.  Empty on every program that donates nothing.
   std::vector<std::pair<int, std::vector<int>>> donated_output_aliases;
+  // ...and, per OUTPUT, the one donated argument it may BE (its exemption
+  // names exactly one), or -1.  What lets the executable's storage check
+  // (metal_executable.cc `DealiasOutputs`) clear a donated identity -- the
+  // LoRA row's 2,255 of them -- with a pointer compare instead of a lookup.
+  // Empty on every program that donates nothing.
+  std::vector<int> output_donor;
   // Whether the whole tape is traced through mx::compile (the P5 decision;
   // while BODIES carry theirs in the entry's attrs instead).
   bool compiled = false;
