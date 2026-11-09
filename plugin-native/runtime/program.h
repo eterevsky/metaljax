@@ -347,7 +347,7 @@ struct Stats {
   int64_t compiles = 0;        // mx::compile traces built
   int64_t compile_drops = 0;   // compiled paths abandoned after a failure
   int64_t chunk_drops = 0;     // chunked loop replays abandoned
-  // P49, loop-position specialization (METALJAX_LOOP_SPECIALIZE=1).
+  // P49, loop-position specialization (on unless METALJAX_LOOP_SPECIALIZE=0).
   int64_t spec_variants = 0;   // position-specialized body traces built
   int64_t spec_calls = 0;      // ...replays of one (a chunk, or a tail step)
   int64_t spec_folds = 0;      // dynamic slice/update starts resolved on the
@@ -1084,7 +1084,7 @@ class Cursor {
 extern thread_local std::vector<MslPlan*> t_msl_pending;
 
 // --------------------------------------------------------------------------
-// P49: LOOP-POSITION SPECIALIZATION (METALJAX_LOOP_SPECIALIZE=1, default off)
+// P49: LOOP-POSITION SPECIALIZATION (default ON; METALJAX_LOOP_SPECIALIZE=0 off)
 // --------------------------------------------------------------------------
 //
 // A counted loop's body is compiled ONCE and replayed at every position, so
@@ -1143,11 +1143,11 @@ struct SpecFrame {
 };
 extern thread_local const SpecFrame* t_spec_frame;
 
-// Is the rewrite enabled at all (METALJAX_LOOP_SPECIALIZE=1), and how many
-// variants may one loop build (METALJAX_LOOP_SPECIALIZE_MAX, 32)?  Read as
-// static locals rather than `Config` fields: the loader passes `configure`
-// a fixed argument list, and a perf knob that is off by default has no
-// business changing it.
+// Is the rewrite enabled at all (default on since 2026-09-21;
+// METALJAX_LOOP_SPECIALIZE=0 turns it off), and how many variants may one
+// loop build (METALJAX_LOOP_SPECIALIZE_MAX, 32)?  Read as static locals
+// rather than `Config` fields: the loader passes `configure` a fixed
+// argument list, and a perf knob has no business changing it.
 bool LoopSpecializeEnabled();
 int64_t LoopSpecializeMax();
 

@@ -33,7 +33,8 @@ namespace metaljax {
 // P49's two knobs, read the way every other perf switch in the engine is
 // (`ops_shape.cc::StartPlanEnabled`): a static local, so a measurement pins
 // ONE binary and the loader's fixed `configure` argument list does not move
-// for a rewrite that is off by default.
+// for a perf rewrite.  The rewrite is ON by default (below); =0 is the
+// opt-out.
 bool LoopSpecializeEnabled() {
   static const bool on = [] {
     // Default ON (2026-09-21): bit-identical by construction, -1.2 ms/tok on
@@ -299,7 +300,7 @@ std::vector<mx::array> run_chunked(Program* body,
   // P49: may this loop compile a body PER CHUNK, with the layer index folded
   // into the slice spellings?  Four things decide it, once per body:
   //
-  //   * the knob (METALJAX_LOOP_SPECIALIZE, off by default),
+  //   * the knob (METALJAX_LOOP_SPECIALIZE, ON by default; =0 turns it off),
   //   * the body compiles at all -- an interpreted body would pay the
   //     folding for nothing, and a chunked replay is the only caller here,
   //     which is what bounds the variant count by `trip/K + trip%K`,

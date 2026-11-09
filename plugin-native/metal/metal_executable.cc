@@ -162,9 +162,10 @@ std::string StatsDelta(const Stats& before, const Stats& after) {
       after.dealias_copies - before.dealias_copies,
       after.dealias_checks - before.dealias_checks,
       after.dealias_internal - before.dealias_internal,
-      // P49 (METALJAX_LOOP_SPECIALIZE=1): position-specialized body traces
-      // BUILT, replays of one, dynamic slice/update starts they resolved on
-      // the host, and loops that asked and were declined.
+      // P49 (default on; METALJAX_LOOP_SPECIALIZE=0 off): position-
+      // specialized body traces BUILT, replays of one, dynamic slice/update
+      // starts they resolved on the host, and loops that asked and were
+      // declined.
       after.spec_variants - before.spec_variants,
       after.spec_calls - before.spec_calls,
       after.spec_folds - before.spec_folds,
