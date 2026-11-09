@@ -113,8 +113,12 @@ struct MslSrc {
 };
 
 // One dim's role in a `SymDot`: which lane dim of the data it follows, the
-// output-feature ("register") dim, a unit dim, or -- on the weight side --
-// the contracted and output dims.
+// output-feature ("register") dim, a dim the value does not vary along (a
+// unit dim, or one a broadcast inserted), or -- on the weight side -- the
+// contracted and output dims.  A transpose permutes the roles and a
+// broadcast inserts kOne dims; the emitters compute a dot from its data's
+// lane layout whatever the roles say, so each checks the dot's dims still sit
+// where that layout puts them (`CheckDotView`, metal_msl_emit.cc).
 enum class RoleKind { kData, kReg, kOne, kC, kD };
 struct MslRole {
   RoleKind kind = RoleKind::kOne;
@@ -141,6 +145,15 @@ struct Sym {
   double dval = 0.0;
   int64_t ival = 0;
   bool uns = false;
+  // A float constant's bit pattern in its own element type, which `_literal`
+  // reaches for when the decimal spelling cannot carry it: a NaN whose sign
+  // or payload is not the canonical quiet NaN `NAN` spells.  XLA:CPU MOVES
+  // those bits through a select or a concat, and so does the kernel.  (The
+  // interpreted path does too for f32 and f16; its bf16 select canonicalizes
+  // the constant -- a pre-existing interpreted-path difference, noted in
+  // notes/msl-dtype-semantics.md.)
+  uint64_t fbits = 0;
+  bool has_fbits = false;
 
   // kLeaf
   LeafKind leaf = LeafKind::kArg;
@@ -166,6 +179,14 @@ struct Sym {
   Sym* inner = nullptr;
   std::vector<int64_t> perm;       // kPerm, and kAccRed/kAccDot's output perm
   int64_t lo = 0, n = 0;           // kPad
+  // kRedReg: for each dim of `shape`, the dim of `inner` it IS (one of the
+  // leading, unreduced dims), or -1 for a dim a broadcast or a unit reshape
+  // put there.  A reduce makes `shape == inner.shape[:-1]` with the identity
+  // map; a transpose, broadcast, unit reshape or dropped unit dim of the
+  // result moves the map with the dims.  The vector emitter computes the
+  // value from `inner`'s own lane layout, so it checks that every mapped dim
+  // sits on the lane coordinate its inner dim does (`CheckRedRegView`).
+  std::vector<int64_t> rmap;
 
   // kStack
   Sym* sbase = nullptr;
@@ -276,6 +297,12 @@ class MslPlanned {
   std::vector<MslShape> hidden_shapes;
   std::vector<std::string> hidden_names;
   std::vector<std::pair<int, std::vector<MslAccSpec>>> acc_plans;
+  // Per accumulator (parallel to acc_plans): empty for an f32 or integer
+  // carry, whose terms are summed over every step at once; for bf16 / f16
+  // the exact per-step chain `((carry + G1) + G2) ...` as `MatchAccumExact`
+  // encodes it -- [ngroups, then per group: nitems, items...], item 1 the
+  // next term (the terms listed group by group), 0 a +0 constant.
+  std::vector<std::vector<int>> acc_groups;
 
   std::map<int, MslNorm> weight_norms;
   std::vector<int> unpacked;
@@ -328,6 +355,11 @@ class MslPlanned {
   std::string CoopOff(const MslShape& shape, const MslShape* strides = nullptr,
                       int64_t base = 0) const;
   void CheckStateView(const Sym* s, int64_t pos, bool coop) const;
+  void CheckScalarStateView(const Sym* s, int64_t pos) const;
+  std::vector<int64_t> VecLanePos(const MslShape& shape) const;
+  std::vector<int64_t> CoopLanePos(const MslShape& shape) const;
+  void CheckRedRegView(const Sym* s) const;
+  void CheckDotView(const Sym* s, bool coop) const;
 
   int SourceKey(const MslSrc& src) const;
   MslShape BufferShape(const Sym* leaf) const;
@@ -410,6 +442,11 @@ extern const char kMslKernelHeader[];
 const std::map<std::string, std::string>& MslUnaryOps();
 const std::map<std::string, std::string>& MslBinaryOps();
 const std::map<std::string, std::string>& MslCompareOps();
+// Whether an elementwise op has a kernel spelling for a dtype ("" = yes, else
+// the decline message), and that spelling (metal_msl.cc, which says why each
+// dtype spells what it does).
+std::string MslAdmits(const std::string& op, const std::string& dtype);
+std::string MslSpelling(const std::string& op, const std::string& dtype);
 const std::string& MslTypeName(const std::string& dtype);
 const std::string& MslTDecl();
 std::string MslVolLoad(const std::string& type, const std::string& buf,

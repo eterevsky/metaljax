@@ -403,14 +403,12 @@ _CONST_PATHS = {
 }
 
 
-@pytest.mark.parametrize("prog", [
-    pytest.param(p, marks=[pytest.mark.xfail(
-        strict=True, reason="pre-existing, msl_scan codegen (not a layouts "
-        "path; release c8577cab too): a loop body's bf16 NaN SPLAT constant "
-        "comes out of the generated kernel as 0x7FC0; METALJAX_MSL=0 keeps "
-        "it bit-exact (logs/jax0120/layouts/round4/msl_nan_probe-*.log)")]
-        if p == "fori in-body NaN splat" else [])
-    for p in _CONST_PATHS])
+# "fori in-body NaN splat" is a constant a generated msl_scan kernel writes:
+# its bf16 NaN SPLAT came out as 0x7FC0 (the kernel spelled every NaN
+# constant `NAN`) until the msl dtype-semantics fix gave non-canonical NaN
+# constants their own bits (notes/msl-dtype-semantics.md; it was a strict
+# xfail here, logs/jax0120/layouts/round4/msl_nan_probe-*.log).
+@pytest.mark.parametrize("prog", list(_CONST_PATHS))
 def test_constant_outputs_are_bit_exact(prog):
     """An output that IS a constant of the program is copied out of the
     executable (the no-alias contract) and, in a compiled main or loop body,

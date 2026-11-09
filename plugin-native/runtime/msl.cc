@@ -176,8 +176,16 @@ std::vector<mx::array> MslPlan::run(const std::vector<mx::array>& carries,
     vals[static_cast<size_t>(c.first)] =
         mx::add(x, weak_int(c.second * trip_, x));
   }
-  for (const auto& a : acc_) {
+  std::vector<mx::array> folded;
+  for (size_t ai = 0; ai < acc_.size(); ai++) {
+    const auto& a = acc_[ai];
     const mx::array& x = carries[static_cast<size_t>(a.first)];
+    if (!acc_groups_[ai].empty()) {
+      vals[static_cast<size_t>(a.first)] =
+          exact_accumulate(x, a.second, acc_groups_[ai], outs, ns, srcs);
+      folded.push_back(vals[static_cast<size_t>(a.first)]);
+      continue;
+    }
     std::optional<mx::array> total;
     for (const AccNode& spec : a.second) {
       mx::array t = mx::sum(stacked_of(spec, outs, ns, srcs),
@@ -193,7 +201,288 @@ std::vector<mx::array> MslPlan::run(const std::vector<mx::array>& carries,
     if (total->dtype() != x.dtype()) total = mx::astype(*total, x.dtype());
     vals[static_cast<size_t>(a.first)] = mx::add(x, *total);
   }
+  // The fold kernels are proven the way the main one is: synchronously on
+  // the first untraced call (a build error on an async worker aborts).
+  if (!folds_validated_ && !folded.empty() && !in_trace) {
+    mx::eval(folded);
+    folds_validated_ = true;
+  }
   return vals;
+}
+
+// The exact accumulation of a bf16 or f16 carry (the only dtypes the
+// planner routes here; f32 and integer carries keep the one sum above):
+// what the program computes per step, in its order.  Each dot term's
+// per-step value is the f32 batched matmul `stacked_of` already returns,
+// rounded ONCE onto the carry's dtype (XLA's dot: f32 products and
+// accumulation, one rounding); a reduce term is folded as XLA:CPU folds it
+// (`exact_term`: sequential up to 32 elements, a 32-wide tree past that); a
+// group's items add left to right in that dtype; and the groups add onto
+// the carry one step at a time, each add rounding -- `carry = (carry +
+// G1[t]) + G2[t]` for t = 0, 1, ...  The f32 path's one sum over all steps rounds once at the
+// end instead, which for bf16 is a different number (a T=256 bf16 weight
+// gradient read 1784 where XLA:CPU and the interpreted body say 1952).
+//
+// The steps are ONE generated kernel per accumulator (after the reduce
+// terms' own fold kernels, `seq_fold`): a thread per carry
+// element, the time loop inside (it is sequential by definition), reading
+// the per-step terms as they are -- the rounding of an f32 dot is the cast
+// at the load, the adds are spelled `a = a + b` on the dtype exactly as
+// MLX's own Add kernel is (so each is the interpreted body's add bit for
+// bit), and the loads of 16 steps are issued ahead of their dependent adds:
+// with as few threads as a small weight has elements, the chain is
+// load-latency bound otherwise (measured n=16 x T=32768: 1.26 -> 0.76 ms).
+mx::array MslPlan::exact_accumulate(const mx::array& x,
+                                    const std::vector<AccNode>& terms,
+                                    const std::vector<std::vector<int>>& groups,
+                                    const std::vector<mx::array>& outs,
+                                    size_t ns,
+                                    const std::vector<mx::array>& srcs) {
+  const mx::Dtype dt = x.dtype();
+  const int64_t n = static_cast<int64_t>(x.size());
+  if (n == 0 || trip_ == 0) return x;
+  const std::string ty = dt == mx::bfloat16  ? "bfloat16_t"
+                         : dt == mx::float16 ? "half"
+                                             : "";
+  if (ty.empty())
+    throw std::runtime_error("msl: exact accumulation of an unsupported dtype");
+  const mx::Shape tn{static_cast<mx::ShapeElem>(trip_),
+                     static_cast<mx::ShapeElem>(n)};
+  std::vector<mx::array> ins{
+      mx::reshape(x, mx::Shape{static_cast<mx::ShapeElem>(n)})};
+  std::vector<std::string> in_names{"acc"};
+  // The kernel's name carries everything its source bakes in.
+  std::string sig = ty + "_" + std::to_string(n) + "_" + std::to_string(trip_);
+  size_t k = 0;
+  for (const std::vector<int>& items : groups) {
+    sig += "_g";
+    for (int it : items) {
+      if (it == 0) {
+        sig += "z";
+        continue;
+      }
+      mx::array d = mx::reshape(exact_term(terms[k++], dt, outs, ns, srcs), tn);
+      sig += d.dtype() == mx::float32 ? "f" : (d.dtype() == dt ? "t" : "x");
+      if (d.dtype() != mx::float32 && d.dtype() != dt) d = mx::astype(d, mx::float32);
+      in_names.push_back("in" + std::to_string(ins.size() - 1));
+      ins.push_back(d);
+    }
+  }
+  const std::string name = "mj_accfold_" + sig;
+  auto it = folds_.find(name);
+  if (it == folds_.end()) {
+    const std::string N = std::to_string(n) + "u";
+    const int64_t U = 16;
+    // One step's adds, reading term j's value for step-offset `u` from
+    // `x<j>_<u>` (the unrolled body) or straight from memory (the tail).
+    auto step = [&](const std::string& u, bool loaded) {
+      std::string out;
+      size_t j = 0;
+      for (const std::vector<int>& items : groups) {
+        out += "  { " + ty + " g = ";
+        for (size_t q = 0; q < items.size(); q++) {
+          std::string v;
+          if (items[q] == 0) {
+            v = "(" + ty + ")0";
+          } else {
+            v = loaded ? "x" + std::to_string(j) + "_" + u
+                       : "in" + std::to_string(j) + "[(t + " + u + "u) * " + N +
+                             " + i]";
+            v = "(" + ty + ")(" + v + ")";
+            j++;
+          }
+          out += q == 0 ? v + ";" : " g = g + " + v + ";";
+        }
+        out += " a = a + g; }\n";
+      }
+      return out;
+    };
+    std::string src =
+        "uint i = thread_position_in_grid.x;\n"
+        "if (i >= " + N + ") return;\n" + ty + " a = acc[i];\n"
+        "uint t = 0;\n"
+        "for (; t + " + std::to_string(U) + "u <= " + std::to_string(trip_) +
+        "u; t += " + std::to_string(U) + "u) {\n";
+    const size_t nterms = ins.size() - 1;
+    for (int64_t u = 0; u < U; u++)
+      for (size_t j = 0; j < nterms; j++)
+        src += "  auto x" + std::to_string(j) + "_" + std::to_string(u) +
+               " = in" + std::to_string(j) + "[(t + " + std::to_string(u) +
+               "u) * " + N + " + i];\n";
+    for (int64_t u = 0; u < U; u++) src += step(std::to_string(u), true);
+    src += "}\nfor (; t < " + std::to_string(trip_) + "u; t++) {\n" +
+           step("0", false) + "}\nout[i] = a;\n";
+    it = folds_.emplace(name, mx::fast::metal_kernel(name, in_names, {"out"},
+                                                     src, ""))
+             .first;
+  }
+  const int tg = static_cast<int>(std::min<int64_t>(n, 256));
+  std::vector<mx::array> r = it->second(
+      ins, {mx::Shape{static_cast<mx::ShapeElem>(n)}}, {dt},
+      std::tuple<int, int, int>{static_cast<int>(n), 1, 1},
+      std::tuple<int, int, int>{tg, 1, 1}, {}, std::nullopt, false, {});
+  return mx::reshape(r[0], x.shape());
+}
+
+// One accumulator term's per-step value, (trip, *shape): a reduce folded
+// in `dt` as XLA:CPU folds it (`xla_cpu_reduce`), anything else as
+// `stacked_of` computes it (f32 for a dot).
+mx::array MslPlan::exact_term(const AccNode& s, mx::Dtype dt,
+                              const std::vector<mx::array>& outs, size_t ns,
+                              const std::vector<mx::array>& srcs) {
+  // A dot (or a buffer) as it is: the fold kernel rounds it at the load.
+  if (s.kind != 2) return stacked_of(s, outs, ns, srcs);
+  // A cross-lane reduce (a bias gradient), rounding each partial sum to the
+  // dtype -- not the f32 sum `stacked_of` takes.  The kept dims (the step
+  // first) become rows, the reduced dims go last, in order.
+  mx::array a = stacked_of(s.kids[0], outs, ns, srcs);
+  if (a.dtype() != dt) a = mx::astype(a, dt);   // exact: bf16 values in f32
+  std::vector<int> kept{0}, red;
+  for (int i = 1; i < static_cast<int>(a.ndim()); i++) {
+    if (std::find(s.dims.begin(), s.dims.end(), i - 1) != s.dims.end())
+      red.push_back(i);
+    else
+      kept.push_back(i);
+  }
+  std::vector<int> order(kept);
+  order.insert(order.end(), red.begin(), red.end());
+  mx::Shape kshape;
+  for (int i : kept) kshape.push_back(a.shape()[static_cast<size_t>(i)]);
+  int64_t rows = 1;
+  for (auto d : kshape) rows *= d;
+  mx::Shape xs{static_cast<mx::ShapeElem>(rows)};
+  std::vector<int64_t> d;
+  for (int i : red) {
+    d.push_back(a.shape()[static_cast<size_t>(i)]);
+    xs.push_back(a.shape()[static_cast<size_t>(i)]);
+  }
+  mx::array r = xla_cpu_reduce(mx::reshape(mx::transpose(a, order), xs),
+                               std::move(d), dt);
+  r = mx::reshape(r, kshape);
+  if (!is_identity_perm(s.perm)) {
+    std::vector<int> p{0};
+    for (int d : s.perm) p.push_back(d + 1);
+    r = mx::transpose(r, p);
+  }
+  mx::Shape want{static_cast<mx::ShapeElem>(trip_)};
+  for (auto d : s.shape) want.push_back(d);
+  return mx::reshape(r, want);
+}
+
+// XLA:CPU's reduce-sum of `x` (R, d_1, ..., d_k) over every dim but the
+// first, in `dt` from a +0 init, each add rounding.  It is NOT one
+// sequential fold past 32 elements: cpu_compiler.cc runs
+// TreeReductionRewriter (xla/hlo/transforms/simplifiers/
+// tree_reduction_rewriter.cc, window 32), which leaves a reduce whose
+// reduced extents are all <= 32 alone -- the CPU emitter then folds it in
+// row-major index order -- and rewrites any other into a reduce_window
+// (window = stride = min(d_i, 32) on each reduced dim, kSame padding: the
+// ceil(d/w)*w - d pad split low = half, high = the rest; each window folded
+// row-major from the init) and the same reduce of the window results, which
+// it rewrites again while an extent is above 32.  A padded position is
+// skipped (elemental_ir_emitter.cc: `in_bounds`); here it is a +0 added onto
+// a partial that started from +0, the same number (such a partial is never
+// -0).  CPU-only model check, bf16: 406/406 outputs over 17 shapes, n = 33
+// ... 5000, several reduced dims and kept dims between them included
+// (~/.cache/metaljax-bench/logs/jax0120/mslbits/r2/out/cpu_tree_model.txt);
+// one sequential fold matched 8/16 at n = 33, 0 at n >= 1000.  f16
+// single-dim reduces match too; an f16 reduce over SEVERAL dims does not
+// always (XLA:CPU's native-f16 loop, not modelled; notes/msl-dtype-semantics).
+mx::array MslPlan::xla_cpu_reduce(mx::array x, std::vector<int64_t> d,
+                                  mx::Dtype dt) {
+  constexpr int64_t kWindow = 32;
+  const auto R = static_cast<mx::ShapeElem>(x.shape()[0]);
+  for (int64_t e : d)
+    if (e == 0) return mx::zeros(mx::Shape{R}, dt);   // the init
+  if (d.empty()) {
+    d = {1};
+    x = mx::reshape(x, mx::Shape{R, 1});
+  }
+  while (true) {
+    int64_t n = 1;
+    bool small = true;
+    for (int64_t e : d) {
+      n *= e;
+      small = small && e <= kWindow;
+    }
+    if (small) {
+      // seq_fold folds down COLUMNS: one thread per column.
+      mx::array cols = mx::reshape(x, mx::Shape{R, static_cast<mx::ShapeElem>(n)});
+      return seq_fold(mx::transpose(cols, {1, 0}), dt);
+    }
+    const size_t k = d.size();
+    std::vector<int> axes;
+    mx::Shape lo, hi, split{R}, os{R};
+    std::vector<int64_t> o(k);
+    bool padded = false;
+    int64_t W = 1, O = 1;
+    for (size_t i = 0; i < k; i++) {
+      const int64_t w = std::min(d[i], kWindow);
+      o[i] = (d[i] + w - 1) / w;
+      const int64_t tot = o[i] * w - d[i];
+      axes.push_back(static_cast<int>(i) + 1);
+      lo.push_back(static_cast<mx::ShapeElem>(tot / 2));
+      hi.push_back(static_cast<mx::ShapeElem>(tot - tot / 2));
+      padded = padded || tot > 0;
+      split.push_back(static_cast<mx::ShapeElem>(o[i]));
+      split.push_back(static_cast<mx::ShapeElem>(w));
+      os.push_back(static_cast<mx::ShapeElem>(o[i]));
+      W *= w;
+      O *= o[i];
+    }
+    if (padded) x = mx::pad(x, axes, lo, hi, mx::array(0.0f, dt));
+    // (R, o_1, w_1, ..., o_k, w_k) -> (w_1..w_k | R, o_1..o_k): a window's
+    // elements row-major down a column, one column per (row, window).
+    std::vector<int> perm;
+    for (size_t i = 0; i < k; i++) perm.push_back(2 + 2 * static_cast<int>(i));
+    perm.push_back(0);
+    for (size_t i = 0; i < k; i++) perm.push_back(1 + 2 * static_cast<int>(i));
+    mx::array cols = mx::reshape(
+        mx::transpose(mx::reshape(x, split), perm),
+        mx::Shape{static_cast<mx::ShapeElem>(W),
+                  static_cast<mx::ShapeElem>(static_cast<int64_t>(R) * O)});
+    x = mx::reshape(seq_fold(cols, dt), os);
+    d = std::move(o);
+  }
+}
+
+// `cols` is (m, n): for every column j, a sequential fold down its m rows in
+// `dt` from a +0 start (a reduce's init), each add rounding --
+// `((0 + c[0][j]) + c[1][j]) + ...` -- spelled `a = a + x` on the dtype,
+// exactly as MLX's own Add kernel is, so each add is the interpreted body's
+// bit for bit.  One thread per column, the fold inside: a small generated
+// kernel (MLX has no sequential reduction).
+mx::array MslPlan::seq_fold(const mx::array& cols_in, mx::Dtype dt) {
+  const int64_t m = cols_in.shape()[0];
+  const int64_t n = cols_in.shape()[1];
+  const std::string ty = dt == mx::bfloat16  ? "bfloat16_t"
+                         : dt == mx::float16 ? "half"
+                                             : "";
+  if (ty.empty())
+    throw std::runtime_error("msl: exact accumulation of an unsupported dtype");
+  const std::string name = "mj_seqfold_" + ty + "_" + std::to_string(m) +
+                           "_" + std::to_string(n);
+  auto it = folds_.find(name);
+  if (it == folds_.end()) {
+    const std::string N = std::to_string(n) + "u";
+    const std::string src =
+        "uint j = thread_position_in_grid.x;\n"
+        "if (j >= " + N + ") return;\n" + ty + " a = (" + ty + ")0;\n" +
+        "for (uint k = 0u; k < " + std::to_string(m) +
+        "u; k++) a = a + cols[k * " + N + " + j];\n"
+        "out[j] = a;\n";
+    it = folds_.emplace(name, mx::fast::metal_kernel(name, {"cols"}, {"out"},
+                                                     src, ""))
+             .first;
+  }
+  mx::array cols = mx::contiguous(cols_in);
+  if (cols.dtype() != dt) cols = mx::astype(cols, dt);
+  const int tg = static_cast<int>(std::min<int64_t>(n, 256));
+  std::vector<mx::array> r = it->second(
+      {cols}, {mx::Shape{static_cast<mx::ShapeElem>(n)}}, {dt},
+      std::tuple<int, int, int>{static_cast<int>(n), 1, 1},
+      std::tuple<int, int, int>{tg, 1, 1}, {}, std::nullopt, false, {});
+  return r[0];
 }
 
 // Layout, in the order metaljax.tape._lower_msl writes it:
@@ -252,6 +541,39 @@ void MslPlan::parse(const std::vector<int64_t>& layout) {
   // Optional tail (the native lowering, and only when non-empty): sources
   // the kernel expects converted to f32.  Stage 1's writer ends above.
   if (!c.done()) conv_f32_ = c.vec();
+  // ...then, only when some accumulator carry is not f32 (and with the list
+  // above written even if empty): per accumulator [ngroups, then per group
+  // nitems, items...], the exact per-step chain its terms form (metal_msl.cc
+  // `MatchAccumExact`: item 1 the next term, 0 a +0).
+  acc_groups_.assign(acc_.size(), {});
+  if (!c.done()) {
+    std::vector<int> g = c.vec();
+    size_t k = 0;
+    auto next = [&]() {
+      if (k >= g.size()) throw std::invalid_argument("msl: bad accumulator groups");
+      return g[k++];
+    };
+    for (size_t i = 0; i < acc_.size(); i++) {
+      const int ngroups = next();
+      size_t nterms = 0;
+      for (int j = 0; j < ngroups; j++) {
+        const int nitems = next();
+        if (nitems < 1) throw std::invalid_argument("msl: bad accumulator groups");
+        std::vector<int> items;
+        for (int q = 0; q < nitems; q++) {
+          const int it = next();
+          if (it != 0 && it != 1)
+            throw std::invalid_argument("msl: bad accumulator groups");
+          nterms += static_cast<size_t>(it);
+          items.push_back(it);
+        }
+        acc_groups_[i].push_back(std::move(items));
+      }
+      if (ngroups != 0 && nterms != acc_[i].second.size())
+        throw std::invalid_argument("msl: accumulator groups do not cover its terms");
+    }
+    if (k != g.size()) throw std::invalid_argument("msl: bad accumulator groups");
+  }
   if (!c.done()) throw std::invalid_argument("msl: layout has trailing data");
   if (out_shapes_.size() !=
       stacked_pos_.size() + static_cast<size_t>(nhidden_) +

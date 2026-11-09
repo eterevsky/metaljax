@@ -10102,7 +10102,28 @@ absl::StatusOr<Lowering::MslLowered> Lowering::LowerMslPlan(
     if (std::find(plan.unpacked.begin(), plan.unpacked.end(), sid) !=
         plan.unpacked.end())
       conv.push_back(sid);
-  if (!conv.empty()) MslVec(&layout, conv);
+  // ...and after it, only when some accumulator carry is not f32: each
+  // accumulator's exact per-step chain as `MslPlanned::acc_groups` encodes
+  // it ([ngroups, then per group nitems, items...]; a lone 0 for an f32
+  // accumulator).  The conv list is then written even when empty, so the
+  // reader can tell the two tails apart.
+  std::vector<int64_t> exact;
+  bool any_exact = false;
+  for (const auto& g : plan.acc_groups) any_exact = any_exact || !g.empty();
+  if (any_exact) {
+    if (plan.acc_groups.size() != plan.acc_plans.size())
+      return Decline("msl: accumulator groups do not match the accumulators");
+    for (size_t i = 0; i < plan.acc_groups.size(); i++) {
+      const std::vector<int>& g = plan.acc_groups[i];
+      if (g.empty()) {
+        exact.push_back(0);
+        continue;
+      }
+      exact.insert(exact.end(), g.begin(), g.end());
+    }
+  }
+  if (!conv.empty() || any_exact) MslVec(&layout, conv);
+  if (any_exact) MslVec(&layout, exact);
 
   std::vector<std::string> names_in, names_out;
   for (int i : plan.unpacked) names_in.push_back(absl::StrCat("inp", i));

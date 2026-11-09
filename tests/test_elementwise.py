@@ -135,6 +135,112 @@ def test_int_div_rem_trunc():
     check(jax.lax.rem, I, d)
 
 
+@pytest.mark.parametrize("dt", [np.int8, np.int16, np.int32])
+def test_int_div_rem_at_int_min(dt):
+    # An INT_MIN dividend over divisors other than 0 (and -1 itself, which
+    # XLA wraps): stablehlo divide truncates, remainder takes the dividend's
+    # sign, and jnp's // and % floor on top of the two.  The interpreted
+    # handler divided MAGNITUDES until 0.12.0, and abs(INT_MIN) wraps:
+    # int8(-128) / 2 answered 64 (XLA: -64), and rem / // / % with it.
+    lo = np.iinfo(dt).min
+    a = np.array([lo, lo, lo, lo, lo, lo + 1, -7, 7, lo], dt)
+    b = np.array([2, -2, 3, 7, -1, 2, 2, -3, np.iinfo(dt).max], dt)
+    check(lambda a, b: (jax.lax.div(a, b), jax.lax.rem(a, b), a // b, a % b),
+          a, b)
+
+
+@pytest.mark.parametrize("dt", [np.int8, np.int16, np.int32,
+                                np.uint8, np.uint16, np.uint32])
+def test_int_div_by_zero(dt):
+    # XLA:CPU's answers (elemental_ir_emitter.cc EmitIntegerDivide /
+    # EmitIntegerRemainder): x / 0 == -1 (all-ones unsigned) for EVERY x,
+    # x % 0 == x, INT_MIN / -1 == INT_MIN, INT_MIN % -1 == 0 -- and jnp's //
+    # and % on top (x // 0 == -2 for signed x != 0, -1 at 0 // 0; x % 0 ==
+    # 0).  Until 0.12.0 the interpreted handler divided MAGNITUDES and fixed
+    # the sign up afterwards: x / 0 answered +1 for a negative x and -1 for a
+    # positive one, an unsigned 0 / 0 answered 0, and abs(INT_MIN) wrapped,
+    # so INT_MIN broke for every divisor (test_int_div_rem_at_int_min).  The
+    # divisor as a runtime zero, a literal zero, and divisors the compiler
+    # can prove zero (x - x, x & 0).
+    ii = np.iinfo(dt)
+    if ii.min < 0:
+        a = np.array([ii.min, ii.min + 1, -7, -1, 0, 1, 7, ii.max, ii.min,
+                      5, -5, 0, ii.min, ii.max], dt)
+        b = np.array([0, 0, 0, 0, 0, 0, 0, 0, -1, -1, 2, -1, 2, -1], dt)
+    else:
+        a = np.array([0, 1, 7, ii.max, ii.max - 1, 5, 9, 0, 100], dt)
+        b = np.array([0, 0, 0, 0, 0, 2, ii.max, ii.max, 7], dt)
+
+    def forms(x, y):
+        return (jax.lax.div(x, y), jax.lax.rem(x, y), x // y, x % y,
+                jnp.divmod(x, y)[0], jnp.fmod(x, y))
+    check(forms, a, b)
+    zero = dt(0)
+    check(lambda x: forms(x, jnp.full_like(x, zero)), a)
+    check(lambda x: forms(x, x - x), a)
+    check(lambda x: forms(x, x & zero), a)
+
+
+@pytest.mark.parametrize("dt", ["int4", "uint4", "int2", "uint2"])
+def test_int_div_by_zero_subbyte(dt):
+    # The emulated sub-byte integers (int8/uint8 storage, re-gridded after
+    # each op) take the same divide; every pair of values, divisor 0 and
+    # INT_MIN / -1 among them.  An unsigned x / 0 is all-ones IN THE NARROW
+    # TYPE (15 for uint4, 3 for uint2): the storage's 255 wrapped by the
+    # regrid (metal_lowering.cc IsIntGridWrapOp), an interaction nothing
+    # else pins.  On main before 0.12.0: int4 9 of 256 div pairs wrong
+    # (-8 / 0 answered 1), uint4 0 / 0 answered 0 (CPU 15), int2 3 of 16,
+    # uint2 0 / 0 answered 0 (CPU 3) -- `//` and `%` with them.  Outputs
+    # compared both as the narrow type (the transfer path) and converted to
+    # int32 inside the program.
+    import ml_dtypes
+    T = getattr(ml_dtypes, dt)
+    ii = ml_dtypes.iinfo(T)
+    vals = np.arange(int(ii.min), int(ii.max) + 1)
+    a = np.repeat(vals, len(vals)).astype(T)
+    b = np.tile(vals, len(vals)).astype(T)
+
+    def forms(x, y):
+        out = (jax.lax.div(x, y), jax.lax.rem(x, y), x // y, x % y)
+        return out + tuple(o.astype(jnp.int32) for o in out)
+    got = run_metal(forms, a, b)
+    with jax.default_device(jax.devices("cpu")[0]):
+        want = [np.asarray(w) for w in jax.jit(forms)(a, b)]
+    names = ["div", "rem", "floordiv", "mod"] * 2
+    for k, (g, w) in enumerate(zip(got, want)):
+        assert g.dtype == w.dtype, (names[k], g.dtype, w.dtype)
+        gi, wi = g.astype(np.int64), w.astype(np.int64)
+        bad = np.flatnonzero(gi != wi)
+        assert not len(bad), (
+            f"{dt} {names[k]}: {len(bad)} of {gi.size} pairs off XLA:CPU, e.g. "
+            + ", ".join(f"{int(a[i])}/{int(b[i])}: {int(gi[i])} vs {int(wi[i])}"
+                        for i in bad[:6]))
+
+
+@pytest.mark.parametrize("dt", ["float32", "float16", "bfloat16"])
+def test_sign_specials(dt):
+    # sign maps both zeros, and a NaN, to themselves (XLA:CPU: copysign of
+    # (x != 0) with a NaN select); MLX's Sign answered +0 for -0 until 0.12.0.
+    # An f32/bf16 subnormal is a zero to Metal's compare AND to XLA:CPU's
+    # (it flushes denormals), so it maps to its signed zero; an f16 one is
+    # normal in f32 and maps to +-1.  NaN payloads: the README's
+    # canonicalizing GPU (bf16), so only NaN-ness is compared there.
+    T = jnp.dtype(dt).type
+    v = np.array([0.0, -0.0, 1.0, -1.0, np.inf, -np.inf, np.nan, 3.5, -2.5,
+                  1e-40, -1e-40, 6e-8, -6e-8, 7.0], np.float32).astype(T)
+    got = run_metal(jax.lax.sign, v)[0]
+    with jax.default_device(jax.devices("cpu")[0]):
+        want = np.asarray(jax.jit(jax.lax.sign)(v))
+    g32, w32 = got.astype(np.float32), want.astype(np.float32)
+    nan = np.isnan(w32)
+    np.testing.assert_array_equal(np.isnan(g32), nan)
+    u = {2: np.uint16, 4: np.uint32}[got.dtype.itemsize]
+    np.testing.assert_array_equal(got[~nan].view(u), want[~nan].view(u))
+    # ...and -0 itself, through jnp.sign and an arithmetic use of it
+    check(lambda x: (jnp.sign(x), jnp.signbit(jnp.sign(x)), jnp.sign(x) * 2),
+          v[:2])
+
+
 def test_int_bitwise():
     check(lambda a, b: (a & b) ^ (a | b), I, np.roll(I, 1))
     check(jnp.invert, I)

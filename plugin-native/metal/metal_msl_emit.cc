@@ -14,6 +14,7 @@ Licensed under the Apache License, Version 2.0.
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <limits>
 #include <map>
 #include <set>
 #include <string>
@@ -75,6 +76,64 @@ std::string CastTo(const std::string& dtype, const std::string& expr) {
   return absl::StrCat("((bfloat16_t)(", expr, "))");
 }
 
+// XLA:CPU's reduce window (TreeReductionRewriter's default, cpu_compiler.cc).
+constexpr int64_t kXlaCpuReduceWindow = 32;
+
+// `dst = ` the sum of the registers `src[0..n)` in type `ty` as XLA:CPU
+// folds a reduce: sequentially from +0 up to 32 elements; past that, 32-wide
+// windows (kSame padding: the ceil(n/32)*32 - n pad split low = half, high =
+// the rest, padded positions skipped), each folded from +0, then the window
+// results by the same rule (MslPlan::xla_cpu_reduce is the post-kernel twin).
+std::string TreeRegSum(const std::string& src, int64_t n,
+                       const std::string& ty, const std::string& dst,
+                       int depth = 0) {
+  if (n <= kXlaCpuReduceWindow)
+    return absl::StrCat(" { ", ty, " _s = (", ty, ")0; for (int r = 0; r < ",
+                        n, "; r++) _s += ", src, "[r]; ", dst, " = _s; }");
+  const int64_t w = kXlaCpuReduceWindow;
+  const int64_t o = (n + w - 1) / w;
+  const int64_t lo = (o * w - n) / 2;
+  const std::string t = absl::StrCat("_w", depth);
+  std::string out = absl::StrCat(" ", ty, " ", t, "[", o, "];");
+  for (int64_t j = 0; j < o; j++) {
+    const int64_t a = std::max<int64_t>(j * w - lo, 0);
+    const int64_t b = std::min<int64_t>(j * w - lo + w, n);
+    absl::StrAppend(&out, " { ", ty, " _s = (", ty, ")0; for (int r = ", a,
+                    "; r < ", b, "; r++) _s += ", src, "[r]; ", t, "[", j,
+                    "] = _s; }");
+  }
+  return out + TreeRegSum(t, o, ty, dst, depth + 1);
+}
+
+// A counter's value at step `t`, `a * (t + start) + b`, wrapping at the
+// counter's width as XLA's integer arithmetic does.  When no intermediate
+// leaves int32 over the loop's whole range, the plain `int` spelling Stage 1
+// emitted (most kernels: the index itself, or a small affine function of
+// it); otherwise through the unsigned twin -- C's signed overflow is
+// undefined, and the shader compiler folded `i * 1000000007 > 0` and
+// `i + 2147483644 > 0` through it.
+std::string CounterExpr(const Sym* s, int64_t start, int64_t trip) {
+  using I = __int128;
+  const I lo = std::numeric_limits<int32_t>::min();
+  const I hi = std::numeric_limits<int32_t>::max();
+  auto in32 = [&](I v) { return v >= lo && v <= hi; };
+  bool fits = in32(s->a) && in32(s->b) && in32(start) &&
+              in32(I(start) + (trip > 0 ? trip - 1 : 0));
+  for (I t : {I(start), I(start) + (trip > 0 ? trip - 1 : 0)}) {
+    const I prod = I(s->a) * t;
+    fits = fits && in32(prod) && in32(prod + s->b);
+  }
+  if (fits)
+    return absl::StrCat("(", s->a, " * ((int)t + ", start, ") + ", s->b, ")");
+  if (s->dtype == "long")
+    return absl::StrCat("as_type<long>(", static_cast<uint64_t>(s->a),
+                        "ul * ((ulong)t + ", static_cast<uint64_t>(start),
+                        "ul) + ", static_cast<uint64_t>(s->b), "ul)");
+  return absl::StrCat("as_type<int>(", static_cast<uint32_t>(s->a),
+                      "u * ((uint)t + ", static_cast<uint32_t>(start),
+                      "u) + ", static_cast<uint32_t>(s->b), "u)");
+}
+
 // The one place the op tables turn into an expression: `_UNARY`/`_BINARY`'s
 // "{0}"/"{1}" placeholders, filled.
 std::string Format(const std::string& pattern,
@@ -86,11 +145,21 @@ std::string Format(const std::string& pattern,
 }
 
 // The elementwise arms every emitter shares (`convert`, `compare`, `select`,
-// `clamp` and the two tables), given already-emitted operand expressions.
+// and every op with a per-dtype spelling -- `MslSpelling`, metal_msl.cc),
+// given already-emitted operand expressions.
 std::string ElemExpr(const Sym* s, const std::vector<std::string>& acc,
                      const char* where) {
-  if (s->op == "convert")
+  if (s->op == "convert") {
+    // float -> i64 / u64 saturates (and NaN -> 0) on XLA:CPU; Metal's 64-bit
+    // conversions wrap (`mj_f2l` / `mj_f2ul`, the kernel header).  Every
+    // other pair is the plain cast (Metal saturates its 32-bit converts).
+    const std::string& from = s->args[0]->dtype;
+    const bool ffrom = from == "f32" || from == "f16" || from == "bf16";
+    if (ffrom && (s->extra == "i64" || s->extra == "ui64"))
+      return absl::StrCat(s->extra == "i64" ? "mj_f2l" : "mj_f2ul",
+                          "((float)(", acc[0], "))");
     return absl::StrCat("((", T(s->extra), ")(", acc[0], "))");
+  }
   if (s->op == "compare") {
     auto it = MslCompareOps().find(s->extra);
     if (it == MslCompareOps().end()) MslDecline("compare direction");
@@ -98,20 +167,57 @@ std::string ElemExpr(const Sym* s, const std::vector<std::string>& acc,
   }
   if (s->op == "select")
     return absl::StrCat("(", acc[0], " ? ", acc[1], " : ", acc[2], ")");
-  if (s->op == "clamp")
-    return absl::StrCat("metal::min(metal::max(", acc[1], ", ", acc[0], "), ",
-                        acc[2], ")");
-  // bfloat16: MLX's kernel preamble instantiates the metal:: math library for
-  // bfloat16_t (bf16_math.h) -- but not `sign`, and a bare bfloat argument is
-  // ambiguous between the float and half overloads.  Compute in float; the
-  // typed destination local rounds (sign's values are exact in bf16 anyway).
-  if (s->op == "stablehlo.sign" && s->dtype == "bf16")
-    return absl::StrCat("metal::sign((float)(", acc[0], "))");
-  auto u = MslUnaryOps().find(s->op);
-  if (u != MslUnaryOps().end()) return Format(u->second, acc);
-  auto b = MslBinaryOps().find(s->op);
-  if (b != MslBinaryOps().end()) return Format(b->second, acc);
-  MslDecline(absl::StrCat(where, " ", s->op));
+  // Float max / min / clamp against a CONSTANT that is not a NaN: MLX's
+  // `isnan(x) ? x : (x > y ? x : y)` needs no NaN test of its own then --
+  // with y fixed non-NaN it IS `x <= y ? y : x` (a NaN x fails the compare
+  // and comes through; a -0/+0 tie still answers y), and with x fixed it is
+  // the plain `x > y ? x : y`.  One compare and one select, which is what
+  // keeps a relu or a jnp.clip as cheap as the NaN-dropping metal::max was
+  // (an ALU-bound clip chain measured 1.4x slower with the general form).
+  const bool fl = s->dtype == "f32" || s->dtype == "f16" || s->dtype == "bf16";
+  // ...seen through converts: jnp.clip's python-scalar bounds arrive as a
+  // `convert` of the constant, and a convert of a non-NaN number is one.
+  std::function<bool(const Sym*)> plain_const = [&](const Sym* a) {
+    if (a->kind == SymKind::kElem && a->op == "convert" && a->args.size() == 1)
+      return plain_const(a->args[0]);
+    return a->kind == SymKind::kConst && a->dval == a->dval;
+  };
+  auto fminmax = [&](bool is_max, const Sym* xs, const std::string& x,
+                     const Sym* ys, const std::string& y) -> std::string {
+    const std::string tx = absl::StrCat("((", T(s->dtype), ")(", x, "))");
+    const std::string ty = absl::StrCat("((", T(s->dtype), ")(", y, "))");
+    if (plain_const(ys))
+      return absl::StrCat("((", tx, is_max ? " <= " : " >= ", ty, ") ? ", ty,
+                          " : ", tx, ")");
+    if (plain_const(xs))
+      return absl::StrCat("((", tx, is_max ? " > " : " < ", ty, ") ? ", tx,
+                          " : ", ty, ")");
+    return absl::StrCat(is_max ? "mj_max<" : "mj_min<", T(s->dtype), ">(", x,
+                        ", ", y, ")");
+  };
+  if (fl && (s->op == "stablehlo.maximum" || s->op == "stablehlo.minimum") &&
+      (plain_const(s->args[0]) || plain_const(s->args[1])))
+    return fminmax(s->op == "stablehlo.maximum", s->args[0], acc[0],
+                   s->args[1], acc[1]);
+  if (fl && s->op == "clamp" &&
+      (plain_const(s->args[0]) || plain_const(s->args[2]))) {
+    // minimum(maximum(x, lo), hi), the interpreted handler's order.  The
+    // inner result is never a constant, so only `hi` can simplify the outer.
+    const std::string inner = fminmax(true, s->args[1], acc[1], s->args[0],
+                                      acc[0]);
+    return fminmax(false, s, inner, s->args[2], acc[2]);
+  }
+  // The analyzer admitted the pair (`MslAdmits`); a spelling-less op here is
+  // a recognizer/emitter mismatch, and a decline rather than a guess.
+  const std::string pattern = MslSpelling(s->op, s->dtype);
+  if (pattern.empty()) MslDecline(absl::StrCat(where, " ", s->op));
+  // "{T}" is the operation's own MSL type: the NaN-propagating max/min and
+  // sign are templates instantiated EXPLICITLY, so a float literal next to
+  // a half or bfloat register converts to the register's type rather than
+  // making the call ambiguous (bf16_math.h instantiates the metal:: library
+  // for bfloat16_t, and a bare bfloat argument is ambiguous between the
+  // float and half overloads -- why bf16 `sign` used to compute in float).
+  return Format(absl::StrReplaceAll(pattern, {{"{T}", T(s->dtype)}}), acc);
 }
 
 }  // namespace
@@ -236,6 +342,17 @@ std::string MslPlanned::VecOff(const MslShape& shape, const MslShape* strides,
 
 // msl_scan.py `_coop_off`: the offset for a tensor whose feature (last) dim is
 // chunked -- thread f owns feature g*F + f for component g (loop var `r`).
+//
+// The lane part (every dim but the last) is placed as `VecOff` places it:
+// unit dims dropped, the rest right-aligned to the lane space.  Until 0.12.0
+// the coop twin kept unit dims in place, so a (B, 1, F) value sat on another
+// lane coordinate than the (B, F) state it was a view of: `hn[:, None, :]`
+// stacked beside a (B, F) state made a (B, B) lane space from Bshape, the
+// state and every dot read lane 1 and the stacked write lane 0, and several
+// threadgroups wrote each output element with different values (review
+// round 4, 46/48 elements off at B = 2).  `CheckStateView` already dropped
+// them on the view side; now the offset and the lane space (MslPlanned's
+// coop arm, metal_msl.cc) do too, and `CoopLanePos` says where each dim sits.
 std::string MslPlanned::CoopOff(const MslShape& shape, const MslShape* strides,
                                 int64_t base) const {
   const MslShape& lane = lane_shape_;
@@ -243,25 +360,21 @@ std::string MslPlanned::CoopOff(const MslShape& shape, const MslShape* strides,
   const MslShape sts = strides != nullptr ? *strides : MslRowmajor(shape);
   const int64_t w = shape.empty() ? 1 : shape.back();
   const int64_t fst = shape.empty() ? 0 : sts.back();
-  MslShape lane_dims(shape.begin(),
-                     shape.empty() ? shape.end() : shape.end() - 1);
-  MslShape lane_sts(sts.begin(), shape.empty() ? sts.end() : sts.end() - 1);
-  int64_t pad = static_cast<int64_t>(lane.size()) - 1 -
-                static_cast<int64_t>(lane_dims.size());
-  if (pad < 0) {
-    const size_t n = static_cast<size_t>(-pad);
-    for (size_t i = 0; i < n; i++)
-      if (lane_dims[i] != 1)
-        MslDecline(absl::StrCat("coop shape ", Join(shape), " vs lane ",
-                                Join(lane)));
-    lane_dims.erase(lane_dims.begin(), lane_dims.begin() + n);
-    lane_sts.erase(lane_sts.begin(), lane_sts.begin() + n);
-    pad = 0;
+  MslShape lane_dims, lane_sts;
+  for (size_t i = 0; i + 1 < shape.size(); i++) {
+    if (shape[i] == 1) continue;
+    lane_dims.push_back(shape[i]);
+    lane_sts.push_back(sts[i]);
   }
+  const int64_t pad = static_cast<int64_t>(lane.size()) - 1 -
+                      static_cast<int64_t>(lane_dims.size());
+  if (pad < 0)
+    MslDecline(absl::StrCat("coop shape ", Join(shape), " vs lane ",
+                            Join(lane)));
   std::vector<std::string> terms;
   if (base != 0) terms.push_back(absl::StrCat(base, "u"));
   for (size_t i = 0; i < lane_dims.size(); i++) {
-    if (lane_dims[i] == 1 || lane_sts[i] == 0) continue;
+    if (lane_sts[i] == 0) continue;
     if (lane_dims[i] != lane[i + pad])
       MslDecline(absl::StrCat("coop shape ", Join(shape), " vs lane ",
                               Join(lane)));
@@ -315,6 +428,182 @@ void MslPlanned::CheckStateView(const Sym* s, int64_t pos, bool coop) const {
                             " used as ", Join(s->shape), " strides ",
                             Join(s->strides), " offset ", s->offset,
                             ": register axis mapped onto a lane coordinate"));
+}
+
+// The scalar twin of `CheckStateView`.  A scalar-mode state lives in ONE
+// register per lane, loaded from `init[MslLaneOffset(state shape)]`, and every
+// use of it is emitted as that register -- so a use is correct only when its
+// view addresses, at every lane, the very element that lane loaded: the
+// state's own shape up to unit dims, row-major, offset 0, no stride-0
+// broadcast over a dim the state really has.  (A broadcast over a dim the
+// state does NOT have -- an (F,) or rank-0 state added to a (B, F) value --
+// addresses the same element as the load and is fine.)  Until 0.12.0 the
+// scalar emitter skipped this check, and a view of the loop's own state read
+// the lane's register instead of another lane's: `a + a[0]` answered 2a,
+// `h + h[:, :1]` 2h, `h.T` h -- silent wrong answers in every dtype, where
+// vector and coop mode declined (review-3, notes/msl-dtype-semantics.md).
+// Both offsets are canonical (`MslOffStrided`: base first, then one term per
+// lane coordinate that varies, in order), so equal strings are equal maps.
+void MslPlanned::CheckScalarStateView(const Sym* s, int64_t pos) const {
+  bool ok = false;
+  try {
+    ok = MslOffStrided(s->shape, s->strides, lane_shape_, s->offset) ==
+         MslLaneOffset(arg_shapes[pos], lane_shape_);
+  } catch (const MslUnsupported&) {
+    ok = false;
+  }
+  if (!ok)
+    MslDecline(absl::StrCat("state carry ", pos, " ", Join(arg_shapes[pos]),
+                            " used as ", Join(s->shape), " strides ",
+                            Join(s->strides), " offset ", s->offset,
+                            ": a lane would read another lane's register"));
+}
+
+// The lane coordinate each dim of a vector-mode value sits on, by
+// `VecOff`'s own alignment rule: -1 for a unit dim, -2 for the register
+// (trailing) dim.  A lane scalar's non-unit dims are the trailing lane dims
+// in order; any other value's non-unit dims but the last right-align to the
+// lane space.
+std::vector<int64_t> MslPlanned::VecLanePos(const MslShape& shape) const {
+  const MslShape& lane = lane_shape_;
+  std::vector<int64_t> pos(shape.size(), -1);
+  const bool scalar = LaneScalar(shape);
+  const size_t lead = scalar || shape.empty() ? shape.size() : shape.size() - 1;
+  if (!scalar && !shape.empty()) pos.back() = -2;
+  std::vector<size_t> nz;
+  for (size_t i = 0; i < lead; i++)
+    if (shape[i] != 1) nz.push_back(i);
+  int64_t li = static_cast<int64_t>(lane.size()) -
+               static_cast<int64_t>(nz.size());
+  for (size_t i : nz) pos[i] = li++;   // < 0: no lane coordinate (VecOff declines)
+  return pos;
+}
+
+// The coop twin, by `CoopOff`'s rule: -2 for the feature (last) dim, -1 for
+// a unit dim, and the lane part's non-unit dims right-aligned to the lane
+// space without its feature axis.
+std::vector<int64_t> MslPlanned::CoopLanePos(const MslShape& shape) const {
+  std::vector<int64_t> pos(shape.size(), -1);
+  if (shape.empty()) return pos;
+  pos.back() = -2;
+  std::vector<size_t> nz;
+  for (size_t i = 0; i + 1 < shape.size(); i++)
+    if (shape[i] != 1) nz.push_back(i);
+  int64_t li = static_cast<int64_t>(lane_shape_.size()) - 1 -
+               static_cast<int64_t>(nz.size());
+  for (size_t i : nz) pos[i] = li++;   // < 0: no lane coordinate (CoopOff declines)
+  return pos;
+}
+
+// A dot is emitted from its DATA's lane layout: at each lane, the data's
+// registers there (vector) or the data row staged through threadgroup memory
+// (coop), contracted with the weight, the output feature on the register
+// axis (coop: on the feature thread) -- whatever the dot's own shape says.
+// That is the value the program means only while every non-unit dim of the
+// dot sits where that layout puts the value it IS: the output-feature
+// (kReg) dim on the register axis, a dim following a data dim (kData) on
+// that data dim's lane coordinate, and a dim a broadcast inserted (kOne) on
+// a lane coordinate the data does not vary along.  `TransposeSym` permutes a
+// dot's roles and `Broadcasted` inserts kOne dims anywhere, keeping the
+// sizes.  Until 0.12.0 the coop emitter checked none of it -- `(h @ W).T`
+// computed `h @ W` (64/64 of a square state wrong, and its gradient), a
+// `broadcast_in_dim` putting a dim between lane dims read the data's own
+// coordinate -- and the vector emitter only the reg-last / ascending order
+// below, which a broadcast between lane dims passes (review round 4,
+// notes/msl-dtype-semantics.md: silent wrong answers, METALJAX_MSL=0 exact).
+// Unit dims address nothing and are skipped.
+void MslPlanned::CheckDotView(const Sym* s, bool coop) const {
+  const Sym* d = s->data;
+  const std::vector<int64_t> po =
+      coop ? CoopLanePos(s->shape) : VecLanePos(s->shape);
+  const std::vector<int64_t> pd =
+      coop ? CoopLanePos(d->shape) : VecLanePos(d->shape);
+  std::set<int64_t> varying, covered;
+  for (size_t i = 0; i + 1 < d->shape.size(); i++)
+    if (d->shape[i] != 1) varying.insert(pd[i]);
+  std::string why;
+  if (s->roles.size() != s->shape.size()) why = "a role per dim";
+  for (size_t j = 0; j < s->shape.size() && why.empty(); j++) {
+    if (s->shape[j] == 1) continue;
+    const MslRole& r = s->roles[j];
+    if (r.kind == RoleKind::kReg) {
+      if (po[j] != -2) why = absl::StrCat("output-feature dim ", j,
+                                          " off the register axis");
+    } else if (r.kind == RoleKind::kData) {
+      const bool lane_dim =
+          r.idx >= 0 && r.idx + 1 < static_cast<int64_t>(d->shape.size());
+      if (!lane_dim || po[j] < 0 || po[j] != pd[r.idx]) {
+        why = absl::StrCat("dim ", j, " on lane ", po[j], ", its data dim ",
+                           r.idx, " on lane ", lane_dim ? pd[r.idx] : -1);
+      } else {
+        covered.insert(pd[r.idx]);
+      }
+    } else if (r.kind == RoleKind::kOne) {
+      if (po[j] < 0 || varying.count(po[j]))
+        why = absl::StrCat("broadcast dim ", j, " on lane ", po[j],
+                           ", which the data varies along");
+    } else {
+      why = "a weight role on the output";
+    }
+  }
+  if (why.empty() && covered != varying) why = "a data lane dim unmapped";
+  if (!why.empty()) {
+    std::vector<std::string> rs;
+    for (const MslRole& r : s->roles)
+      rs.push_back(r.kind == RoleKind::kData
+                       ? absl::StrCat("d", r.idx)
+                       : (r.kind == RoleKind::kReg
+                              ? "reg"
+                              : (r.kind == RoleKind::kOne ? "one" : "w")));
+    MslDecline(absl::StrCat("dot viewed as ", Join(s->shape), " roles ",
+                            absl::StrJoin(rs, ","), " of data ",
+                            Join(d->shape), ": ", why));
+  }
+}
+
+// A register reduce is emitted from its INNER value's lane layout -- the
+// registers of `inner` at this lane, summed -- whatever its own shape says.
+// That is the value the program means only while every dim of the result
+// sits on the lane coordinate of the inner dim it is (`Sym::rmap`).  A
+// transpose of the result across lane dims, or a broadcast that moved its
+// dims to other lane coordinates, kept the shape's SIZES and lost the rest:
+// on a square lane space `sum(x, -1).T` read `sum(x, -1)`, and a reduce of a
+// (4, 3) read broadcast as `s[:, None, None]` over a (4, 4) lane space read
+// the read's own coordinate (lane 1) where the program indexes lane 0 --
+// silent wrong answers until 0.12.0 (notes/msl-dtype-semantics.md).
+// Coop and scalar mode emit no register reduce.
+void MslPlanned::CheckRedRegView(const Sym* s) const {
+  const Sym* in = s->inner;
+  const std::vector<int64_t> ps = VecLanePos(s->shape);
+  const std::vector<int64_t> pi = VecLanePos(in->shape);
+  std::set<int64_t> varying;   // lane coordinates the inner value varies on
+  for (size_t j = 0; j + 1 < in->shape.size(); j++)
+    if (in->shape[j] != 1) varying.insert(pi[j]);
+  std::set<int64_t> covered;
+  std::string why;
+  for (size_t i = 0; i < s->shape.size() && why.empty(); i++) {
+    if (s->shape[i] == 1) continue;
+    const int64_t j = i < s->rmap.size() ? s->rmap[i] : -2;
+    if (j == -2) {
+      why = "no dim map";
+    } else if (j == -1) {
+      // A broadcast dim: the value must not vary along its coordinate.
+      if (ps[i] != -2 && varying.count(ps[i])) why = "broadcast onto a lane "
+                                                     "dim the operand varies on";
+    } else if (j + 1 >= static_cast<int64_t>(in->shape.size()) || ps[i] < 0 ||
+               ps[i] != pi[j]) {
+      why = absl::StrCat("dim ", i, " on lane ", ps[i], ", its operand dim ",
+                         j, " on lane ", j < static_cast<int64_t>(pi.size())
+                                             ? pi[j] : -1);
+    } else {
+      covered.insert(pi[j]);
+    }
+  }
+  if (why.empty() && covered != varying) why = "an operand lane dim unmapped";
+  if (!why.empty())
+    MslDecline(absl::StrCat("register reduce viewed as ", Join(s->shape),
+                            " map ", Join(s->rmap), " of ",
+                            Join(in->shape), ": ", why));
 }
 
 // ============================================================ scalar (affine)
@@ -391,7 +680,7 @@ std::string MslPlanned::EmitScalar() {
     if (s->kind == SymKind::kConst) {
       v = MslLiteral(s);
     } else if (s->kind == SymKind::kCounter) {
-      v = absl::StrCat("(", s->a, " * ((int)t + ", start, ") + ", s->b, ")");
+      v = CounterExpr(s, start, trip);
     } else if (s->kind == SymKind::kLeaf) {
       if (s->leaf == LeafKind::kRead) {
         v = ReadName(s);
@@ -399,6 +688,7 @@ std::string MslPlanned::EmitScalar() {
         const int64_t pos = s->source.carry;
         auto st = state_args_.find(pos);
         if (st != state_args_.end()) {
+          CheckScalarStateView(s, pos);
           v = absl::StrCat("st", st->second);
         } else {
           v = Whole(s).name;
@@ -550,19 +840,26 @@ std::string MslPlanned::EmitVector() {
     for (size_t i = 0; i + 1 < roles.size(); i++) dorder.push_back(roles[i].idx);
     if (!std::is_sorted(dorder.begin(), dorder.end()))
       MslDecline("dot output lane dims permuted");
+    CheckDotView(s, false);
     const EVal d = emit(s->data);
     if (d.second != s->csize) MslDecline("dot data register width mismatch");
     const int wsid = SourceKey(s->weight->source);
     const MslShape& wstrides = s->weight->strides;
-    const int64_t pad = static_cast<int64_t>(lane_shape_.size()) -
-                        (static_cast<int64_t>(s->data->shape.size()) - 1);
+    // A batched weight dim follows a data dim: its lane coordinate is the
+    // one `VecOff` gives that data dim (unit dims dropped).  Until 0.12.0
+    // this was `idx + (lane rank - data lane rank)`, which an interior unit
+    // dim in the data shifted: a batched einsum over a (4, 1, 3) state, on
+    // the (4, 4) space that state makes, read lane 0's weights where its
+    // data sits on lane 1 (round 4's audit, 8/12 wrong).
+    const std::vector<int64_t> dpos = VecLanePos(s->data->shape);
     std::vector<std::string> terms;
     for (size_t wdim = 0; wdim < s->widx.size(); wdim++) {
       const int64_t st = wstrides[wdim];
       const MslRole& role = s->widx[wdim];
       if (role.kind == RoleKind::kData) {
         if (s->data->shape[role.idx] == 1) continue;
-        terms.push_back(absl::StrCat("c", role.idx + pad, " * ", st, "u"));
+        if (dpos[role.idx] < 0) MslDecline("batched dot dim off the lane space");
+        terms.push_back(absl::StrCat("c", dpos[role.idx], " * ", st, "u"));
       } else if (role.kind == RoleKind::kC) {
         terms.push_back(absl::StrCat("(uint)cc * ", st, "u"));
       } else {
@@ -617,8 +914,7 @@ std::string MslPlanned::EmitVector() {
         v = {MslLiteral(s), 1};
         break;
       case SymKind::kCounter:
-        v = {absl::StrCat("(", s->a, " * ((int)t + ", start, ") + ", s->b, ")"),
-             1};
+        v = {CounterExpr(s, start, trip), 1};
         break;
       case SymKind::kLeaf: {
         if (s->leaf == LeafKind::kRead) {
@@ -659,6 +955,7 @@ std::string MslPlanned::EmitVector() {
         break;
       }
       case SymKind::kRedReg: {
+        CheckRedRegView(s);
         const EVal iv = emit(s->inner);
         const int64_t true_w =
             s->inner->shape.empty() ? 1 : s->inner->shape.back();
@@ -671,11 +968,35 @@ std::string MslPlanned::EmitVector() {
         body_.push_back(absl::StrCat("  ", T(s->dtype), " ", name, ";"));
         if (iv.second == 1) {
           body_.push_back(absl::StrCat("  ", name, " = ", iv.first, ";"));
+        } else if ((s->dtype == "bf16" || s->dtype == "f16") &&
+                   iv.second > kXlaCpuReduceWindow) {
+          // A 16-bit float sum past 32 registers is not one sequential fold
+          // on XLA:CPU: TreeReductionRewriter (MslPlan::xla_cpu_reduce,
+          // runtime/msl.cc) folds 32-wide windows, kSame-padded, each from
+          // +0, then the window results the same way.  Measured on the
+          // sequential spelling (round 1's binary, tests/msl_cases.py
+          // `redreg-tree-*`): bf16 W=33 8/24 outputs off (16/24 with a
+          // multiply), W=64 22/24 (16/24), f16 W=33 11/24, W=64 21/24, a few
+          // ULP each (METALJAX_MSL=0, whose MLX row reduce is sequential
+          // here too, the same).  f32 keeps the sequential fold
+          // (reassociation-level, like every f32 sum here).
+          body_.push_back(absl::StrCat("  {", TreeRegSum(iv.first, iv.second,
+                                                         T(s->dtype), name),
+                                       " }"));
         } else {
+          // An i32/i64 sum wraps (`MslSpelling`'s add); every other dtype
+          // keeps Stage 1's `+=`.
+          const std::string term = absl::StrCat(iv.first, "[r]");
+          const std::string step =
+              s->dtype == "i32" || s->dtype == "i64"
+                  ? absl::StrCat("_s = ", Format(MslSpelling("stablehlo.add",
+                                                             s->dtype),
+                                                 {"_s", term}))
+                  : absl::StrCat("_s += ", term);
           body_.push_back(absl::StrCat(
               "  { ", T(s->dtype), " _s = (", T(s->dtype), ")0; ",
-              "for (int r = 0; r < ", iv.second, "; r++) _s += ", iv.first,
-              "[r]; ", name, " = _s; }"));
+              "for (int r = 0; r < ", iv.second, "; r++) ", step, "; ", name,
+              " = _s; }"));
         }
         v = {name, 1};
         break;
@@ -697,24 +1018,19 @@ std::string MslPlanned::EmitVector() {
           std::string expr;
           if (s->shape[s->axis] == 1) {
             expr = absl::StrCat("(", T(s->dtype), ")", s->start);
-          } else if (lane_scalar) {
-            // The iota axis is a lane axis: its coordinate is the axis' rank
-            // among the non-unit dims, right-aligned to the lane space.
-            int64_t nnz = 0, before = 0;
-            for (size_t i = 0; i < s->shape.size(); i++) {
-              if (s->shape[i] == 1) continue;
-              nnz++;
-              if (static_cast<int64_t>(i) < s->axis) before++;
-            }
-            const int64_t li =
-                static_cast<int64_t>(lane_shape_.size()) - nnz + before;
+          } else {
+            // The iota axis is a lane axis: the coordinate `VecOff` puts
+            // that dim on -- unit dims dropped, the rest right-aligned (a
+            // lane scalar's dims are all lane dims; any other value's are all
+            // but its register dim).  Until 0.12.0 the register-vector arm
+            // aligned the axis without dropping unit dims: on the (B, B) lane
+            // space a (B, 1, F) stacked value makes, the iota of
+            // `(hn + arange(B)[:, None])[:, None, :]` read lane 0 where every
+            // other value sits on lane 1 (review round 4, 27/36 off).
+            const int64_t li = VecLanePos(s->shape)[s->axis];
+            if (li < 0) MslDecline("iota axis off the lane space");
             expr = absl::StrCat("(", T(s->dtype), ")(c", li, " + ", s->start,
                                 ")");
-          } else {
-            const int64_t pad = static_cast<int64_t>(lane_shape_.size()) -
-                                (static_cast<int64_t>(s->shape.size()) - 1);
-            expr = absl::StrCat("(", T(s->dtype), ")(c", s->axis + pad, " + ",
-                                s->start, ")");
           }
           body_.push_back(
               absl::StrCat("  ", T(s->dtype), " ", name, " = ", expr, ";"));
@@ -793,16 +1109,34 @@ std::string MslPlanned::EmitVector() {
           MslDecline("partial stack write");
       if (static_cast<int64_t>(val->parts.size()) != vshape[vaxis])
         MslDecline("partial stack write");
-      MslShape st_sub;
-      for (size_t i2 = 0; i2 < st_t.size(); i2++)
-        if (static_cast<int64_t>(i2) != vaxis) st_sub.push_back(st_t[i2]);
+      // A part is the update block DUS wrote, right-aligned to the target:
+      // part dim i is target dim i - (part rank - target rank), written at
+      // that dim's stride; the stack axis (the part's constant `base_off`)
+      // and any dim left of the target at stride 0, and both must be unit
+      // in the part.  For an axis-0 stack whose parts have the target's rank
+      // (or one less, the axis squeezed away) this is the right-aligned
+      // target-minus-axis strides used until 0.12.0, string for string; a
+      // `broadcast_in_dim` that moves the axis (`Broadcasted`, which then
+      // broadcasts the parts to full rank) needed the general form -- the
+      // old one wrote such a stack's rows at the wrong strides (review
+      // round 4).
+      const int64_t P = static_cast<int64_t>(per_shape.size());
       for (const auto& kv : val->parts) {
         const EVal p = emit(kv.second);
-        MslShape st_al = st_sub;
-        while (st_al.size() < kv.second->shape.size())
-          st_al.insert(st_al.begin(), 0);
-        st_al.erase(st_al.begin(),
-                    st_al.begin() + (st_al.size() - kv.second->shape.size()));
+        const MslShape& ps = kv.second->shape;
+        const int64_t m = static_cast<int64_t>(ps.size());
+        MslShape st_al(ps.size(), 0);
+        for (int64_t i2 = 0; i2 < m; i2++) {
+          const int64_t t = i2 - (m - P);
+          if (t < 0 || t == vaxis) {
+            if (ps[i2] != 1)
+              MslDecline(absl::StrCat("stack part ", Join(ps),
+                                      " not unit at the stack axis of ",
+                                      Join(val->shape)));
+            continue;
+          }
+          st_al[i2] = st_t[t];
+        }
         const std::string off2 = VecOff(kv.second->shape, &st_al, 0);
         const int64_t base_off = kv.first * ax_stride;
         if (p.second > 1) {
@@ -1043,8 +1377,7 @@ std::string MslPlanned::EmitCoop() {
         v = {MslLiteral(s), 1};
         break;
       case SymKind::kCounter:
-        v = {absl::StrCat("(", s->a, " * ((int)t + ", start, ") + ", s->b, ")"),
-             1};
+        v = {CounterExpr(s, start, trip), 1};
         break;
       case SymKind::kLeaf: {
         if (s->leaf == LeafKind::kRead) {
@@ -1090,6 +1423,11 @@ std::string MslPlanned::EmitCoop() {
         break;
       }
       case SymKind::kDot: {
+        // The dot's own dims must sit where its data's layout computes it
+        // (a transposed or broadcast dot does not) -- checked BEFORE the CSE
+        // below, whose key has no roles: `(h @ W).T` would otherwise be
+        // served `h @ W`.
+        CheckDotView(s, true);
         // Structural CSE: the same dot may appear once per residual stack
         // differing only in unit dims; the per-thread scalar value is the
         // same.
@@ -1098,8 +1436,13 @@ std::string MslPlanned::EmitCoop() {
             "dotval|", reinterpret_cast<uintptr_t>(s->data), "|", wsid, "|");
         for (const MslRole& r : s->widx)
           absl::StrAppend(&dkey, static_cast<int>(r.kind), ":", r.idx, ",");
+        // ...but the same WINDOW of the weight: its strides too (until
+        // 0.12.0 the key had offset and shape only, and `h @ W` and
+        // `h @ W.T` -- one square weight read at two views -- shared the
+        // first dot's value, a silent wrong answer), and the result dtype.
         absl::StrAppend(&dkey, "|", s->weight->offset, "|",
-                        Join(s->weight->shape));
+                        Join(s->weight->shape), "|", Join(s->weight->strides),
+                        "|", s->dtype);
         auto dhit = dot_memo_.find(dkey);
         if (dhit != dot_memo_.end()) return dhit->second;
         const std::string shname = shared_.at(s->data);

@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -23,22 +24,73 @@ namespace metaljax {
 
 namespace {
 
-// ops/elementwise._int_trunc_div: C-style (truncated) integer division.
-// The Python handler takes the sign off the magnitudes and puts it back,
-// on the assumption that floor_divide floors -- which MLX's does NOT for
-// integers (it forwards to `divide`, and integer division truncates
-// toward zero already, measured: mx.floor_divide(-7, 2) == -3). The two
-// spellings therefore agree everywhere except at INT_MIN, where abs()
-// wraps to itself and the sign flip is real: metaljax answers
-// int8(-128)/2 == 64 where XLA says -64. That is a pre-existing property
-// of the Python engine, and this is a transliteration of it -- the
-// differential test pins the two engines to each other, INT_MIN included.
+// stablehlo.divide / stablehlo.remainder on integers, as XLA:CPU computes
+// them (xla/service/elemental_ir_emitter.cc `EmitIntegerDivide` /
+// `EmitIntegerRemainder`): truncated division, with the two cases C leaves
+// undefined given answers --
+//
+//   x / 0 == -1 (all-ones unsigned)      x % 0 == x
+//   INT_MIN / -1 == INT_MIN              INT_MIN % -1 == 0
+//
+// -- by dividing by a SAFE divisor (1 wherever the real one is 0, or -1
+// under INT_MIN) and selecting.  The divide itself is MLX's integer
+// floor_divide, which is the Divide primitive, Metal's own `x / y`
+// (truncating; measured: mx.floor_divide(-7, 2) == -3).  Metal's `/` on its
+// own answered -sign(x) for x / 0 at 32 bits and narrower, all-ones unsigned
+// for x != 0 but 0 for 0 / 0, and 0 at 64 bits -- and what a divide by a
+// divisor the compiler can PROVE zero answers (`x / (x - x)`) is whatever the
+// shader compiler folded it to.  Matched to XLA:CPU at Oleg's rule
+// (2026-11-02: our bug, not present in stock jax -- fixed at a cost); the
+// msl_scan kernel spells the same selects (`mj_div`, metal_msl.cc), so both
+// paths are one again, and jnp's // and % (built on these) follow: x // 0 is
+// -2 for signed x != 0 and -1 for 0 // 0, as on CPU.
+//
+// The remainder is `a - (a / bs) * bs` on the safe divisor `bs`: no product
+// there can overflow (|q * bs| <= |a|), which the old `a - (a / b) * b` did
+// at INT_MIN % -1.  (The Python engine's handler, transliterated until
+// 0.12.0, divided MAGNITUDES -- abs(INT_MIN) wraps -- and answered
+// int8(-128) / 2 == 64.)
+struct IntSafeDiv {
+  mx::array q;      // a / bs, truncated
+  mx::array bs;     // the safe divisor
+  mx::array zero;   // b == 0
+  mx::array ones;   // -1 in the operand's type: XLA's x / 0
+};
+
+// One constant per value, shared by the tests and the selects: every scalar
+// is an input of the fused kernel MLX's compile builds (`max_compile_arrays`,
+// 24), so a divide spends three (unsigned) or four (signed) of them.
+IntSafeDiv int_safe_div(const mx::array& a, const mx::array& b) {
+  const mx::Dtype dt = a.dtype();
+  // -1 in the operand's own type: all-ones for every width, signed or not
+  // (int64 -1 converts modulo 2^n into each unsigned type).
+  mx::array ones = mx::array(int64_t{-1}, dt);
+  mx::array zero = mx::equal(b, mx::array(0, dt));
+  mx::array unsafe = zero;
+  if (!is_unsigned(dt)) {
+    const int64_t lo = dt == mx::int8    ? INT8_MIN
+                       : dt == mx::int16 ? INT16_MIN
+                       : dt == mx::int32 ? INT32_MIN
+                                         : INT64_MIN;
+    unsafe = mx::logical_or(
+        zero, mx::logical_and(mx::equal(b, ones),
+                              mx::equal(a, mx::array(lo, dt))));
+  }
+  mx::array bs = mx::where(unsafe, mx::array(1, dt), b);
+  mx::array q = mx::floor_divide(a, bs);
+  return {std::move(q), std::move(bs), std::move(zero), std::move(ones)};
+}
+
 mx::array int_trunc_div(const mx::array& a, const mx::array& b) {
-  if (is_unsigned(a.dtype())) return mx::floor_divide(a, b);
-  mx::array q = mx::floor_divide(mx::abs(a), mx::abs(b));
-  mx::array neg = mx::not_equal(mx::less(a, weak_int(0, a)),
-                                mx::less(b, weak_int(0, b)));
-  return mx::astype(mx::where(neg, mx::negative(q), q), a.dtype());
+  IntSafeDiv d = int_safe_div(a, b);
+  return mx::where(d.zero, d.ones, d.q);
+}
+
+mx::array int_trunc_rem(const mx::array& a, const mx::array& b) {
+  IntSafeDiv d = int_safe_div(a, b);
+  mx::array r =
+      mx::astype(mx::subtract(a, mx::multiply(d.q, d.bs)), a.dtype());
+  return mx::where(d.zero, a, r);
 }
 
 // ops/elementwise._popcount: SWAR, in u64 for 64-bit operands and in u32
@@ -423,9 +475,22 @@ bool Program::step_elementwise(const Entry& e,
             make_complex(mx::divide(re, m), mx::divide(im, m)));
         break;
       }
-      env[e.outs[0]] = is_float(x.dtype())
-                           ? mx::where(mx::isnan(x), x, mx::sign(x))
-                           : mx::sign(x);
+      // A zero maps to ITSELF, -0 included, as on XLA:CPU and in the msl
+      // kernel (`mj_sign`); MLX's Sign is (x > 0) - (x < 0), +0 for -0.
+      // The zero arm is `x * 0`, not `x`: Metal's compare flushes an f32 or
+      // bf16 subnormal (`x == 0` holds), and XLA:CPU answers its SIGNED
+      // ZERO there (sign(1e-40) is +0, sign(-1e-40) -0; mj_sign's bit test)
+      // -- which the flushing multiply gives, where `x` would hand back the
+      // subnormal itself.  An f16 subnormal is no zero to Metal and maps to
+      // +-1, as on CPU.  A NaN keeps its own bits (the outer arm).
+      if (is_float(x.dtype())) {
+        const mx::array z = weak(0.0, x);
+        env[e.outs[0]] = mx::where(
+            mx::isnan(x), x,
+            mx::where(mx::equal(x, z), mx::multiply(x, z), mx::sign(x)));
+      } else {
+        env[e.outs[0]] = mx::sign(x);
+      }
       break;
     }
     case kRoundAfz: {
@@ -530,15 +595,14 @@ bool Program::step_elementwise(const Entry& e,
     }
     case kRemainder: {
       // _remainder: StableHLO's remainder takes the sign of the
-      // DIVIDEND (C's fmod, truncated division); the integer arm rides on
-      // int_trunc_div, the float arm is `float_remainder` (its note says
-      // why it is a kernel of its own).
+      // DIVIDEND (C's fmod, truncated division); the integer arm is
+      // int_trunc_rem (XLA:CPU's x % 0 == x, INT_MIN % -1 == 0), the float
+      // arm is `float_remainder` (its note says why it is a kernel of its
+      // own).
       const mx::array& a = in(0);
       const mx::array& b = in(1);
       if (is_int(a.dtype())) {
-        env[e.outs[0]] = mx::astype(
-            mx::subtract(a, mx::multiply(int_trunc_div(a, b), b)),
-            a.dtype());
+        env[e.outs[0]] = int_trunc_rem(a, b);
       } else {
         env[e.outs[0]] = float_remainder(a, b);
       }
@@ -595,6 +659,36 @@ bool Program::step_elementwise(const Entry& e,
       // the storage dtype itself. Casting to the storage first would round
       // TWICE -- f32 -> f16 -> f8E4M3FN is not f32 -> f8E4M3FN -- and would
       // put a saturating float->int cast in front of the 4-bit wrap.
+      if (!is_emulated(at[0]) &&
+          (dtype_of(at[0]) == mx::int64 || dtype_of(at[0]) == mx::uint64) &&
+          mx::issubdtype(x.dtype(), mx::floating)) {
+        // float -> i64 / u64: XLA:CPU saturates (a negative to 0 for u64,
+        // NaN -> 0); Metal's 64-bit conversions wrap (f32 1e20 -> i64 read
+        // 7766281635539976192, bf16 1e20 -> u64 16717361816799281152).  Its
+        // 32-bit conversions saturate already.  x64-only (the msl kernel's
+        // spelling is mj_f2l / mj_f2ul).
+        const mx::array f =
+            x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
+        if (dtype_of(at[0]) == mx::int64) {
+          mx::array r = mx::astype(f, mx::int64);
+          r = mx::where(
+              mx::greater_equal(f, mx::array(9223372036854775808.0f)),
+              mx::array(std::numeric_limits<int64_t>::max(), mx::int64), r);
+          r = mx::where(
+              mx::less_equal(f, mx::array(-9223372036854775808.0f)),
+              mx::array(std::numeric_limits<int64_t>::min(), mx::int64), r);
+          env[e.outs[0]] = mx::where(mx::isnan(f), mx::array(0, mx::int64), r);
+        } else {
+          mx::array r = mx::astype(f, mx::uint64);
+          r = mx::where(
+              mx::greater_equal(f, mx::array(18446744073709551616.0f)),
+              mx::array(std::numeric_limits<uint64_t>::max(), mx::uint64), r);
+          // !(f > 0): a negative, a zero and a NaN all answer 0
+          env[e.outs[0]] = mx::where(mx::greater(f, mx::array(0.0f)), r,
+                                     mx::array(0, mx::uint64));
+        }
+        break;
+      }
       env[e.outs[0]] = is_emulated(at[0]) ? x : mx::astype(x, dtype_of(at[0]));
       break;
     }

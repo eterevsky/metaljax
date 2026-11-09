@@ -21,6 +21,7 @@ Licensed under the Apache License, Version 2.0.
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -55,15 +56,178 @@ void MslDecline(std::string what) {
 // table spelled it bare until 0.11.2).  It computes in float for every float
 // dtype: fmod's result is always representable in its operands' own format,
 // so the typed destination local rounds nothing.
+//
+// The rest are the dtype semantics a bare MSL builtin gets wrong (the audit
+// in notes/msl-dtype-semantics.md; every one was a silent wrong answer before
+// 0.12.0):
+//
+// * `mj_expm1` splits where the interpreted handler does (dtypes.cc
+//   `expm1_f32`: `|x| < 0.25 ? expm1(x) : exp(x) - 1`): outside the window
+//   it IS `precise::exp(x) - 1`, bit for bit what the interpreted body
+//   computes there (a NaN included, which fails the window test on both
+//   paths), and inside it is Kahan's expm1, `(u - 1) * (x / log(u))` with
+//   `u == 1` answering x (so -0 stays -0).  Until 0.12.0 the kernel ran
+//   Kahan's formula everywhere: NaN at x = +inf and past ~88.7 (x / log(u)
+//   is 0 and inf * 0 NaN), -0 for x -> -inf where XLA:CPU says -1, and
+//   2-6 ULP away from the interpreted path on most of |x| >= 0.25 (elu /
+//   celu / selu read 2 ULP off XLA:CPU).  Inside the window Kahan's and
+//   MLX's own expm1f (Juffa's polynomial, which the interpreted path runs
+//   there) still differ by an ULP or two: a transcendental, where the tests
+//   hold the kernel to an ULP budget instead.  The bit-for-bit claim is
+//   f32's: an f16/bf16 expm1 runs this f32 split and rounds, where the
+//   interpreted path runs MLX's mx::expm1 on the half type unsplit -- an
+//   ULP apart at most, inside the tests' budget.
+// * `mj_log1p` is MLX's own `log1p` (kernels/utils.h, the Goldberg
+//   rearrangement the interpreted handler's mx::log1p runs) with the log
+//   spelled `precise::` as MLX's -fno-fast-math metallib compiles it.
+//   `log(1 + x)`, the spelling it replaces, is 0 for |x| below 2^-24 and
+//   up to 20 % off around 1e-7 (log1p(1e-7) read 1.19e-7), and turns -0
+//   into +0.  Computed in float for every float dtype, as MLX's half
+//   overload resolution and its bfloat overload do.
+// * `mj_max` / `mj_min` are MLX's Maximum / Minimum on floats, operand for
+//   operand (kernels/binary_ops.h: `isnan(x) ? x : (x > y ? x : y)`), so a
+//   kernel and the interpreted body agree bit for bit -- NaN propagation
+//   included, where `metal::max` / `metal::min` return the non-NaN operand
+//   (fmax semantics: relu(NaN) read 0, clip(NaN) read the bound), and the
+//   -0/+0 tie included (MLX returns the SECOND operand on a tie; XLA:CPU's
+//   choice differs, a pending fork decision -- the kernel follows the
+//   interpreted path, not beyond it).  `a != a` is `isnan` (kernels are
+//   built in MLX's Safe math mode) and also resolves for bfloat16_t.
+//   Spelled `(a > b || isnan(a)) ? a : b`, the same function as MLX's
+//   nested ternary with one select fewer: measured 0.39 vs 0.51 ms on a
+//   256-max-per-thread kernel (metal::max itself: 0.71 -- Safe mode's maxNum
+//   is not the cheap one), bit-identical on every special-value pair.
+// * `mj_sign` is stablehlo.sign on floats as XLA:CPU computes it: a NaN maps
+//   to itself, +-1 for every nonzero finite or infinite value -- and a zero
+//   to ITSELF, -0 included, which is why the test reads the bits.  An f32
+//   (and bf16, whose exponent range is f32's) subnormal answers its signed
+//   zero, as XLA:CPU does (measured: sign(1e-40) is +0, sign(-1e-40) -0);
+//   f16 widens to f32 first, where its subnormals are normal numbers, so
+//   they map to +-1.
+//   `metal::sign` answered 0 for a NaN and +0 for -0; the half and bfloat
+//   overloads go through float (a bfloat-typed bit test crashed Metal's
+//   shader compiler service, XPC_ERROR_CONNECTION_INTERRUPTED).
+// * `mj_f2l` / `mj_f2ul` are float -> i64 / u64 converts as XLA:CPU
+//   computes them: saturating at the type's bounds (a negative to 0 for
+//   u64), a NaN to 0.  Metal's own 64-bit conversions do not saturate:
+//   f32 -> i64 wraps past 2^63 (1e20 read 7766281635539976192, -9.3e18 read
+//   9146743772980183040), a bf16 1e20 -> u64 read 16717361816799281152.  Its
+//   32-bit conversions saturate already.
+// * `mj_div` is stablehlo.divide on integers as XLA:CPU computes it
+//   (elemental_ir_emitter.cc `EmitIntegerDivide`): x / 0 is -1 (all-ones
+//   unsigned) and INT_MIN / -1 is INT_MIN, by dividing by a SAFE divisor
+//   (1 where the real one is 0, or -1 under INT_MIN) and selecting -- the
+//   interpreted handler's spelling too (ops_elementwise.cc `int_safe_div`).
+//   Metal's `/` answered -sign(x) for x / 0 at 32 bits and narrower, 0 for
+//   an unsigned 0 / 0 and anything at 64 bits, and a divisor the shader
+//   compiler could PROVE zero (`x / (x - x)`) was UB it folded at will.  The
+//   8- and 16-bit types promote to `int`, where -128 / -1 is 128 and the
+//   truncating cast gives XLA's INT_MIN back: only the zero needs a guard.
+// * `mj_*_bits` materialize a NaN constant whose sign or payload is not the
+//   canonical `NAN`'s.  Through a volatile, so the shader compiler cannot
+//   fold it: folded, `x + c` kept c's payload where the GPU's arithmetic --
+//   and with it the interpreted body, which holds the constant in a buffer
+//   -- canonicalizes it; a select or a concat still moves the exact bits,
+//   as XLA:CPU does (`Sym::fbits` has the interpreted path's bf16 select).
 const char kMslKernelHeader[] = R"(
 static inline float mj_expm1(float x) {
+    if (!(metal::fabs(x) < 0.25f)) return metal::precise::exp(x) - 1.0f;
     float u = metal::precise::exp(x);
-    float d = u - 1.0f;
-    return (u == 1.0f) ? x : d * (x / metal::precise::log(u));
+    if (u == 1.0f) return x;
+    return (u - 1.0f) * (x / metal::precise::log(u));
 }
 static inline float mj_fmod(float a, float b) {
     float r = metal::precise::fmod(metal::abs(a), metal::abs(b));
     return (r == 0.0f) ? a * 0.0f : ((a < 0.0f) ? -r : r);
+}
+static inline float mj_log1p(float x) {
+    float xp1 = 1.0f + x;
+    if (xp1 == INFINITY) return INFINITY;
+    if (xp1 == 1.0f) return x;
+    return x * (metal::precise::log(xp1) / (xp1 - 1.0f));
+}
+template <typename T> static inline T mj_max(T a, T b) {
+    return (a > b || a != a) ? a : b;
+}
+template <typename T> static inline T mj_min(T a, T b) {
+    return (a < b || a != a) ? a : b;
+}
+static inline float mj_sign(float x) {
+    uint b = as_type<uint>(x);
+    if (x != x) return x;
+    if ((b & 0x7F800000u) == 0u) return as_type<float>(b & 0x80000000u);
+    return (b >> 31) ? -1.0f : 1.0f;
+}
+static inline half mj_sign(half x) {
+    return (x != x) ? x : (half)mj_sign((float)x);
+}
+static inline bfloat16_t mj_sign(bfloat16_t x) {
+    return (x != x) ? x : (bfloat16_t)mj_sign((float)x);
+}
+static inline long mj_f2l(float x) {
+    if (x != x) return 0l;
+    if (x >= 9223372036854775808.0f) return 9223372036854775807l;
+    if (x <= -9223372036854775808.0f) return -9223372036854775807l - 1l;
+    return (long)x;
+}
+static inline ulong mj_f2ul(float x) {
+    if (!(x > 0.0f)) return 0ul;
+    if (x >= 18446744073709551616.0f) return 18446744073709551615ul;
+    return (ulong)x;
+}
+static inline char mj_div(char x, char y) {
+    bool z = y == (char)0;
+    char q = (char)(x / (z ? (char)1 : y));
+    return z ? (char)-1 : q;
+}
+static inline short mj_div(short x, short y) {
+    bool z = y == (short)0;
+    short q = (short)(x / (z ? (short)1 : y));
+    return z ? (short)-1 : q;
+}
+static inline int mj_div(int x, int y) {
+    bool z = y == 0;
+    bool o = x == (-2147483647 - 1) && y == -1;
+    int q = x / ((z || o) ? 1 : y);
+    return z ? -1 : q;
+}
+static inline long mj_div(long x, long y) {
+    bool z = y == 0l;
+    bool o = x == (-9223372036854775807l - 1l) && y == -1l;
+    long q = x / ((z || o) ? 1l : y);
+    return z ? -1l : q;
+}
+static inline uchar mj_div(uchar x, uchar y) {
+    bool z = y == (uchar)0;
+    uchar q = (uchar)(x / (z ? (uchar)1 : y));
+    return z ? (uchar)0xFF : q;
+}
+static inline ushort mj_div(ushort x, ushort y) {
+    bool z = y == (ushort)0;
+    ushort q = (ushort)(x / (z ? (ushort)1 : y));
+    return z ? (ushort)0xFFFF : q;
+}
+static inline uint mj_div(uint x, uint y) {
+    bool z = y == 0u;
+    uint q = x / (z ? 1u : y);
+    return z ? 0xFFFFFFFFu : q;
+}
+static inline ulong mj_div(ulong x, ulong y) {
+    bool z = y == 0ul;
+    ulong q = x / (z ? 1ul : y);
+    return z ? 0xFFFFFFFFFFFFFFFFul : q;
+}
+static inline float mj_f32_bits(uint b) {
+    volatile uint v = b;
+    return as_type<float>((uint)v);
+}
+static inline half mj_f16_bits(ushort b) {
+    volatile ushort v = b;
+    return as_type<half>((ushort)v);
+}
+static inline bfloat16_t mj_bf16_bits(ushort b) {
+    volatile ushort v = b;
+    return as_type<bfloat16_t>((ushort)v);
 }
 )";
 
@@ -332,6 +496,20 @@ bool IsZeroConst(const Sym* s) {
   return s != nullptr && s->kind == SymKind::kConst && s->dval == 0.0;
 }
 
+// ...and a constant whose bits are all zero: +0 for a float.  `IsZeroConst`
+// says yes to -0.0 too (-0.0 == 0.0), which is right where the analysis asks
+// for an additive identity's VALUE and wrong where the kernel then writes
+// `(T)0` in the constant's place: a pad or a reduction's init must be the
+// constant itself, and -0.0 is not +0 (jnp.pad(x, constant_values=-0.0)
+// read +0 in every padded slot until 0.12.0).
+bool IsPlusZeroConst(const Sym* s) {
+  return IsZeroConst(s) && !std::signbit(s->dval);
+}
+
+bool MslFloatDt(const std::string& d) {
+  return d == "f32" || d == "f16" || d == "bf16";
+}
+
 // Whether `s` reads an f32 SUBNORMAL constant anywhere below it.  Metal's
 // shader compiler flushes one, so a kernel dividing by such a value divides
 // by zero; the interpreted body is where the subnormal-divisor fold
@@ -470,7 +648,21 @@ struct ConstVal {
   double dval = 0.0;
   int64_t ival = 0;
   bool uns = false;
+  // A float constant's own bit pattern in its element type (`Sym::fbits`).
+  uint64_t fbits = 0;
+  bool has_fbits = false;
 };
+
+// Every field of a constant Sym, for the rewrites that rebuild one.
+ConstVal ConstOf(const Sym* s) {
+  ConstVal v;
+  v.dval = s->dval;
+  v.ival = s->ival;
+  v.uns = s->uns;
+  v.fbits = s->fbits;
+  v.has_fbits = s->has_fbits;
+  return v;
+}
 
 ConstVal ConstScalar(mlir::DenseElementsAttr attr, mlir::Type element) {
   ConstVal out;
@@ -491,6 +683,10 @@ ConstVal ConstScalar(mlir::DenseElementsAttr attr, mlir::Type element) {
   if (mlir::isa<mlir::FloatType>(element)) {
     llvm::APFloat v = attr.isSplat() ? attr.getSplatValue<llvm::APFloat>()
                                      : *attr.getValues<llvm::APFloat>().begin();
+    // The bits BEFORE the widening to double, which keeps a NaN's payload
+    // only up to a shift (and its quiet bit not at all for a signalling one).
+    out.fbits = v.bitcastToAPInt().getZExtValue();
+    out.has_fbits = true;
     bool lost = false;
     v.convert(llvm::APFloat::IEEEdouble(), llvm::APFloat::rmNearestTiesToEven,
               &lost);
@@ -507,12 +703,16 @@ ConstVal ConstScalar(mlir::DenseElementsAttr attr, mlir::Type element) {
 
 namespace {
 
-Sym* MakeCounter(SymArena& a, int64_t ca, int64_t cb, int64_t base) {
+// A counter's dtype is "int" (an i32 induction variable, and the 32-bit
+// arithmetic folded off it) or "long" (an i64 one, under jax_enable_x64):
+// the width its value WRAPS at, as XLA's integer arithmetic does.
+Sym* MakeCounter(SymArena& a, int64_t ca, int64_t cb, int64_t base,
+                 const std::string& dtype = "int") {
   Sym* s = a.make(SymKind::kCounter);
   s->a = ca;
   s->b = cb;
   s->base = base;
-  s->dtype = "int";
+  s->dtype = dtype;
   return s;
 }
 
@@ -522,6 +722,8 @@ Sym* MakeConst(SymArena& a, const ConstVal& v, const std::string& dtype,
   s->dval = v.dval;
   s->ival = v.ival;
   s->uns = v.uns;
+  s->fbits = v.fbits;
+  s->has_fbits = v.has_fbits;
   s->dtype = dtype;
   s->shape = shape;
   return s;
@@ -615,13 +817,41 @@ Sym* MakeIota(SymArena& a, int64_t axis, int64_t start, const MslShape& shape,
   return s;
 }
 
+// `rmap` (Sym::rmap): which inner dim each dim of `shape` is.  Omitted, the
+// value is the reduce itself, `shape == inner.shape[:-1]` dim for dim; a
+// shape that is not that has no known map, and every dim reads as unmapped
+// (-2), which the vector emitter declines.
 Sym* MakeRedReg(SymArena& a, Sym* inner, const MslShape& shape,
-                const std::string& dtype) {
+                const std::string& dtype,
+                const std::vector<int64_t>* rmap = nullptr) {
   Sym* s = a.make(SymKind::kRedReg);
   s->inner = inner;
   s->shape = shape;
   s->dtype = dtype;
+  if (rmap != nullptr) {
+    s->rmap = *rmap;
+  } else {
+    const MslShape& is = inner->shape;
+    const bool direct =
+        !is.empty() && shape.size() + 1 == is.size() &&
+        std::equal(shape.begin(), shape.end(), is.begin());
+    for (size_t i = 0; i < shape.size(); i++)
+      s->rmap.push_back(direct ? static_cast<int64_t>(i) : -2);
+  }
   return s;
+}
+
+// A kRedReg's map after a reshape that only inserts or drops unit dims: the
+// non-unit dims keep their order (and their map entries), unit dims map to
+// nothing.
+std::vector<int64_t> RedRegReshapedMap(const Sym* x, const MslShape& out) {
+  std::vector<int64_t> nz;
+  for (size_t i = 0; i < x->shape.size(); i++)
+    if (x->shape[i] != 1) nz.push_back(x->rmap[i]);
+  std::vector<int64_t> m;
+  size_t k = 0;
+  for (int64_t d : out) m.push_back(d != 1 && k < nz.size() ? nz[k++] : -1);
+  return m;
 }
 
 Sym* MakeAccRed(SymArena& a, Sym* inner, const std::vector<int64_t>& dims,
@@ -683,6 +913,16 @@ Sym* TransposeSym(SymArena& a, Sym* x, const std::vector<int64_t>& perm) {
     for (int64_t p : perm) out.push_back(s[p]);
     return out;
   };
+  // An accumulator's `perm` has the rank of its reduce / einsum result;
+  // `Reshaped` (unit dims in or out) changes the shape and keeps the perm,
+  // so a transpose of a reshaped accumulator would index the perm out of
+  // range -- a decline (not demonstrated: jax's own forms move such
+  // accumulations out of the loop before msl_scan sees them; round 4's
+  // audit, UB hygiene).
+  if ((x->kind == SymKind::kAccRed || x->kind == SymKind::kAccDot) &&
+      x->perm.size() != perm.size())
+    MslDecline(absl::StrCat("transpose of a reshaped accumulator ",
+                            Join(x->shape)));
   switch (x->kind) {
     case SymKind::kAccRed: {
       std::vector<int64_t> np;
@@ -697,6 +937,9 @@ Sym* TransposeSym(SymArena& a, Sym* x, const std::vector<int64_t>& perm) {
                         x->dtype, &np);
     }
     case SymKind::kDot: {
+      // The roles move with the dims; the value is still computed from the
+      // data's layout, so the emitters decline a dot whose roles no longer
+      // match it (`CheckDotView`).
       std::vector<MslRole> roles;
       for (int64_t p : perm) roles.push_back(x->roles[p]);
       return MakeDot(a, x->data, x->weight, roles, x->widx, x->csize, x->dsize,
@@ -711,7 +954,7 @@ Sym* TransposeSym(SymArena& a, Sym* x, const std::vector<int64_t>& perm) {
       return out;
     }
     case SymKind::kConst: {
-      ConstVal v{x->dval, x->ival, x->uns};
+      ConstVal v = ConstOf(x);
       return MakeConst(a, v, x->dtype, permuted(x->shape));
     }
     case SymKind::kCounter:
@@ -721,8 +964,13 @@ Sym* TransposeSym(SymArena& a, Sym* x, const std::vector<int64_t>& perm) {
       for (int64_t p : perm) np.push_back(x->perm[p]);
       return MakePerm(a, x->inner, np);
     }
-    case SymKind::kRedReg:
-      return MakeRedReg(a, x->inner, permuted(x->shape), x->dtype);
+    case SymKind::kRedReg: {
+      // The dims move, and their map entries with them: the emitter checks
+      // the result still sits on its inner's lane coordinates.
+      std::vector<int64_t> m;
+      for (int64_t p : perm) m.push_back(x->rmap[p]);
+      return MakeRedReg(a, x->inner, permuted(x->shape), x->dtype, &m);
+    }
     case SymKind::kElem: {
       const size_t n = x->shape.size();
       std::vector<Sym*> args;
@@ -748,7 +996,7 @@ Sym* TransposeSym(SymArena& a, Sym* x, const std::vector<int64_t>& perm) {
           } else if (arg->kind == SymKind::kConst) {
             MslShape s(k, 1);
             s.insert(s.end(), ashape.begin(), ashape.end());
-            ConstVal v{arg->dval, arg->ival, arg->uns};
+            ConstVal v = ConstOf(arg);
             a2 = MakeConst(a, v, arg->dtype, s);
           } else if (arg->kind == SymKind::kIota) {
             MslShape s(k, 1);
@@ -866,6 +1114,101 @@ bool MatchAccum(Sym* s, int64_t pos, std::vector<Sym*>* out) {
   return false;
 }
 
+// `MatchAccum` for an accumulator carry that is NOT f32 (bf16): there the
+// post-kernel arithmetic must round as the program does, so the add tree's
+// SHAPE matters and is kept.  Accepted: a left-deep chain
+// `((carry + G1) + G2) + ...` (either operand order at each add), where each
+// group G is itself a left-deep chain of terms -- cross-lane dots
+// (`kAccDot`), cross-lane reduces (`kAccRed`, a bias gradient) and +0
+// constants: `(0 + A) + B` is how jax's transpose sums the cotangents of a
+// weight used twice, and `0 + A` is not A on a -0.  A -0 constant is an
+// exact identity of the add (x + -0 == x for every x, -0 included) and is
+// dropped.  The encoding (`MslPlanned::acc_groups`, which the runtime reads)
+// is [ngroups, then per group: nitems, items...] with item 1 = the next term
+// of `out` and 0 = a +0.
+// Per step the program computes every dot in f32 and rounds it to the
+// carry's dtype (XLA's dot), folds a reduce from its +0 init, rounding each
+// partial sum -- in index order up to 32 reduced elements, as a 32-wide tree
+// past that (XLA:CPU's TreeReductionRewriter; `MslPlan::xla_cpu_reduce`) --
+// adds a group's items in order in that dtype, and adds each
+// group onto the carry in that dtype -- `MslPlan::run`'s exact
+// accumulation does the same.  Anything else (a nonzero constant, a group
+// that is not left-deep, a carry inside a group) is refused, and the loop
+// declines ("acc-dot outside accumulator update").
+bool MatchAccumExact(Sym* s, int64_t pos, std::vector<Sym*>* out,
+                     std::vector<int>* enc) {
+  auto is_carry = [&](const Sym* t) {
+    return t->kind == SymKind::kLeaf && t->leaf == LeafKind::kArg &&
+           t->source.kind == SrcKind::kCarry && t->source.carry == pos &&
+           t->strides == Rowmajor(t->shape);
+  };
+  auto is_add = [](const Sym* t) {
+    return t->kind == SymKind::kElem && t->op == "stablehlo.add" &&
+           t->args.size() == 2;
+  };
+  auto is_acc = [](const Sym* t) {
+    return t->kind == SymKind::kAccDot || t->kind == SymKind::kAccRed;
+  };
+  auto is_pzero = [](const Sym* t) { return IsPlusZeroConst(t); };
+  auto is_nzero = [](const Sym* t) {
+    return IsZeroConst(t) && std::signbit(t->dval);
+  };
+  // One group as a left-deep chain: items (1 term, 0 a +0) and its terms.
+  struct Group {
+    std::vector<int> items;
+    std::vector<Sym*> terms;
+  };
+  std::function<bool(Sym*, Group*)> group = [&](Sym* t, Group* g) -> bool {
+    if (is_acc(t)) {
+      g->items.push_back(1);
+      g->terms.push_back(t);
+      return true;
+    }
+    if (is_pzero(t)) {
+      g->items.push_back(0);
+      return true;
+    }
+    if (!is_add(t)) return false;
+    for (int side = 0; side < 2; side++) {
+      Sym* leaf = t->args[1 - side];
+      Sym* rest = t->args[side];
+      if (is_nzero(leaf)) return group(rest, g);
+      if (!(is_acc(leaf) || is_pzero(leaf))) continue;
+      Group sub;
+      if (!group(rest, &sub)) continue;
+      sub.items.push_back(is_acc(leaf) ? 1 : 0);
+      if (is_acc(leaf)) sub.terms.push_back(leaf);
+      *g = std::move(sub);
+      return true;
+    }
+    return false;
+  };
+  std::vector<Group> chain;
+  std::function<bool(Sym*)> walk = [&](Sym* t) -> bool {
+    if (is_carry(t)) return true;
+    if (!is_add(t)) return false;
+    for (int side = 0; side < 2; side++) {
+      if (is_nzero(t->args[1 - side])) return walk(t->args[side]);
+      Group g;
+      if (group(t->args[1 - side], &g) && walk(t->args[side])) {
+        chain.push_back(std::move(g));
+        return true;
+      }
+    }
+    return false;
+  };
+  if (!walk(s) || chain.empty()) return false;
+  enc->push_back(static_cast<int>(chain.size()));
+  bool any_term = false;
+  for (Group& g : chain) {
+    enc->push_back(static_cast<int>(g.items.size()));
+    enc->insert(enc->end(), g.items.begin(), g.items.end());
+    out->insert(out->end(), g.terms.begin(), g.terms.end());
+    any_term = any_term || !g.terms.empty();
+  }
+  return any_term;
+}
+
 }  // namespace
 
 // ============================================================== the analyzer
@@ -878,10 +1221,11 @@ namespace {
 class MslAnalyzer {
  public:
   MslAnalyzer(const MslEnv& env, SymArena& arena, mlir::Block& body,
-              int64_t counter_pos, bool no_inlane_dot,
-              MslPlanned::Fired* fired)
+              int64_t counter_pos, int64_t trip, int64_t start,
+              bool no_inlane_dot, MslPlanned::Fired* fired)
       : env_(env), arena_(arena), body_(body), counter_pos_(counter_pos),
-        no_inlane_dot_(no_inlane_dot), fired_(fired) {}
+        trip_(trip), start_(start), no_inlane_dot_(no_inlane_dot),
+        fired_(fired) {}
 
   using Env = llvm::DenseMap<mlir::Value, Sym*>;
 
@@ -922,6 +1266,9 @@ class MslAnalyzer {
   Sym* Broadcasted(Sym* x, const MslShape& out_shape,
                    const std::vector<int64_t>& dims);
   static std::optional<int64_t> StaticIndex(const Sym* sym);
+  static std::optional<int64_t> DsStaticIndex(const Sym* sym);
+  std::pair<int64_t, int64_t> CounterRows(const Sym* idx, int64_t dim,
+                                          const char* what) const;
   Sym* DynamicSlice(mlir::Operation* o, const std::vector<Sym*>& ins);
   Sym* DynamicUpdate(mlir::Operation* o, const std::vector<Sym*>& ins);
 
@@ -929,6 +1276,10 @@ class MslAnalyzer {
   SymArena& arena_;
   mlir::Block& body_;
   int64_t counter_pos_;
+  // The loop's trip count and the counter's first value (a plan is built,
+  // and cached, per (body, trip, start)): what a counter-indexed row is
+  // checked against (`CounterRows`).
+  int64_t trip_, start_;
   bool no_inlane_dot_;
   MslPlanned::Fired* fired_;
   llvm::DenseSet<mlir::Value> hoist_ok_;
@@ -956,7 +1307,7 @@ std::vector<Sym*> MslAnalyzer::Analyze() {
     // as 0, 1, 2, ... instead of its own value, and never became a kernel
     // input at all.  A silent wrong answer, not a decline.
     if (i == counter_pos_) {
-      env[arg] = MakeCounter(arena_, 1, 0, i);
+      env[arg] = MakeCounter(arena_, 1, 0, i, Dt(arg) == "i64" ? "long" : "int");
       counter_seeded.insert(i);
     } else {
       MslSrc src;
@@ -1129,7 +1480,8 @@ std::vector<Sym*> MslAnalyzer::EvalOp(mlir::Operation* o, Env& env) {
     auto scalarish = [](const Sym* s) {
       return (s->kind == SymKind::kCounter || s->kind == SymKind::kConst) &&
              s->shape.empty() &&
-             (s->dtype == "int" || s->dtype == "i32" || s->dtype == "i64");
+             (s->dtype == "int" || s->dtype == "long" || s->dtype == "i32" ||
+              s->dtype == "i64");
     };
     if (scalarish(a) && scalarish(b)) return {CounterArith(name, a, b)};
   }
@@ -1194,6 +1546,13 @@ std::vector<Sym*> MslAnalyzer::EvalOp(mlir::Operation* o, Env& env) {
     if (dim != static_cast<int64_t>(out_shape.size()) - 1)
       MslDecline(absl::StrCat("concat on non-feature dim ", dim, " of ",
                               Join(out_shape)));
+    // The parts are zero-padded to the full width and combined by
+    // `mj.concat`, a bitwise OR of the disjoint windows (ElemExpr): every
+    // pad fills with +0, all-zero bits, so the OR is each element's own
+    // bits.  The combine was a float ADD until 0.12.0, which is not a move:
+    // -0 + 0 is +0, and Metal's add flushes f32 subnormals and canonicalizes
+    // NaN payloads -- three ways a concatenation, which XLA:CPU and the
+    // interpreted body copy bit for bit, came out changed.
     Sym* acc = nullptr;
     int64_t off = 0;
     for (Sym* x : ins) {
@@ -1203,7 +1562,7 @@ std::vector<Sym*> MslAnalyzer::EvalOp(mlir::Operation* o, Env& env) {
       off += w;
       acc = acc == nullptr
                 ? part
-                : MakeElem(arena_, "stablehlo.add", {acc, part}, x->dtype,
+                : MakeElem(arena_, "mj.concat", {acc, part}, x->dtype,
                            out_shape);
     }
     return {acc};
@@ -1224,7 +1583,8 @@ std::vector<Sym*> MslAnalyzer::EvalOp(mlir::Operation* o, Env& env) {
   if (name == "stablehlo.pad") {
     Sym* x = ins[0];
     Sym* pv = ins[1];
-    if (!IsZeroConst(pv)) MslDecline("non-zero pad");
+    if (!IsPlusZeroConst(pv))
+      MslDecline(IsZeroConst(pv) ? "pad with -0.0" : "non-zero pad");
     const std::vector<int64_t> low = I64List(o, "edge_padding_low");
     const std::vector<int64_t> high = I64List(o, "edge_padding_high");
     const std::vector<int64_t> interior = I64List(o, "interior_padding");
@@ -1242,7 +1602,9 @@ std::vector<Sym*> MslAnalyzer::EvalOp(mlir::Operation* o, Env& env) {
     if (ins.size() != 2) MslDecline("variadic reduce");
     Sym* x = ins[0];
     Sym* init = ins[1];
-    if (!IsZeroConst(init)) MslDecline("reduce with non-zero init");
+    if (!IsPlusZeroConst(init))
+      MslDecline(IsZeroConst(init) ? "reduce with a -0.0 init"
+                                   : "reduce with non-zero init");
     // The kernel sums: only a body that IS `arg0 + arg1` is that
     // (`BinaryBodyOp`); `b + b` would be twice the last element.
     mlir::Operation* comb = BinaryBodyOp(o->getRegion(0).front());
@@ -1328,15 +1690,17 @@ std::vector<Sym*> MslAnalyzer::EvalOp(mlir::Operation* o, Env& env) {
   if (name == "stablehlo.clamp")
     return {MakeElem(arena_, "clamp", ins, ins[1]->dtype, ins[1]->shape)};
 
+  // Which (op, dtype) pairs have a kernel spelling at all (`MslAdmits`): a
+  // pair without one declines HERE, and the loop runs on the compiled-graph
+  // path -- whose handlers are the reference -- instead of emitting a kernel
+  // that answers something else.
+  if (MslUnaryOps().count(name) != 0 || MslBinaryOps().count(name) != 0) {
+    const std::string why = MslAdmits(name, ins[0]->dtype);
+    if (!why.empty()) MslDecline(why);
+  }
+
   if (MslUnaryOps().count(name) != 0)
     return {MakeElem(arena_, name, ins, ins[0]->dtype, ins[0]->shape)};
-
-  // An INTEGER remainder has no MSL spelling in the table (mj_fmod is a
-  // float function, and `metal::fmod` on ints does not even resolve): it
-  // stays with the interpreted handler, whose integer arm is the reference.
-  if (name == "stablehlo.remainder" && ins[0]->dtype != "f32" &&
-      ins[0]->dtype != "f16" && ins[0]->dtype != "bf16")
-    MslDecline(absl::StrCat("remainder on ", ins[0]->dtype));
 
   if (kSubnormalDivFold && name == "stablehlo.divide" &&
       ins[0]->dtype == "f32") {
@@ -1344,7 +1708,6 @@ std::vector<Sym*> MslAnalyzer::EvalOp(mlir::Operation* o, Env& env) {
       MslDecline("an f32 divide by a subnormal constant");
     f32_divisors.push_back(ins[1]);
   }
-
   if (MslBinaryOps().count(name) != 0)
     return {MakeElem(arena_, name, ins, ins[0]->dtype,
                      Bshape(ins[0]->shape, ins[1]->shape))};
@@ -1374,11 +1737,17 @@ bool MslAnalyzer::Varies(const Sym* s, int64_t axis) {
 
 // msl_scan.py `_dropdim`: remove a size-1 axis.
 Sym* MslAnalyzer::DropDim(Sym* s, int64_t axis) {
+  // A decline, never an out-of-range erase (a stack part of another rank
+  // than its stack reached here and crashed the process until 0.12.0).
+  if (axis < 0 || axis >= static_cast<int64_t>(s->shape.size()) ||
+      s->shape[axis] != 1)
+    MslDecline(absl::StrCat("dropdim of axis ", axis, " of ", KindName(s),
+                            " ", Join(s->shape)));
   MslShape shape(s->shape);
   shape.erase(shape.begin() + axis);
   switch (s->kind) {
     case SymKind::kConst: {
-      ConstVal v{s->dval, s->ival, s->uns};
+      ConstVal v = ConstOf(s);
       return MakeConst(arena_, v, s->dtype, shape);
     }
     case SymKind::kLeaf: {
@@ -1404,8 +1773,11 @@ Sym* MslAnalyzer::DropDim(Sym* s, int64_t axis) {
       }
       return MakeElem(arena_, s->op, args, s->dtype, shape, s->extra);
     }
-    case SymKind::kRedReg:
-      return MakeRedReg(arena_, s->inner, shape, s->dtype);
+    case SymKind::kRedReg: {
+      std::vector<int64_t> m(s->rmap);
+      m.erase(m.begin() + axis);
+      return MakeRedReg(arena_, s->inner, shape, s->dtype, &m);
+    }
     case SymKind::kIota: {
       if (axis == s->axis) MslDecline("dropdim of iota axis");
       return MakeIota(arena_, s->axis - (axis < s->axis ? 1 : 0), s->start,
@@ -1444,6 +1816,21 @@ Sym* MslAnalyzer::ReduceAsDot(Sym* x, const std::vector<int64_t>& dims,
   if (!(x->kind == SymKind::kElem && x->op == "stablehlo.multiply" &&
         x->args.size() == 2))
     return nullptr;
+  // f32 only.  A multiply followed by a reduce is not a dot: the program
+  // rounds every PRODUCT to its own dtype and sums those, where a dot (the
+  // kDot emitters, the post-kernel einsum) multiplies and accumulates in f32
+  // and rounds once.  For f32 that is the same arithmetic up to summation
+  // order; for bf16 it is not (a bf16 `sum(h[:, None, :] * W, -1)` matvec
+  // read 1-2 ULP off XLA:CPU on 358 of 512 outputs while the interpreted
+  // body is exact).  A bf16 product-sum stays a multiply and a reduce: an
+  // in-lane register reduce where the mode can hold it (each product and
+  // each partial sum rounded, XLA:CPU's sequential fold up to width 32 and
+  // its 32-wide tree past that -- the kRedReg emitter), else the loop
+  // declines -- a (B, D, C) product reduced over C does, and runs on the
+  // compiled-graph path.  (An f16 product-sum differs from XLA:CPU on both
+  // paths: XLA:CPU contracts the f16 multiply into the add, an unrounded
+  // product -- its FMA contraction, a known shared difference.)
+  if (x->dtype != "f32") return nullptr;
   const int64_t rank = static_cast<int64_t>(x->shape.size());
   Sym* a = x->args[0];
   Sym* b = x->args[1];
@@ -1479,11 +1866,6 @@ Sym* MslAnalyzer::ReduceAsDot(Sym* x, const std::vector<int64_t>& dims,
       if (!((d_ax == rank - 2 && red == rank - 1) ||
             (d_ax == rank - 1 && red == rank - 2)))
         continue;
-      // f32 or bf16: the emitters accumulate every dot in a float register
-      // regardless, and the typed result register rounds once at the end --
-      // XLA's own bf16-dot semantics (f32 products, f32 accumulate, one
-      // rounding).  A DIVERGENCE from msl_scan.py, which is f32-only here.
-      if (x->dtype != "f32" && x->dtype != "bf16") continue;
       const int64_t csize = x->shape[red], dsize = x->shape[d_ax];
       if (csize > 4096 || dsize > 4096) continue;
       // Compact weight: drop broadcast (stride-0 or size-1) dims.
@@ -1805,10 +2187,20 @@ Sym* MslAnalyzer::InlaneDot(Sym* lhs, Sym* rhs,
       rdims[rc[0]] = last;
       Sym* a = Broadcasted(lhs, inner, ldims);
       Sym* b = Broadcasted(rhs, inner, rdims);
-      if (a->dtype != rdt) a = MakeElem(arena_, "convert", {a}, rdt, a->shape, rdt);
-      if (b->dtype != rdt) b = MakeElem(arena_, "convert", {b}, rdt, b->shape, rdt);
-      Sym* mul = MakeElem(arena_, "stablehlo.multiply", {a, b}, rdt, inner);
-      return MakeRedReg(arena_, mul, shape, rdt);
+      // The products and their sum are f32 whatever the dot's dtype -- XLA's
+      // dot semantics, and what the kDot emitters' float `_a` accumulators
+      // do -- with ONE rounding onto a bf16 result at the end.  Until 0.12.0
+      // a bf16 contraction multiplied and summed IN bf16, rounding every
+      // product and every partial sum (a bf16 matrix-state cell's readout
+      // was 1-2 ULP off XLA:CPU on 95 of 160 elements, where the
+      // interpreted body is bit-exact).  f32 emission is unchanged.
+      const std::string acc = "f32";
+      if (a->dtype != acc) a = MakeElem(arena_, "convert", {a}, acc, a->shape, acc);
+      if (b->dtype != acc) b = MakeElem(arena_, "convert", {b}, acc, b->shape, acc);
+      Sym* mul = MakeElem(arena_, "stablehlo.multiply", {a, b}, acc, inner);
+      Sym* sum = MakeRedReg(arena_, mul, shape, acc);
+      if (rdt == acc) return sum;
+      return MakeElem(arena_, "convert", {sum}, rdt, shape, rdt);
     }
   } catch (const MslUnsupported& e) {
     Debug(absl::StrCat("inlane_dot bail: ", e.msg));
@@ -1834,31 +2226,46 @@ Sym* MslAnalyzer::CounterArith(const std::string& name, Sym* a, Sym* b) {
   parts(b, &ba, &bb, &bbase);
   if (abase >= 0 && bbase >= 0) MslDecline("counter + counter");
   const int64_t base = abase >= 0 ? abase : bbase;
+  // The fold is XLA's integer arithmetic, so it WRAPS at the operands'
+  // width: computed in uint64 (where C++ defines the wrap; int64 overflow is
+  // undefined in this very file) and truncated to 32 bits unless an operand
+  // is 64-bit.  An i32 `(i + 2000000000) + 2000000000` is i - 294967296, and
+  // the folded coefficients read back as that (the emitters' counter
+  // expression wraps the same way).
+  auto is64 = [](const Sym* s) { return s->dtype == "long" || s->dtype == "i64"; };
+  const bool wide = is64(a) || is64(b);
+  auto fold = [&](uint64_t v) -> int64_t {
+    return wide ? static_cast<int64_t>(v)
+                : static_cast<int64_t>(static_cast<int32_t>(
+                      static_cast<uint32_t>(v)));
+  };
+  auto U = [](int64_t v) { return static_cast<uint64_t>(v); };
   int64_t r0 = 0, r1 = 0;
   if (name == "stablehlo.add") {
-    r0 = aa + ba;
-    r1 = ab + bb;
+    r0 = fold(U(aa) + U(ba));
+    r1 = fold(U(ab) + U(bb));
   } else if (name == "stablehlo.subtract") {
-    r0 = aa - ba;
-    r1 = ab - bb;
+    r0 = fold(U(aa) - U(ba));
+    r1 = fold(U(ab) - U(bb));
   } else {
     if (abase >= 0) {
-      r0 = aa * bb;
-      r1 = ab * bb;
+      r0 = fold(U(aa) * U(bb));
+      r1 = fold(U(ab) * U(bb));
     } else {
-      r0 = ba * ab;
-      r1 = bb * ab;
+      r0 = fold(U(ba) * U(ab));
+      r1 = fold(U(bb) * U(ab));
     }
   }
-  if (base < 0) return MakeIntConst(arena_, r1, "int");
-  return MakeCounter(arena_, r0, r1, base);
+  const std::string dt = wide ? "long" : "int";
+  if (base < 0) return MakeIntConst(arena_, r1, dt);
+  return MakeCounter(arena_, r0, r1, base, dt);
 }
 
 Sym* MslAnalyzer::Sliced(Sym* x, const std::vector<int64_t>& starts,
                          const MslShape& sizes) {
   switch (x->kind) {
     case SymKind::kConst: {
-      ConstVal v{x->dval, x->ival, x->uns};
+      ConstVal v = ConstOf(x);
       return MakeConst(arena_, v, x->dtype, sizes);
     }
     case SymKind::kLeaf: {
@@ -1950,7 +2357,7 @@ Sym* MslAnalyzer::Reshaped(Sym* x, const MslShape& out_shape) {
                             Join(out_shape)));
   switch (x->kind) {
     case SymKind::kConst: {
-      ConstVal v{x->dval, x->ival, x->uns};
+      ConstVal v = ConstOf(x);
       return MakeConst(arena_, v, x->dtype, out_shape);
     }
     case SymKind::kElem: {
@@ -1967,8 +2374,10 @@ Sym* MslAnalyzer::Reshaped(Sym* x, const MslShape& out_shape) {
     case SymKind::kAccDot:
       return MakeAccDot(arena_, x->lhs, x->rhs, x->dims4, out_shape, x->dtype,
                         &x->perm);
-    case SymKind::kRedReg:
-      return MakeRedReg(arena_, x->inner, out_shape, x->dtype);
+    case SymKind::kRedReg: {
+      const std::vector<int64_t> m = RedRegReshapedMap(x, out_shape);
+      return MakeRedReg(arena_, x->inner, out_shape, x->dtype, &m);
+    }
     case SymKind::kDot: {
       // Unit-dim insertions/removals: rebuild roles positionally.
       std::vector<MslRole> roles;
@@ -2023,7 +2432,7 @@ Sym* MslAnalyzer::Broadcasted(Sym* x, const MslShape& out_shape,
     if (dims[i] < dims[i - 1]) MslDecline("unsorted broadcast dims");
   switch (x->kind) {
     case SymKind::kConst: {
-      ConstVal v{x->dval, x->ival, x->uns};
+      ConstVal v = ConstOf(x);
       return MakeConst(arena_, v, x->dtype, out_shape);
     }
     case SymKind::kElem: {
@@ -2045,7 +2454,14 @@ Sym* MslAnalyzer::Broadcasted(Sym* x, const MslShape& out_shape,
       return MakeElem(arena_, x->op, args, x->dtype, out_shape, x->extra);
     }
     case SymKind::kDot: {
-      // Only pure dim-insertion (sizes preserved) is representable.
+      // Only dim insertion with the operand's sizes preserved is
+      // representable: the inserted dims become kOne roles.  An inserted
+      // dim of size > 1 (`broadcast_in_dim(h @ W, (B, B, F), (0, 2))`) is a
+      // broadcast the dot does not vary along; the emitters check it lands
+      // on a lane coordinate the data does not vary along either, and that
+      // the mapped dims stay on their data dims' coordinates (`CheckDotView`
+      // -- until 0.12.0 nothing did, and a dim inserted BETWEEN lane dims
+      // read the data's own coordinate: review round 4).
       for (size_t i = 0; i < dims.size(); i++)
         if (x->shape[i] != out_shape[dims[i]])
           MslDecline("size-changing broadcast of dot");
@@ -2056,9 +2472,17 @@ Sym* MslAnalyzer::Broadcasted(Sym* x, const MslShape& out_shape,
       return MakeDot(arena_, x->data, x->weight, roles, x->widx, x->csize,
                      x->dsize, x->dtype, out_shape);
     }
-    case SymKind::kRedReg:
-      // Width-1 value: broadcasting is free at emission.
-      return MakeRedReg(arena_, x->inner, out_shape, x->dtype);
+    case SymKind::kRedReg: {
+      // Width-1 value: broadcasting is free at emission -- as long as the
+      // broadcast leaves every dim on the lane coordinate its inner dim
+      // computes it at, which the map lets the emitter check (a reduce of a
+      // (4, 3) read broadcast as `s[:, None, None]` over a (4, 4) lane space
+      // put its dim on lane coordinate 0 where the read sits on 1).
+      std::vector<int64_t> m(out_shape.size(), -1);
+      for (size_t i = 0; i < dims.size(); i++)
+        if (x->shape[i] != 1) m[dims[i]] = x->rmap[i];
+      return MakeRedReg(arena_, x->inner, out_shape, x->dtype, &m);
+    }
     case SymKind::kIota:
       return MakeIota(arena_, dims[x->axis], x->start, out_shape, x->dtype);
     case SymKind::kStack: {
@@ -2066,9 +2490,38 @@ Sym* MslAnalyzer::Broadcasted(Sym* x, const MslShape& out_shape,
       for (size_t i = 0; i < dims.size(); i++)
         same = same && x->shape[i] == out_shape[dims[i]];
       if (same) {
+        const int64_t ax = dims[x->axis];
         Sym* base = Broadcasted(x->sbase, out_shape, dims);
-        return MakeStack(arena_, base, x->parts, out_shape, x->dtype,
-                         dims[x->axis]);
+        // A part is the update block DUS wrote: the stack's shape with a
+        // unit stack axis, or that shape RIGHT-ALIGNED to the stack (fewer
+        // leading dims).  Unit dims inserted in FRONT keep that form, and
+        // the parts are kept as they are (the residual stacks of texmo's
+        // lrnn cells; the vector emitter strips the leading units).
+        const size_t k = out_shape.size() - x->shape.size();
+        bool lead_units = true;
+        for (size_t i = 0; i < dims.size(); i++)
+          lead_units = lead_units && dims[i] == static_cast<int64_t>(k + i);
+        for (size_t i = 0; i < k; i++) lead_units = lead_units && out_shape[i] == 1;
+        if (lead_units)
+          return MakeStack(arena_, base, x->parts, out_shape, x->dtype, ax);
+        // Any other broadcast moves dims around or between the parts' own:
+        // they are broadcast with the stack, to its full rank with a unit
+        // stack axis.  Until 0.12.0 they kept their shape whatever the
+        // broadcast did -- a dim inserted in front of the stack axis was
+        // written at index 0 only, one inserted after it shifted every part
+        // stride (`broadcast_in_dim` of a static-index update stack: 101 and
+        // 134 of 144 elements wrong), and a unit dim inserted inside the
+        // stack sent the unit-dim squeeze past the end of a part's shape (a
+        // bus error in the planner) -- review round 4's audit.
+        MslShape pshape(out_shape);
+        pshape[ax] = 1;
+        std::map<int64_t, Sym*> parts;
+        for (const auto& kv : x->parts) {
+          if (kv.second->shape.size() != x->shape.size())
+            MslDecline("broadcast of a stack part of another rank");
+          parts[kv.first] = Broadcasted(kv.second, pshape, dims);
+        }
+        return MakeStack(arena_, base, parts, out_shape, x->dtype, ax);
       }
       MslDecline("size-changing broadcast of a stack");
     }
@@ -2122,10 +2575,90 @@ Sym* MslAnalyzer::Broadcasted(Sym* x, const MslShape& out_shape,
   }
 }
 
+// A static start index as XLA reads it for dynamic_update_slice: an
+// unsigned constant is its unsigned value, and one past INT64_MAX (a u64
+// whose `ival` wrapped negative) saturates, so the clamp below sends it to
+// the last start, as XLA's unsigned clamp does (a u32 0xFFFFFFFF start
+// writes the last row on XLA:CPU).  A static dynamic_slice start is read
+// otherwise: `DsStaticIndex`.
 std::optional<int64_t> MslAnalyzer::StaticIndex(const Sym* sym) {
-  if (sym->kind == SymKind::kConst) return sym->ival;
+  if (sym->kind == SymKind::kConst)
+    return sym->uns && sym->ival < 0 ? std::numeric_limits<int64_t>::max()
+                                     : sym->ival;
   if (sym->kind == SymKind::kCounter && sym->a == 0) return sym->b;
   return std::nullopt;
+}
+
+namespace {
+// XLA's start-index clamp, for dynamic_slice and dynamic_update_slice alike:
+// each start is clamped into [0, dim - size] whatever the program asked for,
+// so the block never leaves the operand.
+int64_t ClampStart(int64_t v, int64_t dim, int64_t size) {
+  return std::clamp<int64_t>(v, 0, std::max<int64_t>(0, dim - size));
+}
+}  // namespace
+
+// A static dynamic_slice start as XLA:CPU reads it: an UNSIGNED constant
+// is the signed value of its own width, so a u32 0xFFFFFFFF or 2**31 + 5
+// start reads row 0, and so do u8 255, u8 200 and u16 40000 -- measured on
+// XLA:CPU, which METALJAX_MSL=0 matches -- where dynamic_update_slice and a
+// runtime start take the unsigned value (the last row).  Through
+// `StaticIndex` such a start read the LAST row (review round 6: all 8
+// elements of a (1, 8) block wrong, scalar and coop modes).
+std::optional<int64_t> MslAnalyzer::DsStaticIndex(const Sym* sym) {
+  if (sym->kind == SymKind::kConst) {
+    const int bits = sym->dtype == "ui8"    ? 8
+                     : sym->dtype == "ui16" ? 16
+                     : sym->dtype == "ui32" ? 32
+                     : sym->dtype == "ui64" ? 64
+                                            : 0;
+    // u64: `ival` holds the zero-extended bits, already the signed reading.
+    if (bits == 64) return sym->ival;
+    if (bits > 0) {
+      const uint64_t u =
+          static_cast<uint64_t>(sym->ival) & ((uint64_t{1} << bits) - 1);
+      int64_t v = static_cast<int64_t>(u);
+      if (u >> (bits - 1)) v -= int64_t{1} << bits;
+      return v;
+    }
+  }
+  return StaticIndex(sym);
+}
+
+// The rows a counter-indexed read or write addresses over the loop:
+// row(t) = a * (start + t) + b for t = 0 .. trip-1, returned as (row(0),
+// row(trip-1)).  The emitters address row(t) as it is -- `((int)t + start) *
+// a + b`, no clamp -- where XLA clamps the start into [0, dim - 1] (a block
+// of one row).  A row outside that range would read or write another row
+// than the program does, or memory outside the buffer; an index whose int32
+// arithmetic overflows on the way is outside what that spelling computes.
+// Either declines (review round 5: `allow_negative_indices=False`, a public
+// kwarg, makes a while_loop's dynamic_slice / dynamic_update_slice index
+// affine; past the end, negative, reversed, strided and constant indices all
+// answered wrong).  The index is affine, so its two ends bound every row.
+std::pair<int64_t, int64_t> MslAnalyzer::CounterRows(const Sym* idx,
+                                                     int64_t dim,
+                                                     const char* what) const {
+  using I = __int128;
+  const I lo32 = std::numeric_limits<int32_t>::min();
+  const I hi32 = std::numeric_limits<int32_t>::max();
+  auto in32 = [&](I v) { return v >= lo32 && v <= hi32; };
+  const int64_t last = std::max<int64_t>(trip_, 1) - 1;
+  bool ok = in32(idx->a) && in32(idx->b);
+  int64_t rows[2] = {-1, -1};
+  for (int k = 0; k < 2; k++) {
+    const I iv = I(start_) + (k == 0 ? 0 : I(last));
+    const I prod = iv * I(idx->a);
+    const I row = prod + I(idx->b);
+    ok = ok && in32(iv) && in32(prod) && row >= 0 && row < I(dim);
+    if (ok) rows[k] = static_cast<int64_t>(row);
+  }
+  if (!ok)
+    MslDecline(absl::StrCat(what, " index ", idx->a, "*i",
+                            idx->b < 0 ? "" : "+", idx->b, " over i in [",
+                            start_, ", ", start_ + trip_, ") leaves rows [0, ",
+                            dim, ") (XLA clamps it)"));
+  return {rows[0], rows[1]};
 }
 
 Sym* MslAnalyzer::DynamicSlice(mlir::Operation* o,
@@ -2136,14 +2669,17 @@ Sym* MslAnalyzer::DynamicSlice(mlir::Operation* o,
   std::vector<std::optional<int64_t>> stat;
   bool all_static = true;
   for (const Sym* s : starts) {
-    stat.push_back(StaticIndex(s));
+    stat.push_back(DsStaticIndex(s));
     all_static = all_static && stat.back().has_value();
   }
   if (all_static) {
     // All-static dynamic_slice is a plain slice (nested-loop unrolling turns
-    // inner-counter indices into constants).
+    // inner-counter indices into constants), at the starts XLA clamps them
+    // to: a constant past the end reads the last block, not the memory
+    // after the buffer (review round 5).
     std::vector<int64_t> st;
-    for (const auto& s : stat) st.push_back(*s);
+    for (size_t d = 0; d < stat.size(); d++)
+      st.push_back(ClampStart(*stat[d], x->shape[d], sizes[d]));
     if (x->kind == SymKind::kStack) {
       const int64_t ax = x->axis;
       bool full_rest = true;
@@ -2160,6 +2696,18 @@ Sym* MslAnalyzer::DynamicSlice(mlir::Operation* o,
         if (part->shape != want) part = Reshaped(part, want);
         return part;
       }
+      // Anything else reads the base, which is right only where no part was
+      // written: a window that is not one whole written row (two rows, a
+      // column or batch window, a clamped multi-row start) read the init
+      // where the program wrote -- the stacked output of an unrolled inner
+      // `lax.scan` read back by `lax.dynamic_slice_in_dim(ys, 0, 2)` came
+      // back as zeros (review round 6: 26 kernels wrong in every mode, and
+      // the same on the pre-fix binary).  Every part is one row of the
+      // stack axis, keyed by that row.
+      const auto lo = x->parts.lower_bound(st[ax]);
+      if (lo != x->parts.end() && lo->first < st[ax] + sizes[ax])
+        MslDecline(absl::StrCat("window over written stack rows [", st[ax],
+                                ", ", st[ax] + sizes[ax], ")"));
       x = x->sbase;
     }
     return Sliced(x, st, MslShape(sizes.begin(), sizes.end()));
@@ -2168,6 +2716,33 @@ Sym* MslAnalyzer::DynamicSlice(mlir::Operation* o,
         (x->leaf == LeafKind::kArg || x->leaf == LeafKind::kWhole)))
     MslDecline(absl::StrCat("dynamic_slice of computed value: ", KindName(x),
                             " ", Dump(x)));
+  // ...and of the buffer ITSELF (or a contiguous prefix of its layout,
+  // below), not another view: the read leaf below addresses row `idx` of the
+  // source's own
+  // row-major layout, `idx * numel(shape[1:])`, and drops `x`'s strides and
+  // offset.  A row of a transposed, sliced or broadcast buffer is another
+  // row (review round 5's audit: `dynamic_slice(M.T, (i, 0))` read M's row).
+  const MslShape src_shape =
+      x->source.kind == SrcKind::kCarry
+          ? ShapeOf(body_.getArgument(static_cast<unsigned>(x->source.carry)))
+          : ShapeOf(x->source.value);
+  // A view at offset 0 whose strides are row-major on every dim of size > 1
+  // (a Sym gives unit dims stride 0) is a contiguous PREFIX of the buffer's
+  // flat layout -- `M[:k]`, `M.reshape(n, 1, F)`, `expand_dims` -- and row
+  // `idx` of it is row `idx` of that layout, so it keeps the kernel
+  // (CounterRows bounds the rows against the view's own leading dim).
+  // Round 5 declined those too, at ~8.4x (review round 6).
+  bool prefix = x->offset == 0 && Numel(x->shape) <= Numel(src_shape) &&
+                x->strides.size() == x->shape.size();
+  if (prefix) {
+    const MslShape rm = Rowmajor(x->shape);
+    for (size_t d = 0; d < x->shape.size(); d++)
+      prefix = prefix && (x->shape[d] == 1 || x->strides[d] == rm[d]);
+  }
+  if (!prefix)
+    MslDecline(absl::StrCat("dynamic_slice of a view ", Join(x->shape),
+                            " strides ", Join(x->strides), " offset ",
+                            x->offset, " of ", Join(src_shape)));
   const MslShape& shape = x->shape;
   if (shape.empty() || sizes[0] != 1) MslDecline("dynamic_slice shape");
   for (size_t d = 1; d < shape.size(); d++) {
@@ -2182,6 +2757,7 @@ Sym* MslAnalyzer::DynamicSlice(mlir::Operation* o,
   if (idx->kind == SymKind::kConst)
     idx = MakeCounter(arena_, 0, idx->ival, -1);
   if (idx->kind != SymKind::kCounter) MslDecline("non-affine slice index");
+  CounterRows(idx, shape[0], "dynamic_slice");
   MslShape leaf_shape{1};
   leaf_shape.insert(leaf_shape.end(), shape.begin() + 1, shape.end());
   Sym* leaf = MakeLeaf(arena_, LeafKind::kRead, leaf_shape, x->dtype, x->source);
@@ -2218,13 +2794,28 @@ Sym* MslAnalyzer::DynamicUpdate(mlir::Operation* o,
       parts = x->parts;
       base = x->sbase;
     }
-    parts[*stat[0]] = upd;
+    // at the row XLA clamps the start to (a constant past the end
+    // overwrites the last row)
+    parts[ClampStart(*stat[0], x->shape[0], 1)] = upd;
     return MakeStack(arena_, base, parts, x->shape, x->dtype);
   }
   if (!(x->kind == SymKind::kLeaf && x->leaf == LeafKind::kArg &&
         x->source.kind == SrcKind::kCarry))
     MslDecline(absl::StrCat("dynamic_update_slice target: ", KindName(x), " ",
                             Dump(x)));
+  // ...and the carry ITSELF, not a view of it: the emitters write step t at
+  // the carry's natural row-major layout (`out[(a*t+b) * inner + lane]`),
+  // whatever `x`'s shape, strides and offset say.  A transposed, reshaped or
+  // broadcast target (`dus(ys.T, row, (t, 0)).T` in a raw module) would have
+  // written the rows where the program writes columns.
+  const MslShape carry_shape =
+      ShapeOf(body_.getArgument(static_cast<unsigned>(x->source.carry)));
+  if (x->shape != carry_shape || x->strides != Rowmajor(x->shape) ||
+      x->offset != 0)
+    MslDecline(absl::StrCat("dynamic_update_slice target: a view ",
+                            Join(x->shape), " strides ", Join(x->strides),
+                            " offset ", x->offset, " of carry ",
+                            x->source.carry, " ", Join(carry_shape)));
   const MslShape& shape = x->shape;
   if (upd->shape.empty() || upd->shape[0] != 1 ||
       tail(upd->shape) != tail(shape))
@@ -2240,17 +2831,31 @@ Sym* MslAnalyzer::DynamicUpdate(mlir::Operation* o,
   if (idx->kind == SymKind::kConst)
     idx = MakeCounter(arena_, 0, idx->ival, -1);
   // The index must be affine in the induction variable: the emitters write
-  // step t at `(a*(t+start)+b) * inner` with no clamp and no check that the
-  // trip count covers the buffer's leading dim.  That coverage is guaranteed
-  // only by jax's own lowerings, not by anything here: a scan's stacked
-  // output is written at the loop counter itself; jax's
-  // `dynamic_update_slice` lowering wraps its index in XLA's clamp, which is
-  // not affine and declines below; `.at[i].set` lowers to `stablehlo.scatter`,
-  // which msl_scan never sees.  An unclamped affine index that ran past the
-  // buffer would read or write out-of-bounds device memory -- should a future
-  // lowering emit one, this is where a bounds check belongs (2026-09-02
-  // finding: probed through all three spellings, all decline first).
+  // step t at `(a*(t+start)+b) * inner`, unclamped, into a FRESH output
+  // buffer that becomes the whole updated carry.  So two things are checked
+  // here, at plan time, where trip and start are known (review round 5):
+  // every row written is in range (`CounterRows`; XLA clamps the start), and
+  // the rows written are ALL the carry's rows -- a row the loop never visits
+  // keeps the carry's init in the program, and in the kernel's output it
+  // would be whatever the fresh buffer held (it read 0.0 where XLA:CPU says
+  // the init's -7.0, with every index in range).  A scan's stacked output is
+  // written at the counter (or `T-1-i`, reversed) over all T rows, which is
+  // this; jax's `dynamic_update_slice` with its default
+  // `allow_negative_indices=True` wraps the index in a select, which is not
+  // affine and declines below; `.at[i].set` lowers to `stablehlo.scatter`,
+  // which msl_scan never sees.  `allow_negative_indices=False` (public
+  // kwarg) and raw StableHLO reach this check.
   if (idx->kind != SymKind::kCounter) MslDecline("dus non-affine index");
+  const std::pair<int64_t, int64_t> rows =
+      CounterRows(idx, shape[0], "dynamic_update_slice");
+  const bool one_row = idx->a == 0 || trip_ == 1;
+  const bool contiguous = one_row || idx->a == 1 || idx->a == -1;
+  const int64_t nrows = one_row ? 1 : trip_;
+  if (!contiguous || nrows != shape[0])
+    MslDecline(absl::StrCat("dynamic_update_slice rows ", rows.first, "..",
+                            rows.second, " step ", idx->a, ": ", nrows,
+                            " rows of the carry's ", shape[0],
+                            " (the rest must keep the init)"));
   Sym* out = MakeLeaf(arena_, LeafKind::kUpdated, shape, x->dtype, x->source);
   out->idx = idx;
   updates[out] = {idx, upd};
@@ -2336,7 +2941,7 @@ class Canonicalizer {
       case SymKind::kRedReg:
         s->inner = (*this)(s->inner);
         return absl::StrCat("redreg|", reinterpret_cast<uintptr_t>(s->inner),
-                            "|", Join(s->shape));
+                            "|", Join(s->shape), "|", Join(s->rmap));
       case SymKind::kIota:
         return absl::StrCat("iota|", s->axis, "|", s->start, "|",
                             Join(s->shape), "|", s->dtype);
@@ -2352,7 +2957,8 @@ class Canonicalizer {
       }
       case SymKind::kConst:
         return absl::StrCat("c|", s->dtype, "|", Join(s->shape), "|",
-                            absl::StrFormat("%a", s->dval), "|", s->ival);
+                            absl::StrFormat("%a", s->dval), "|", s->ival,
+                            "|", s->has_fbits ? absl::StrCat(s->fbits) : "-");
       case SymKind::kCounter:
         return absl::StrCat("t|", s->a, "|", s->b, "|", s->base);
       case SymKind::kLeaf: {
@@ -2374,14 +2980,20 @@ class Canonicalizer {
 
 }  // namespace
 
-// The two op tables, shared with the emitters (metal_msl_emit.cc).
+// The two op tables, shared with the emitters (metal_msl_emit.cc): the ops
+// msl_scan admits at all, each with its FLOAT spelling.  What an op spells
+// for a given dtype -- and whether it has a kernel spelling for that dtype
+// -- is `MslSpelling` / `MslAdmits` below: until 0.12.0 these tables WERE
+// the spelling, dtype-blind, and an integer xor came out as `!=` (a u32
+// xor-carry scan answered 1 for every lane), the bitwise and/or/not as their
+// logical twins, and the float max/min as Metal's NaN-dropping fmax/fmin.
 const std::map<std::string, std::string>& MslUnaryOps() {
   static const auto* m = new std::map<std::string, std::string>{
       {"stablehlo.negate", "(-{0})"},
       {"stablehlo.abs", "metal::abs({0})"},
       {"stablehlo.exponential", "metal::precise::exp({0})"},
       {"stablehlo.log", "metal::precise::log({0})"},
-      {"stablehlo.log_plus_one", "metal::precise::log(1.0f + {0})"},
+      {"stablehlo.log_plus_one", "mj_log1p({0})"},
       {"stablehlo.exponential_minus_one", "mj_expm1({0})"},
       {"stablehlo.tanh", "metal::precise::tanh({0})"},
       {"stablehlo.logistic", "(1.0f / (1.0f + metal::precise::exp(-({0}))))"},
@@ -2389,7 +3001,7 @@ const std::map<std::string, std::string>& MslUnaryOps() {
       {"stablehlo.rsqrt", "metal::precise::rsqrt({0})"},
       {"stablehlo.floor", "metal::floor({0})"},
       {"stablehlo.ceil", "metal::ceil({0})"},
-      {"stablehlo.sign", "metal::sign({0})"},
+      {"stablehlo.sign", "mj_sign(({T})({0}))"},
       {"stablehlo.cosine", "metal::precise::cos({0})"},
       {"stablehlo.sine", "metal::precise::sin({0})"},
       {"stablehlo.not", "(!({0}))"},
@@ -2403,8 +3015,8 @@ const std::map<std::string, std::string>& MslBinaryOps() {
       {"stablehlo.subtract", "({0} - {1})"},
       {"stablehlo.multiply", "({0} * {1})"},
       {"stablehlo.divide", "({0} / {1})"},
-      {"stablehlo.maximum", "metal::max({0}, {1})"},
-      {"stablehlo.minimum", "metal::min({0}, {1})"},
+      {"stablehlo.maximum", "mj_max<{T}>({0}, {1})"},
+      {"stablehlo.minimum", "mj_min<{T}>({0}, {1})"},
       {"stablehlo.power", "metal::precise::pow({0}, {1})"},
       {"stablehlo.remainder", "mj_fmod((float)({0}), (float)({1}))"},
       {"stablehlo.and", "({0} && {1})"},
@@ -2412,6 +3024,146 @@ const std::map<std::string, std::string>& MslBinaryOps() {
       {"stablehlo.xor", "({0} != {1})"},
   };
   return *m;
+}
+
+// Whether the kernel has a spelling of `op` on `dtype` ("" = yes; else the
+// decline message).  Every refusal is a pair whose exact answer the kernel
+// cannot give cheaply, so the loop is left to the compiled-graph path:
+//
+// * the transcendental and rounding ops, power and remainder on anything but
+//   a float: `metal::precise::pow` on ints converts to float (wrong past
+//   2^24, and XLA's integer power is exact repeated squaring); mj_fmod is a
+//   float function (StableHLO itself admits none of the rest on ints);
+// * a bitwise op on a float, an arithmetic sign op on a pred: not StableHLO.
+//
+// An INTEGER divide is admitted, spelled `mj_div` (the kernel header): XLA's
+// x / 0 == -1 (all-ones unsigned) and INT_MIN / -1 == INT_MIN by a safe
+// divisor and a select, exactly as the interpreted handler computes them
+// (ops_elementwise.cc `int_safe_div`) -- so no divisor, a constant zero or
+// one the shader compiler can prove zero (`x / (x - x)`) included, is UB
+// any more, and none declines.  A divide on a pred is not one jax emits and
+// has no spelling.
+std::string MslAdmits(const std::string& op, const std::string& dtype) {
+  static const auto* float_only = new std::set<std::string>{
+      "stablehlo.exponential", "stablehlo.log", "stablehlo.log_plus_one",
+      "stablehlo.exponential_minus_one", "stablehlo.tanh",
+      "stablehlo.logistic", "stablehlo.sqrt", "stablehlo.rsqrt",
+      "stablehlo.floor", "stablehlo.ceil", "stablehlo.cosine",
+      "stablehlo.sine", "stablehlo.power", "stablehlo.remainder"};
+  const std::string short_name =
+      op.rfind("stablehlo.", 0) == 0 ? op.substr(10) : op;
+  const bool fl = MslFloatDt(dtype);
+  const bool pred = dtype == "i1";
+  if (float_only->count(op) != 0 && !fl)
+    return absl::StrCat(short_name, " on ", dtype);
+  if ((op == "stablehlo.not" || op == "stablehlo.and" || op == "stablehlo.or" ||
+       op == "stablehlo.xor") &&
+      fl)
+    return absl::StrCat(short_name, " on ", dtype);
+  if ((op == "stablehlo.negate" || op == "stablehlo.abs" ||
+       op == "stablehlo.sign" || op == "stablehlo.divide") &&
+      pred)
+    return absl::StrCat(short_name, " on ", dtype);
+  return "";
+}
+
+// The pattern ElemExpr formats for an elementwise op of dtype `dtype` ("{0}",
+// "{1}", "{2}" the operands, "{T}" the dtype's MSL type), or "" when the op is
+// not one of the tables' (convert/compare/select are spelled by ElemExpr).
+//
+// The float spellings are the tables' (byte-identical where the semantics
+// already matched XLA:CPU); what differs by dtype:
+//   not / and / or / xor   pred: logical (!, &&, ||, !=); integers: bitwise
+//                          (~, &, |, ^) -- C's promotions make the narrow
+//                          types exact (the typed destination truncates)
+//   maximum / minimum      floats: mj_max / mj_min (MLX's NaN-propagating
+//                          ones); integers and pred: metal::max / metal::min
+//   clamp                  floats: mj_min(mj_max(x, lo), hi), the
+//                          interpreted handler's order; others: metal::
+//   sign                   floats: mj_sign; integers: (x > 0) - (x < 0)
+//   log_plus_one           f16/bf16 compute in float (MLX's half overload
+//                          resolution, its bfloat overload)
+//   mj.concat              the bitwise OR of disjoint zero-padded parts, on
+//                          the float's bits for a float
+//   add / subtract /       i32, i64: through uint / ulong (XLA wraps; C's
+//   multiply / negate      signed overflow is undefined and folded); ui16
+//                          multiply likewise (it promotes to int)
+//   divide                 integers: mj_div (XLA's x / 0 and INT_MIN / -1)
+std::string MslSpelling(const std::string& op, const std::string& dtype) {
+  const bool fl = MslFloatDt(dtype);
+  const bool pred = dtype == "i1";
+  if (op == "stablehlo.not") return pred ? "(!({0}))" : "(~({0}))";
+  if (op == "stablehlo.and") return pred ? "({0} && {1})" : "({0} & {1})";
+  if (op == "stablehlo.or") return pred ? "({0} || {1})" : "({0} | {1})";
+  if (op == "stablehlo.xor") return pred ? "({0} != {1})" : "({0} ^ {1})";
+  // XLA's integer add / subtract / multiply / negate WRAP; C's on a signed
+  // `int` or `long` are undefined on overflow, and the shader compiler
+  // reasons through that: `(-x) > 0` compiled as `x < 0` (true at INT_MIN,
+  // where the wrapped -x is INT_MIN itself), `x * x >= 0` as true, a
+  // saturating `where(c + 1 > c, c + 1, c)` as a plain increment that wrapped
+  // to INT_MIN.  Spelled through the unsigned twin, whose arithmetic is
+  // defined modulo 2^n, and reinterpreted back: the same instructions, and
+  // nothing for the compiler to assume.  The narrower types promote to
+  // `int`, where none of these can overflow -- except a uint16 product
+  // (65535 * 65535 > INT_MAX), which takes the same route.
+  if (dtype == "i32" || dtype == "i64" ||
+      (dtype == "ui16" && op == "stablehlo.multiply")) {
+    const bool w = dtype == "i64";
+    const std::string u = w ? "ulong" : "uint";
+    const std::string t = dtype == "ui16" ? "ushort" : (w ? "long" : "int");
+    auto wrap = [&](const std::string& expr) {
+      return dtype == "ui16" ? absl::StrCat("((", t, ")(", expr, "))")
+                             : absl::StrCat("as_type<", t, ">(", expr, ")");
+    };
+    auto bin = [&](const char* o) {
+      return wrap(absl::StrCat("(", u, ")({0}) ", o, " (", u, ")({1})"));
+    };
+    if (op == "stablehlo.add") return bin("+");
+    if (op == "stablehlo.subtract") return bin("-");
+    if (op == "stablehlo.multiply") return bin("*");
+    if (op == "stablehlo.negate")
+      return wrap(absl::StrCat(w ? "0ul" : "0u", " - (", u, ")({0})"));
+  }
+  // Integer max/min/clamp/sign cast every operand to the op's own type: a
+  // literal is an `int` (or `long`), and `metal::max(ushort_x, 1)` -- what a
+  // `jnp.clip` of a uint16 spelled -- is ambiguous, as is `metal::sign` on
+  // ANY integer (metal::sign is float-only).  Those kernels never built:
+  // the executor retired them at their first launch and reran the program
+  // on the compiled-graph path, correct but paying a failed build per plan.
+  // Sign is spelled as MLX's integer Sign is, `(x > 0) - (x < 0)`.
+  if (op == "stablehlo.maximum" && !fl)
+    return "metal::max(({T})({0}), ({T})({1}))";
+  if (op == "stablehlo.minimum" && !fl)
+    return "metal::min(({T})({0}), ({T})({1}))";
+  if (op == "stablehlo.sign" && !fl)
+    return "(({T})((({0}) > ({T})0) - (({0}) < ({T})0)))";
+  // Integer divide: XLA's x / 0 and INT_MIN / -1 (`mj_div`, the header);
+  // the casts pick the overload for a literal operand.
+  if (op == "stablehlo.divide" && !fl && !pred)
+    return "mj_div(({T})({0}), ({T})({1}))";
+  if (op == "stablehlo.log_plus_one" && dtype != "f32")
+    return "mj_log1p((float)({0}))";
+  if (op == "clamp")
+    return fl ? "mj_min<{T}>(mj_max<{T}>({1}, {0}), {2})"
+              : "metal::min(metal::max(({T})({1}), ({T})({0})), ({T})({2}))";
+  if (op == "mj.concat") {
+    if (dtype == "f32")
+      return "as_type<float>(as_type<uint>({0}) | as_type<uint>({1}))";
+    // (ushort | ushort promotes to int; the 16-bit cast is what as_type
+    // needs to see a 2-byte value.)
+    if (dtype == "f16")
+      return "as_type<half>((ushort)(as_type<ushort>({0}) | "
+             "as_type<ushort>({1})))";
+    if (dtype == "bf16")
+      return "as_type<bfloat16_t>((ushort)(as_type<ushort>({0}) | "
+             "as_type<ushort>({1})))";
+    return pred ? "({0} || {1})" : "({0} | {1})";
+  }
+  auto u = MslUnaryOps().find(op);
+  if (u != MslUnaryOps().end()) return u->second;
+  auto b = MslBinaryOps().find(op);
+  if (b != MslBinaryOps().end()) return b->second;
+  return "";
 }
 
 const std::map<std::string, std::string>& MslCompareOps() {
@@ -2453,7 +3205,7 @@ bool MslVolatileIsTmap() { return Flags().volatile_mode == "tmap"; }
 // msl_scan.py `_literal`.
 std::string MslLiteral(const Sym* s) {
   if (s->dtype == "i1") return s->ival != 0 ? "true" : "false";
-  const bool is_int = s->dtype == "int" ||
+  const bool is_int = s->dtype == "int" || s->dtype == "long" ||
                       (!s->dtype.empty() &&
                        (s->dtype[0] == 'i' ||
                         (s->dtype[0] == 'u' && s->dtype.size() > 1 &&
@@ -2462,11 +3214,32 @@ std::string MslLiteral(const Sym* s) {
   if (is_int) {
     if (s->uns && s->ival < 0)
       return absl::StrCat(static_cast<uint64_t>(s->ival), "ull");
+    // INT64_MIN has no decimal spelling: `-9223372036854775808` is unary
+    // minus on a literal no signed type holds, and Metal evaluated it as 0
+    // (`x + INT64_MIN` returned x under jax_enable_x64).
+    if (s->ival == std::numeric_limits<int64_t>::min())
+      return "(-9223372036854775807L - 1L)";
     return absl::StrCat(s->ival);
   }
   const double v = s->dval;
-  if (v != v)
+  if (v != v) {
+    // `NAN` is the canonical quiet NaN (+, payload 0).  Any other NaN keeps
+    // its own bits: a select or a concat moves them, as XLA:CPU does (and
+    // the interpreted body, which holds the constant as a buffer, for f32
+    // and f16 -- its bf16 select canonicalizes; `Sym::fbits`).
+    const uint64_t canon = s->dtype == "f32"   ? 0x7FC00000u
+                           : s->dtype == "f16" ? 0x7E00u
+                                               : 0x7FC0u;
+    if (s->has_fbits && s->fbits != canon) {
+      if (s->dtype == "f32")
+        return absl::StrFormat("mj_f32_bits(0x%08Xu)",
+                               static_cast<uint32_t>(s->fbits));
+      return absl::StrFormat("%s((ushort)0x%04X)",
+                             s->dtype == "f16" ? "mj_f16_bits" : "mj_bf16_bits",
+                             static_cast<uint32_t>(s->fbits & 0xFFFF));
+    }
     return s->dtype == "bf16" ? "((bfloat16_t)NAN)" : "NAN";
+  }
   if (v > 0 && std::isinf(v))
     return s->dtype == "bf16" ? "((bfloat16_t)INFINITY)" : "INFINITY";
   if (v < 0 && std::isinf(v))
@@ -2599,7 +3372,8 @@ MslPlanned::MslPlanned(const MslEnv& env, mlir::Block& body,
   start = start_in;
   const size_t nargs = body.getNumArguments();
 
-  MslAnalyzer an(env, arena_, body, counter_pos, no_inlane_dot, fired);
+  MslAnalyzer an(env, arena_, body, counter_pos, trip, start, no_inlane_dot,
+                 fired);
   std::vector<Sym*> rets = an.Analyze();
   if (rets.size() != nargs) MslDecline("terminator mismatch");
 
@@ -2640,6 +3414,12 @@ MslPlanned::MslPlanned(const MslEnv& env, mlir::Block& body,
     } else if (s->kind == SymKind::kLeaf && s->leaf == LeafKind::kUpdated) {
       if (!(s->source.kind == SrcKind::kCarry && s->source.carry == pos))
         MslDecline("update aliasing");
+      // A VIEW of the updated carry (a transpose, reshape or slice of the
+      // dynamic_update_slice result) clones the leaf without its update
+      // record: there is no write to emit, and the null value below would be
+      // dereferenced by the squeeze.
+      if (upd.find(pos) == upd.end())
+        MslDecline("a view of an updated carry returned as the carry");
       Sym* idx = upd[pos].first;
       Sym* val = upd[pos].second;
       if (ContainsAccDot(val))
@@ -2653,8 +3433,23 @@ MslPlanned::MslPlanned(const MslEnv& env, mlir::Block& body,
         MslDecline(absl::StrCat("loop counter carry ", pos,
                                 " with non-affine update: ", KindName(s)));
       std::vector<Sym*> accs;
-      if (MatchAccum(s, pos, &accs)) {
+      std::vector<int> groups;   // MatchAccumExact's encoding
+      // An f32 carry accumulates as Stage 1 did (one post-kernel sum of
+      // every term over every step: f32 reassociation, ULP-level); a bf16 or
+      // f16 one rounds per step, as the program does (`MatchAccumExact`,
+      // which only `MslPlan::exact_accumulate`'s two half types run).  An
+      // INTEGER carry keeps the one sum: wrapping addition is associative,
+      // so it is exact in any order (review round 5: routing integers
+      // through the exact chain planned a kernel that threw "exact
+      // accumulation of an unsupported dtype" at its first launch and was
+      // retired -- `cnt + xs.sum(0)` over int32 ran 5-24x slower, right).
+      const std::string acc_dt =
+          Dt(body.getArgument(static_cast<unsigned>(pos)));
+      const bool exact = acc_dt == "bf16" || acc_dt == "f16";
+      if (exact ? MatchAccumExact(s, pos, &accs, &groups)
+                : MatchAccum(s, pos, &accs)) {
         accums_.emplace_back(pos, accs);
+        acc_groups.push_back(std::move(groups));
         continue;
       }
       if (ContainsAccDot(s))
@@ -2741,6 +3536,22 @@ MslPlanned::MslPlanned(const MslEnv& env, mlir::Block& body,
       if (!sym->has_inner || Numel(sym->shape) == Numel(inner)) {
         // Only a FULL per-step block can be consumed directly as a buffer
         // slice; offset sub-windows need a hidden stack.
+        //
+        // ...and only of a buffer the loop does not mutate: the post-kernel
+        // slices the source's INPUT, so a carry the body changes (a state, a
+        // stacked output being written, another accumulator) was summed at
+        // its init rows where the program reads its value at step t -- 18 of
+        // 18 forms wrong in every mode, the same on the pre-fix binary
+        // (review round 6: `acc + dsl(S, i).sum(0)` with S a state; a
+        // stacked output written at row T-1-i and read at row i).  The
+        // "read of a mutated carry" check below never saw these sources: it
+        // walks the kernel's own expressions.
+        if (sym->source.kind == SrcKind::kCarry &&
+            std::find(passthrough.begin(), passthrough.end(),
+                      static_cast<int>(sym->source.carry)) ==
+                passthrough.end())
+          MslDecline(absl::StrCat("accumulator read of a mutated carry ",
+                                  sym->source.carry));
         out.kind = 1;
         out.source = sym->source;
         out.a = sym->idx->a;
@@ -2758,6 +3569,15 @@ MslPlanned::MslPlanned(const MslEnv& env, mlir::Block& body,
       return out;
     }
     if (sym->kind == SymKind::kAccDot) {
+      // The post-kernel dot is `mx::matmul`, which takes inexact types only:
+      // an integer cross-lane dot planned a kernel whose launch threw and
+      // was retired (the loop then ran interpreted, right), on every binary
+      // since the native port (review round 5's audit).  Declined here, it
+      // takes the compiled-graph path directly.
+      if (!(sym->dtype == "f32" || sym->dtype == "bf16" || sym->dtype == "f16"))
+        MslDecline(absl::StrCat("integer cross-lane dot accumulator ",
+                                sym->dtype, " (the post-kernel matmul is "
+                                "float-only)"));
       out.kind = 3;
       out.kids.push_back(resolve(sym->lhs));
       out.kids.push_back(resolve(sym->rhs));
@@ -2770,9 +3590,9 @@ MslPlanned::MslPlanned(const MslEnv& env, mlir::Block& body,
     if (ContainsAccDot(sym))
       MslDecline(absl::StrCat("acc under elementwise: ", Dump(sym)));
     // f32 or bf16: a hidden per-step stack is DECLARED f32 either way
-    // (LowerMslPlan), so a bf16 term is upconverted at the kernel's store
-    // and the post-kernel accumulation runs in f32 -- one rounding when the
-    // total lands back on the carry (MslPlan::run).
+    // (LowerMslPlan), so a bf16 operand is upconverted at the kernel's store
+    // -- exactly: the post-kernel dot then runs in f32 and rounds per step
+    // onto a bf16 carry's dtype (MslPlan::run's exact accumulation).
     if (sym->dtype != "f32" && sym->dtype != "bf16")
       MslDecline(absl::StrCat("accumulator operand dtype ", sym->dtype));
     for (size_t hi = 0; hi < hidden_.size(); hi++) {
@@ -2904,23 +3724,37 @@ MslPlanned::MslPlanned(const MslEnv& env, mlir::Block& body,
   // ---- lane space
   MslShape lane;
   if (mode == "coop") {
-    for (const auto& kv : states_) {
-      const MslShape& sh = arg_shapes[kv.first];
-      lane = Bshape(lane, sh.empty() ? MslShape{}
-                                     : MslShape(sh.begin(), sh.end() - 1));
-    }
+    // Every contribution without the unit dims that follow its first
+    // non-unit one: `CoopOff` places a value's non-unit lane dims
+    // right-aligned, so such a unit dim is no lane coordinate.  Until
+    // 0.12.0 a (B, 1) contribution -- the lane part of a stacked
+    // `hn[:, None, :]` whose dot kept the unit-dim squeeze from dropping it
+    // -- broadcast against the state's (B,) into a spurious (B, B) space, on
+    // which the coop offsets put the state on one lane coordinate and the
+    // stacked value on the other (review round 4; see CoopOff).  LEADING
+    // unit dims cannot pair a non-unit dim with another and are kept: a
+    // batch-1 cell keeps its (1, F) space and its kernel source.
+    auto nonunit = [](const MslShape& s, bool drop_last) {
+      MslShape out;
+      const size_t n = drop_last && !s.empty() ? s.size() - 1 : s.size();
+      bool lead = true;
+      for (size_t i = 0; i < n; i++) {
+        lead = lead && s[i] == 1;
+        if (lead || s[i] != 1) out.push_back(s[i]);
+      }
+      return out;
+    };
+    for (const auto& kv : states_)
+      lane = Bshape(lane, nonunit(arg_shapes[kv.first], true));
     for (const auto& t : stacked_) {
       const int64_t pos = std::get<0>(t);
       const MslShape& sh = arg_shapes[pos];
       if (sh.empty()) MslDecline("coop: rank-0 stacked output");
       if (sh.back() % F != 0) MslDecline("coop: width not multiple of F");
-      lane = Bshape(lane, StackedLaneDims(lane, std::get<2>(t)));
+      lane = Bshape(lane, nonunit(StackedLaneDims(lane, std::get<2>(t)), false));
     }
-    for (const auto& h : hidden_) {
-      const MslShape& sh = h.first->shape;
-      lane = Bshape(lane, sh.empty() ? MslShape{}
-                                     : MslShape(sh.begin(), sh.end() - 1));
-    }
+    for (const auto& h : hidden_)
+      lane = Bshape(lane, nonunit(h.first->shape, true));
     lane.push_back(F);
   } else if (mode == "vector") {
     // The full-rank (lane..., reg) carries first: they fix the space that a
@@ -2985,6 +3819,23 @@ MslPlanned::MslPlanned(const MslEnv& env, mlir::Block& body,
       auto dit = weight_dots_.find(sid);
       if (dit == weight_dots_.end() || dit->second.empty()) continue;
       const std::vector<Sym*>& ds = dit->second;
+      // The launch replaces the source's buffer with the transposed copy
+      // for EVERY use of the source (MslPlan::run's `bufs[sid]`), so a
+      // source the kernel also reads per step -- a counter-indexed row of
+      // the weight, `dynamic_slice(M, (i, 0))` beside `h @ M.T` in a
+      // while_loop -- would read its rows out of the TRANSPOSED matrix.
+      // Until 0.12.0 nothing checked (the 0.4.3 "reads & weights sid
+      // overlap" leftover; review round 4: 16/16 coop, 8/12 vector wrong);
+      // such a weight keeps its own layout (uncoalesced, correct), as the
+      // bf16 conversion below already does.  An elementwise whole of a
+      // weight source declined above.
+      bool read_too = false;
+      for (const ReadEntry& r : reads_) read_too = read_too || r.sid == sid;
+      if (read_too) {
+        Debug(absl::StrCat("msl weight layout: source ", sid,
+                           " also read per step; not normalized"));
+        continue;
+      }
       const std::vector<MslRole> widx0 = ds[0]->widx;
       bool same = true;
       for (size_t i = 1; i < ds.size(); i++) same = same && ds[i]->widx == widx0;

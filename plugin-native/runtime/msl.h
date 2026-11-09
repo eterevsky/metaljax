@@ -24,6 +24,7 @@
 #define METALJAX_MSL_H_
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -90,6 +91,17 @@ class MslPlan {
   mx::array stacked_of(const AccNode& s, const std::vector<mx::array>& outs,
                        size_t ns, const std::vector<mx::array>& srcs) const;
   static mx::array with_lead(const mx::array& x, const mx::Shape& want);
+  // A non-f32 accumulator, per step as the program rounds (msl.cc).
+  mx::array exact_accumulate(const mx::array& x,
+                             const std::vector<AccNode>& terms,
+                             const std::vector<std::vector<int>>& groups,
+                             const std::vector<mx::array>& outs, size_t ns,
+                             const std::vector<mx::array>& srcs);
+  mx::array exact_term(const AccNode& s, mx::Dtype dt,
+                       const std::vector<mx::array>& outs, size_t ns,
+                       const std::vector<mx::array>& srcs);
+  mx::array seq_fold(const mx::array& cols, mx::Dtype dt);
+  mx::array xla_cpu_reduce(mx::array x, std::vector<int64_t> d, mx::Dtype dt);
 
   std::string name_, source_, header_;
   std::vector<std::string> in_names_, out_names_;
@@ -105,6 +117,13 @@ class MslPlan {
   std::vector<Pack> packs_;
   std::vector<std::pair<int, int64_t>> counters_;
   std::vector<std::pair<int, std::vector<AccNode>>> acc_;
+  // Parallel to acc_: empty = the f32 one-sum rule; else the exact chain's
+  // groups, each a left-deep list of items (1 the next term, 0 a +0) -- the
+  // layout's second optional tail.
+  std::vector<std::vector<std::vector<int>>> acc_groups_;
+  // The exact accumulations' fold kernels, by generated name.
+  std::map<std::string, mx::fast::CustomKernelFunction> folds_;
+  bool folds_validated_ = false;
   mx::fast::CustomKernelFunction kernel_;
   bool built_ = false;
   bool validated_ = false;
