@@ -67,6 +67,11 @@ absl::Status Attempted(const char* what, F&& f) {
   try {
     std::forward<F>(f)();
   } catch (const std::exception& e) {
+    // What the failed eval left encoded, committed before the next eval on
+    // this stream appends to it or anything frees what it references
+    // (program.h `retire_after_throw`; every caller holds the submission
+    // lock).
+    retire_after_throw(what);
     const std::string msg = e.what();
     if (is_resource_limit(e) || is_oom(e) ||
         msg.find("malloc]") != std::string::npos) {

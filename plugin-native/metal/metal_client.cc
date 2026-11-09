@@ -25,6 +25,7 @@ Licensed under the Apache License, Version 2.0.
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
@@ -941,7 +942,93 @@ MetalClient::CompileAndLoad(xla::MaybeOwningMlirModule module,
         " replicas x ", build.num_partitions(), " partitions"));
   }
 
-  ASSIGN_OR_RETURN(LoweredProgram lowered, LowerModule(mlir_module));
+  const int64_t lowerings_before = LoweringsOnThisThread();
+  absl::StatusOr<LoweredProgram> lowered_or = LowerModule(mlir_module);
+  if (!lowered_or.ok() && absl::IsResourceExhausted(lowered_or.status()) &&
+      absl::StrContains(lowered_or.status().message(), "Resource limit")) {
+    // Metal's live-buffer cap, met by the lowering's own allocations (its
+    // constant payloads, the fold's evaluation): an execute recovers from it
+    // by collecting the dead Python cycles that pin buffers, and so does a
+    // compile -- a config sweep's per-config program compiles at its first
+    // call, and the call that crosses the cap is as likely to be the compile
+    // as the execute (logs/jax0120/donfollow/review3-semantics/chaos-*.out).
+    // One more lowering, after a collection; the failed one's leftovers are
+    // already committed and its arrays gone (LowerModule), and lowering is a
+    // pure function of the module, which it does not modify.
+    //
+    // A COLLECTION POINT (runtime/program.h `gc_collect`), by the same lock
+    // inventory as an execute's (runtime/host.cc).  The compiling thread
+    // holds no plugin lock here: CompileAndLoad never takes the submission
+    // lock, no MetalBuffer state, and no `fuse_mu_` (only `Tape` holds that,
+    // and it lowers through LowerModuleFused, never through here); the
+    // kernel-build mutexes the lowering takes are released with it.  Nested
+    // in a host callback it holds the calling run's `lock_`, with the
+    // submission lock yielded -- exactly the state of an execute nested
+    // there, which is a collection point already.  The GIL: jaxlib releases
+    // it around CompileAndLoad (py_client.cc, `gil_scoped_release`).  What
+    // the caller holds of its own -- a jax-level lock -- a finalizer that
+    // needs it waits for, and the compile with it, at most
+    // METALJAX_GC_TIMEOUT_MS, as an execute's recovery does.
+    //
+    // The second lowering only once a COLLECTION RAN for the round
+    // (kCollected).  A round that timed out (a finalizer blocked) freed
+    // nothing it was asked to, and a compile -- unlike an execute's rung,
+    // whose retry is one evaluation -- would lower the whole module again to
+    // fail the same way (logs/jax0120/donfollow/pr1-semantics/cap2.log:
+    // 2.01 s, then the same RESOURCE_EXHAUSTED).  A round the hook answered
+    // without collecting (kDeclined) is the same: above all a compile from a
+    // finalizer of its OWN thread's collection -- an explicit gc.collect()
+    // or an automatic one -- which frees the dead cycles' arrays only after
+    // this compile returns (pr2-semantics/battery1.log, pb_owncompile: two
+    // lowerings, the same RESOURCE_EXHAUSTED).  No round at all (on a
+    // collector thread, a finalizer that compiles there; the collection off)
+    // is no retry either: MLX's malloc already released its whole cache
+    // before it refused, so a clear alone frees nothing.  A collection that
+    // freed nothing (the cap held by LIVE arrays) still lowers once more, on
+    // a path that is failing anyway: which buffers a collection released is
+    // not something the compile can see apart from another thread's.
+    GcRound round = GcRound::kNone;
+    {
+      GcCollectPoints points(true);
+      round = gc_collect_round();
+    }
+    if (round == GcRound::kCollected) {
+      {
+        SubmissionGuard submission = SubmissionLock();
+        mx::clear_cache();
+        g_stats.limit_retries++;   // g_stats is the submission lock's
+      }
+      if (kDebug) {
+        std::fprintf(stderr,
+                     "[metaljax-native] Metal buffer limit hit compiling; "
+                     "a collection ran, cleared the cache, lowering again\n");
+        std::fflush(stderr);
+      }
+      lowered_or = LowerModule(mlir_module);
+    } else if (kDebug) {
+      std::fprintf(stderr,
+                   "[metaljax-native] Metal buffer limit hit compiling; %s, "
+                   "not lowering again\n",
+                   gc_round_name(round));
+      std::fflush(stderr);
+    }
+    if (kDebug) {
+      // Counted where the lowering is entered, not by the messages above:
+      // what tests/test_gc_hook.py's compile cases read.
+      std::fprintf(stderr,
+                   "[metaljax-native] compile at Metal's buffer cap: "
+                   "lowerings=%lld round=%s result=%s\n",
+                   static_cast<long long>(LoweringsOnThisThread() -
+                                          lowerings_before),
+                   round == GcRound::kCollected  ? "collected"
+                   : round == GcRound::kDeclined ? "declined"
+                   : round == GcRound::kTimedOut ? "timed-out"
+                                                 : "none",
+                   lowered_or.ok() ? "lowered" : "failed");
+      std::fflush(stderr);
+    }
+  }
+  ASSIGN_OR_RETURN(LoweredProgram lowered, std::move(lowered_or));
   RETURN_IF_ERROR(ApplyCompileOptionLayouts(options, lowered));
   // Keep the program this executable runs, so that PJRT's `OptimizedProgram`
   // can hand it back (`MetalExecutable::GetHloModules`).  Bytecode, written
@@ -958,12 +1045,13 @@ MetalClient::CompileAndLoad(xla::MaybeOwningMlirModule module,
   if (kDebug) {
     std::fprintf(stderr,
                  "[metaljax-native] lowered %s: %lld entries, %zu args, "
-                 "%zu results, %lld output copies, %zu donated, "
-                 "compiled=%d\n",
+                 "%zu results, %lld output copies, %zu donated (of %lld "
+                 "declared), compiled=%d\n",
                  name.c_str(), static_cast<long long>(lowered.num_entries),
                  lowered.parameters.size(), lowered.results.size(),
                  static_cast<long long>(lowered.num_copies),
                  lowered.donated_parameters.size(),
+                 static_cast<long long>(lowered.declared_donors),
                  static_cast<int>(lowered.compiled));
     std::fflush(stderr);
   }

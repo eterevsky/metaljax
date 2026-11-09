@@ -372,6 +372,7 @@ bool MlaProve(const MlaSpec& s) {
 
   Built built;
   const std::string name = "mjn_mla2_" + std::to_string(++Seq());
+  std::vector<mx::array> probe, outs;   // held across a retire (gdn.cc)
   try {
     const std::string src = MlaSource(s);
     if (src.empty()) return false;
@@ -389,18 +390,19 @@ bool MlaProve(const MlaSpec& s) {
     const auto Hkv = static_cast<int>(s.Hkv), D = static_cast<int>(s.D);
     const auto Dv = static_cast<int>(s.Dv);
     const auto T0 = static_cast<int>(s.T0), T1 = static_cast<int>(s.T1);
-    std::vector<mx::array> probe{
+    probe = {
         mx::zeros({B, 1, H, D}, s.dt),      mx::zeros({B, T0, Hkv, D}, s.dt),
         mx::zeros({B, T0, Hkv, Dv}, s.dt),  mx::zeros({B, T0}, mx::int32),
         mx::zeros({B, T1, Hkv, D}, s.dt),   mx::zeros({B, T1, Hkv, Dv}, s.dt),
         mx::zeros({B, T1}, mx::int32)};
-    std::vector<mx::array> outs = Launch(built, s, probe);
+    outs = Launch(built, s, probe);
     mx::eval(outs);
     built.ok = true;
     Counters().builds++;
     Debug("kernel built " + name + " for " + key + " (" +
           std::to_string(s.B * s.H) + " threadgroups x 1024)");
   } catch (const std::exception& e) {
+    retire_after_throw("a multi-span attention kernel probe");   // gdn.cc
     // A governor refusal says the MACHINE is out of memory, not that this
     // source is unbuildable (gdn.cc draws the same line).
     if (is_oom(e)) {

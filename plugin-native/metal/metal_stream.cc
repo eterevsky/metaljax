@@ -95,6 +95,12 @@ const bool kYieldInstalled = [] {
   g_submission_yield.reacquire = [](int levels) {
     TheSubmissionMutex().reacquire(levels);
   };
+  g_submission_yield.hold = [] {
+    if (!SubmissionConcurrent()) TheSubmissionMutex().lock();
+  };
+  g_submission_yield.unhold = [] {
+    if (!SubmissionConcurrent()) TheSubmissionMutex().unlock();
+  };
   return true;
 }();
 

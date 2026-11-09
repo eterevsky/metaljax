@@ -45,6 +45,32 @@ Then the plugin's own suites (they are the differential ones):
 cd plugin-native && bazel test //... && cd ..
 ```
 
+The tests that meet Metal's live-buffer cap (`tests/test_gc_hook.py`'s cap
+children, `buffer_layout_test`'s fill — the no-panic contract's
+RESOURCE_EXHAUSTED at the cap) meet a tenth of it by default, through a
+test-only interposer (`plugin-native/metal/rsrc_limit_interpose.c`; pytest
+builds it with clang, `buffer_layout_test` re-executes itself under the copy
+bazel builds and FAILS if the cap did not come down). The reason: on macOS
+26.5 a process that has held more than 65,536 Metal resources leaves ~188
+bytes of wired kernel memory per resource of that peak behind until a
+reboot — ~92 MB per process at the real cap, and ~650 such processes leave
+the machine unable to allocate Metal buffers at all. Once per release
+candidate, on the RC binary (and whenever a change touches the cap's
+recovery paths: `runtime/host.cc`'s collector, the recovery rungs it names),
+run them at the real cap as well:
+
+```bash
+METALJAX_TEST_BUFFER_CAP=real .venv/bin/python -m pytest tests/test_gc_hook.py
+cd plugin-native && METALJAX_TEST_BUFFER_CAP=real \
+    bazel test //metal:buffer_layout_test --test_env=METALJAX_TEST_BUFFER_CAP \
+    && cd ..
+```
+
+That costs the machine ~1.7 GB of kernel memory until the next reboot (17 cap
+children and one fill); `zprint iokit.OSSet` shows the pool it draws on
+(~1.28M records is all of it), so reboot before the overnight gates if it
+is already high.
+
 ### 2–4. Release gates (overnight, one command)
 
 ```bash

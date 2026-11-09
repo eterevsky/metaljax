@@ -259,6 +259,7 @@ bool prove_float_remainder(mx::Dtype dt) {
   auto it = st.ok.find(key);
   if (it != st.ok.end()) return it->second;
   bool ok = false;
+  std::vector<mx::array> held;   // the probe's arrays, across a retire (gdn.cc)
   try {
     if (!st.fn.has_value())
       st.fn = mx::fast::metal_kernel("mjn_fmod", {"x", "y"}, {"out"},
@@ -284,6 +285,7 @@ bool prove_float_remainder(mx::Dtype dt) {
       mx::array a = mx::astype(mx::array(ar.data(), {n}, mx::float32), dt);
       mx::array b = mx::astype(mx::array(br.data(), {n}, mx::float32), dt);
       mx::array r = mx::astype(fmod_launch(*st.fn, a, b), mx::float32);
+      held.insert(held.end(), {a, b, r});
       mx::eval(r);
       const float* v = r.data<float>();
       for (int k = 0; k < reps; k++, v += 5)
@@ -297,6 +299,7 @@ bool prove_float_remainder(mx::Dtype dt) {
                    : std::string("float remainder kernel answered wrong for ") +
                          kNames[key] + "; the fused ops run instead");
   } catch (const std::exception& e) {
+    retire_after_throw("the float remainder kernel probe");   // gdn.cc
     if (is_oom(e)) return false;   // the machine, not the kernel: unproven
     debug_print(std::string("float remainder kernel did not build (") +
                 e.what() + "); the fused ops run instead");

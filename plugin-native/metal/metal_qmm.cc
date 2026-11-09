@@ -41,10 +41,12 @@ Licensed under the Apache License, Version 2.0.
 #include "metal/metal_recognize.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
@@ -52,6 +54,7 @@ Licensed under the Apache License, Version 2.0.
 #include <numeric>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -807,10 +810,31 @@ mx::array U32(uint32_t v) { return mx::array(v, mx::uint32); }
 // pack's dead buffers stay CLAIMED until some other allocation wants them, so
 // the figure a memory watchdog reads is the pack's whole traffic rather than
 // its live set (measured on gpt-oss-20b: 7.7 GB live, 15.9 GB claimed).
+//
+// Leaving a pack whose eval THREW (Metal's buffer cap, a kernel that would not
+// build), the work that eval had encoded is still in this thread's open
+// command buffer -- and with the cache off, the arrays the unwind dropped
+// gave their buffers straight back to Metal, so that command buffer already
+// references freed buffers and fails at execution (runtime/program.h
+// `retire_failed_eval`).  Left open, the next eval on the stream -- the next
+// match's pack, or the run that falls back to the literal chain -- appended
+// to it and failed with it: values silently wrong, or an INTERNAL "Invalid
+// Resource" (tests/test_failed_eval.py, test_a_pack_wave_whose_eval_threw).
+// So the unwind retires it first, alone: commit, wait, and only then the
+// clear.  What it held was the abandoned pack's own work (the match falls back
+// to the literal chain, which reads only the arguments), so a failure there
+// is narrated and costs nothing else.  That test pins this retire and
+// `BuildQmmPacks`' per-match one AS A PAIR: no eval runs between the two, so
+// either alone isolates the failed buffer (with this one removed it passes
+// 4/4, with the other removed 4/4, with both 0/4 --
+// logs/jax0120/donfollow/pr1-regression/batchA.log, mutants M2-M4).
 class NoCache {
  public:
-  NoCache() : prev_(mx::set_cache_limit(0)) {}
+  NoCache()
+      : prev_(mx::set_cache_limit(0)), unwinding_(std::uncaught_exceptions()) {}
   ~NoCache() {
+    if (std::uncaught_exceptions() > unwinding_)
+      retire_after_throw("a quantized-weight pack");
     mx::clear_cache();
     mx::set_cache_limit(prev_);
   }
@@ -819,7 +843,34 @@ class NoCache {
 
  private:
   size_t prev_;
+  int unwinding_;
 };
+
+// Test hook (METALJAX_PACK_FORCE_FAIL=n): the first n pack builds of the
+// process throw mid-eval, with work encoded and its arrays dropped, as a pack
+// that meets Metal's cap halfway does -- the case `NoCache` retires.  A real
+// kernel's output feeds a kernel whose Metal library cannot build, so MLX
+// throws from the second's encode with the first already in the command
+// buffer (METALJAX_MSL_FORCE_BUILD_FAIL's mechanism).  Read per pack build, a
+// first-call path.
+void MaybeForcePackFailure() {
+  static std::atomic<int64_t> fired{0};
+  const char* v = std::getenv("METALJAX_PACK_FORCE_FAIL");
+  if (v == nullptr || *v == '\0') return;
+  if (fired.fetch_add(1) >= std::atoll(v)) return;
+  // 4 MB: past MLX's small-buffer heap, so the dropped output is a buffer
+  // of its own (as a weight-sized pack intermediate is).
+  mx::array t = mx::add(mx::zeros({1 << 20}, mx::float32), mx::array(1.0f));
+  auto bad = mx::fast::metal_kernel("mjn_pack_force_fail", {"x"}, {"out"},
+                                    "this is not metal;");
+  std::vector<mx::array> out =
+      bad({t}, std::vector<mx::Shape>{mx::Shape{1 << 20}},
+          std::vector<mx::Dtype>{mx::float32},
+          std::tuple<int, int, int>{1 << 20, 1, 1},
+          std::tuple<int, int, int>{256, 1, 1}, {}, std::nullopt, false, {});
+  mx::eval(out);
+  Bail("METALJAX_PACK_FORCE_FAIL: the forced kernel built");
+}
 
 // qmm.py `_replay` + `_to_nk`: a rhs-shaped tensor as the [(B,) N, K] matrix
 // `quantized_matmul` wants, then flattened to [rows, K] -- every check and
@@ -1985,6 +2036,7 @@ Pack BuildPack(const QmmMatch& m, RowSource& src, bool* was_blocked) {
   while (true) {
     try {
       NoCache no_cache;
+      MaybeForcePackFailure();
       Pack pk = m.mode == 1 ? BuildMxfp4(m, src) : BuildAffine(m, src);
       *was_blocked = src.blocked();
       return pk;
@@ -2642,6 +2694,10 @@ absl::Status BuildQmmPacks(RewritePlan* plan, const PackContext& ctx) {
       Debug(absl::StrCat(m->name, " falls back to the literal chain (",
                          e.why, ")"));
     } catch (const std::exception& e) {
+      // An eval outside the pack's own `NoCache` (the build cache's lookup,
+      // its bookkeeping) is retired here before the next match encodes; one
+      // inside it already was.
+      retire_after_throw("a quantized-weight match");
       m->disabled = true;
       Debug(absl::StrCat(m->name, " falls back to the literal chain (",
                          e.what(), ")"));
@@ -2662,8 +2718,10 @@ absl::Status BuildQmmPacks(RewritePlan* plan, const PackContext& ctx) {
                           peak_before / 1e9));
   }
   // The reconstruction ran at full weight size; its intermediates are dead
-  // now and Metal counts live buffers, not bytes.
-  gc_collect();
+  // now and Metal counts live buffers, not bytes.  (No cycle collection: the
+  // intermediates were MLX's own arrays, which no Python object holds, and a
+  // pack wave is a first call's path, not a recovery -- runtime/host.cc
+  // `gc_collect` is for those.)
   mx::clear_cache();
   return absl::OkStatus();
 }

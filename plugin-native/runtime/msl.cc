@@ -470,12 +470,16 @@ void Program::run_msl(const Entry& e,
           plan->run(carries, srcs, in_trace, t_msl_pending);
       write_results(e, env, vals);
       return;
-    } catch (const std::exception&) {
+    } catch (const std::exception& ex) {
+      if (is_cap_poisoned(ex)) throw;   // control.cc BodyRunner::step
       err = std::current_exception();
     }
-    // Outside the handler, holding none of the failed launch's arrays.
+    // Outside the handler, holding none of the failed launch's arrays, and
+    // with what it left encoded committed (program.h `retire_failed_eval`):
+    // the loop below reads the same carries.
     // msl_scan.try_run's policy: whatever went wrong, this kernel is not
     // going to work, so the loop stops asking for it.
+    if (!retire_failed_eval()) throw_cap_poisoned("an msl_scan launch");
     plan->kill();
     g_stats.msl_failures++;
     if (e.regions.size() < 2) {
@@ -525,6 +529,10 @@ void Program::settle_msl(const std::vector<mx::array>& inputs,
       if (is_oom(ex)) throw;
       err = std::current_exception();
     }
+    // What the failed settle left encoded, committed before anything is
+    // freed (program.h `retire_failed_eval`); the rerun below starts over
+    // from `inputs`, so a buffer that failed anyway loses nothing it reads.
+    retire_failed_eval();
     for (MslPlan* p : t_msl_pending) p->kill();
     g_stats.msl_failures++;
     t_msl_pending.clear();

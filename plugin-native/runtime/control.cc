@@ -378,13 +378,15 @@ std::vector<mx::array> run_chunked(Program* body,
           g_stats.spec_calls++;
           return out;
         } catch (const std::exception& ex) {
-          if (is_oom(ex)) throw;
+          if (is_oom(ex) || is_cap_poisoned(ex)) throw;
           failed = true;
           what = ex.what();
         }
         // Recovery OUTSIDE the handler (BodyRunner's rule): the failed
-        // trace's arrays must be gone before anything allocates again.
+        // trace's arrays must be gone before anything allocates again, and
+        // what it left encoded committed (program.h `retire_failed_eval`).
         if (failed) {
+          if (!retire_failed_eval()) throw_cap_poisoned("a loop variant");
           debug_print(std::string("loop specialize: variant failed (") +
                       what + "); falling back to the generic body");
           body->drop_spec();
@@ -631,6 +633,10 @@ class BodyRunner {
       return out;
     } catch (const std::exception& ex) {
       if (is_oom(ex)) throw;   // the governor's refusal: see run_recovering
+      // A nested rung's verdict that a command buffer failed: the carries
+      // this body read may be among what it lost (program.h
+      // `retire_failed_eval`), so only a rerun from the inputs can help.
+      if (is_cap_poisoned(ex)) throw;
       // An iteration in which a host callback ran is never run again: its
       // effects have happened (program.h `host_callbacks_entered`).
       no_rerun = host_callbacks_entered() != callbacks;
@@ -639,7 +645,13 @@ class BodyRunner {
     }
     // Recovery OUTSIDE the handler: the failed attempt's arrays must be
     // gone before anything tries to allocate again (the C++ analogue of
-    // the traceback that pins a failed trace's buffers in Python).
+    // the traceback that pins a failed trace's buffers in Python) -- and
+    // what the failed eval left encoded is committed before anything is
+    // freed (program.h `retire_failed_eval`).  The carries were often
+    // computed in that very command buffer (an eager main's lazy values,
+    // evaluated by this body's probe): if it failed, they are lost, and
+    // retrying here would read them.
+    const bool clean = retire_failed_eval();
     if (no_rerun) {
       // ...but the cache is still cleared after Metal's limit, as
       // run_recovering's no-rerun arm does, and for its reason.
@@ -649,6 +661,7 @@ class BodyRunner {
       }
       std::rethrow_exception(err);
     }
+    if (!clean) throw_cap_poisoned("a while body");
     if (resource_limit) {
       debug_print("Metal buffer limit hit in while body; clearing cache "
                   "and retrying");
@@ -984,6 +997,9 @@ const LoopSpec* Program::loop_spec(int counter_slot, mx::Dtype counter_dtype,
     }
   } catch (const std::exception& ex) {
     if (is_oom(ex)) throw;   // the governor's refusal is never swallowed
+    // The generic body runs next, on the same stream: what the failed eval
+    // left encoded is committed first (program.h `retire_after_throw`).
+    retire_after_throw("a loop's start table");
     pending.clear();
     debug_print(std::string("loop specialize: start table failed (") +
                 ex.what() + ")");
@@ -1082,6 +1098,7 @@ void Program::run_while(const Entry& e,
         // A chunkable body is pure (the lowering's gate), so no callback can
         // have run; were one ever to, the redo below would run it again.
         if (host_callbacks_entered() != callbacks) throw;
+        if (is_cap_poisoned(ex)) throw;   // see BodyRunner::step
         // MLX's compiler can reject big fused traces ("Too many
         // inputs/outputs fused..."). Fall back to single-step replays,
         // from the ORIGINAL carries -- a failed chunk changed nothing.
@@ -1093,6 +1110,10 @@ void Program::run_while(const Entry& e,
         write_results(e, env, vals);
         return;
       }
+      // The single steps start from the original carries, which the failed
+      // chunk's command buffer may have computed (program.h
+      // `retire_failed_eval`).
+      if (!retire_failed_eval()) throw_cap_poisoned("a chunked loop");
       body->set_no_chunk();
       g_stats.chunk_drops++;
     }
@@ -1378,11 +1399,17 @@ void Program::run_while(const Entry& e,
         if (failed) {
           // Recovery OUTSIDE the handler, in this order: retire what the
           // abandoned walk had already encoded while its buffers are still
-          // held (`pending`, `next`), THEN drop them, THEN allocate again.
+          // held (`pending`, `next`) -- commit, wait, and check that the
+          // command buffer did not fail, since `vals` may have been computed
+          // in it (program.h `retire_failed_eval`) -- THEN drop them, THEN
+          // allocate again.  Under METALJAX_CONCURRENT_EXECUTE=1 too, as
+          // every retire now commits (this site always had: an
+          // mx::synchronize before the retire existed).
           ahead = false;
           ahead_failures++;
           g_stats.ahead_declines++;
-          mx::synchronize();
+          if (!retire_failed_eval())
+            throw_cap_poisoned("a speculative loop step");
           pending.clear();
           next.clear();
           gc_collect();

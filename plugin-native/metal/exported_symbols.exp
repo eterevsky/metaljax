@@ -10,7 +10,11 @@
 # plugin first, TF's LLVM instead aborts on duplicate CommandLine options).
 # It reached every keras / gemma-lib / maxtext benchmark row.
 #
-# Keep this list at exactly two entries.  A third export is a decision about
-# what this plugin promises the process it is loaded into.
+# Keep this list this short.  Each export is a decision about what this
+# plugin promises the process it is loaded into: the PJRT entry point, the
+# host-callback bridge, and (since 0.12.0) the cycle-collector hook the
+# recovery paths run (metal_c_pjrt.cc `metaljax_native_set_gc_hook`).  All
+# three are unique C names, which no other image defines.
 _GetPjrtApi
 _metaljax_native_set_callback_trampoline
+_metaljax_native_set_gc_hook

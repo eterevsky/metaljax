@@ -318,13 +318,17 @@ bool GdnProve(const GdnSpec& s) {
     if (std::string(dump) == "1")
       std::fprintf(stderr, "[metaljax-native] gdn: %s\n%s\n", name.c_str(),
                    src.c_str());
+  // The probe's operands and outputs outlive the `try`: if its eval throws,
+  // they are what the open command buffer still writes, and they stay held
+  // until `retire_after_throw` has committed it (program.h).
+  std::vector<mx::array> probe, outs;
   try {
     built.fn = mx::fast::metal_kernel(
         name, {"q", "k", "v", "g", "beta", "state"}, {"out", "new_state"}, src);
     // Prove it on dummy operands of the real geometry, synchronously: the
     // Metal library is generated at eval, and this is the last moment there
     // is a thread that may safely take the exception.
-    std::vector<mx::array> probe{
+    probe = {
         mx::zeros({static_cast<int>(s.B), static_cast<int>(s.Hk),
                    static_cast<int>(s.Dk)}, s.q),
         mx::zeros({static_cast<int>(s.B), static_cast<int>(s.Hk),
@@ -341,7 +345,7 @@ bool GdnProve(const GdnSpec& s) {
         {static_cast<int>(s.B), static_cast<int>(s.Hv), static_cast<int>(s.Dk),
          static_cast<int>(s.Dv)}};
     std::vector<mx::Dtype> dts{mx::float32, mx::float32};
-    std::vector<mx::array> outs = built.fn(
+    outs = built.fn(
         probe, shapes, dts,
         std::tuple<int, int, int>{static_cast<int>(geo.tx),
                                   static_cast<int>(geo.ty),
@@ -357,6 +361,11 @@ bool GdnProve(const GdnSpec& s) {
           " regs=" + std::to_string(geo.ch) + " groups=" +
           std::to_string(s.B * s.Hv * (geo.tx / geo.tgx)) + ")");
   } catch (const std::exception& e) {
+    // The probe's zero operands may be encoded in the open command buffer
+    // (still held: `probe`, `outs`): committed before the fallback's evals
+    // append to it (program.h `retire_after_throw`; under the locks this
+    // probe's own eval ran under).
+    retire_after_throw("a gated-delta kernel probe");
     // A governor refusal says the MACHINE is out of memory, not that this
     // source is unbuildable.  Caching that verdict would cost the process
     // its kernel for good over a transient -- the same distinction

@@ -76,6 +76,7 @@ def initialize():
     xb.register_plugin("metal", priority=-1, library_path=str(path))
     _register_linalg_lowerings(callbacks=_install_native_callbacks(path),
                                donation=True)
+    _install_gc_hook(path)
 
 
 # --------------------------------------------------------------------------
@@ -372,6 +373,176 @@ def _install_native_callbacks(path: Path):
             return len(_NATIVE_CALLBACKS) - 1
 
     return register
+
+
+# --------------------------------------------------------------------------
+# the plugin's cycle-collector hook
+# --------------------------------------------------------------------------
+#
+# Metal caps a process at ~499k LIVE buffers, and what holds buffers that
+# MLX's cache clear cannot free is dead Python objects in reference cycles: a
+# config sweep's dropped model managers, each holding its parameters' device
+# arrays.  CPython reaches those late -- on 3.14.4, whose old generation is
+# collected incrementally, a worker with a 2M-object heap had 331 dead
+# managers (~497k buffers) uncollected when Metal's cap refused the next
+# execute.  So an execute asks for a collection where it recovers from that
+# cap, and where it reaches the memory governor's hard line (at most once a
+# second there), and nowhere else (plugin-native/runtime/program.h
+# `gc_collect` names every point and why).
+#
+# The hook below never runs on the thread that asked.  That thread holds its
+# program's run lock, and a collection runs arbitrary finalizers: one that
+# blocked on a lock held by a thread waiting for that run wedged both for good
+# when it ran there.  The plugin calls the hook on a collector thread of its
+# own, which holds no plugin lock (ctypes takes the GIL there), while the
+# asking thread waits for the round, bounded (METALJAX_GC_TIMEOUT_MS, 10 s),
+# with the submission lock yielded -- and goes on without it past the bound
+# (plugin-native/runtime/host.cc `gc_collect`).  A dylib that predates the
+# setter keeps its recoveries without a collection, as before.
+_GC_HOOK = None
+# Rounds the hook answered with a full collection begun after it was called
+# (its own, or another thread's), and rounds that first waited out another
+# thread's collection (diagnostics; tests read them).
+_GC_HOOK_CALLS = 0
+_GC_HOOK_WAITS = 0
+# How long a round waits for collections it cannot use to end, in seconds
+# (see `hook` below): the plugin's own bound on the asking thread's wait,
+# METALJAX_GC_TIMEOUT_MS, read the way the plugin reads it (host.cc
+# `gc_bound_ns`), once, at install.  A collector thread that waited longer
+# than the asking thread would sit in a round nobody waits for any more --
+# and host.cc answers every request with nothing while a round is older than
+# the bound.  0, as in the plugin, turns the collection off.
+_GC_HOOK_WAIT_S = 10.0
+
+
+def _gc_timeout_s() -> float:
+    # std::atoll: leading blanks, an optional sign, the digits that follow
+    # (anything else ends the number; no digits at all is 0); unset or empty
+    # is the 10 s default, and anything not above 0 is "off".
+    raw = os.environ.get("METALJAX_GC_TIMEOUT_MS")
+    if not raw:
+        return 10.0
+    import re
+    m = re.match(r"[ \t\n\v\f\r]*([+-]?[0-9]+)", raw)
+    ms = int(m.group(1)) if m else 0
+    return ms / 1000.0 if ms > 0 else 0.0
+
+
+def _install_gc_hook(path: Path) -> bool:
+    global _GC_HOOK, _GC_HOOK_WAIT_S
+    try:
+        lib = ctypes.CDLL(str(path))
+        setter = lib.metaljax_native_set_gc_hook
+    except (OSError, AttributeError):
+        return False
+    import atexit
+    import gc
+    import threading
+    import time
+
+    _GC_HOOK_WAIT_S = _gc_timeout_s()
+
+    # Which thread's collection is running, how many FULL collections have
+    # begun, and the number of the newest full one that has finished.
+    # CPython runs one collection at a time, hands a second thread's
+    # `gc.collect()` 0 at once without collecting (measured, 3.14.4), and
+    # calls `gc.callbacks` only for a collection that runs, on the thread
+    # running it.  One cheap call per collection.
+    running = [None]
+    full = [0, 0]      # [begun, newest finished]
+    this = [0]         # the running collection's number, 0 unless full
+    # A child forked while ANOTHER thread was inside a collection: that
+    # thread does not exist in the child, so its collection never ends there
+    # -- and CPython keeps it marked as running, refusing every `gc.collect()`
+    # in the child for good (3.14.4: 0 at once, no callbacks; measured,
+    # logs/jax0120/donfollow/p1/forkgc.log).  No round can be answered
+    # there, so the hook answers each at once instead of waiting out a
+    # collection that will never finish.
+    orphaned = [False]
+
+    def after_fork_in_child():
+        if running[0] is not None and running[0] != threading.get_ident():
+            orphaned[0] = True
+            running[0] = None
+            this[0] = 0
+        # `full` stays: both counts are monotonic, a round compares against
+        # the begun count it reads on entry, and the orphan's number is
+        # simply one that never finishes.  A collection the FORKING thread
+        # was running carries on in the child (it is this thread's), and
+        # keeps its state.
+
+    os.register_at_fork(after_in_child=after_fork_in_child)
+
+    def track(phase, info):
+        try:
+            if phase == "start":
+                running[0] = threading.get_ident()
+                if info.get("generation") == 2:
+                    full[0] += 1
+                    this[0] = full[0]
+                else:
+                    this[0] = 0
+            else:
+                if this[0]:
+                    full[1] = this[0]
+                running[0] = None
+        except BaseException:   # noqa: BLE001 - e.g. at interpreter exit
+            pass
+
+    gc.callbacks.append(track)
+
+    def hook(who):
+        # On the plugin's collector thread; `who` is the asking thread's
+        # ident (pthread_self, which threading.get_ident() returns).  1 once
+        # a full collection begun after this call has finished, 0 for a
+        # return without one (runtime/program.h `GcHook`): the plugin
+        # lowers a failed compile again only after a 1.
+        global _GC_HOOK_CALLS, _GC_HOOK_WAITS
+        try:
+            if _GC_HOOK_WAIT_S <= 0 or orphaned[0]:
+                return 0   # collection off, or impossible in this process
+            if running[0] == who:
+                return 0   # a finalizer of the asking thread's own collection
+            begun = full[0]
+            deadline = time.monotonic() + _GC_HOOK_WAIT_S
+            waited = False
+            while full[1] <= begun:
+                # Done once a FULL collection begun after this round has
+                # finished -- this thread's or another's.  One that was
+                # already running may have taken its census before the asking
+                # thread dropped what it needs freed, and an automatic one
+                # (generation 1 on 3.14) reaches only part of the old
+                # generation; either is waited out, then a full one is run.
+                # Another thread collecting back to back therefore costs a
+                # round at most the remainder of one collection and one more,
+                # not the bound.
+                if running[0] is None:
+                    gc.collect()
+                    if full[1] > begun or track not in gc.callbacks:
+                        break   # ran (or no tracker to tell: one try only)
+                    time.sleep(0.002)   # another one began in between
+                elif running[0] == who:
+                    return 0
+                else:
+                    if not waited:
+                        waited = True
+                        _GC_HOOK_WAITS += 1
+                    time.sleep(0.002)
+                if time.monotonic() >= deadline:
+                    return 0
+            _GC_HOOK_CALLS += 1
+            return 1
+        except BaseException:   # noqa: BLE001 - nothing may escape ctypes
+            return 0
+
+    _GC_HOOK = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64)(hook)
+    setter.argtypes = [ctypes.c_void_p]
+    setter.restype = None
+    setter(ctypes.cast(_GC_HOOK, ctypes.c_void_p))
+    # ...and gone before the interpreter is: a round after this asks for no
+    # collection, and the GIL is no longer handed out to the collector thread.
+    atexit.register(setter, None)
+    return True
 
 
 def _register_linalg_lowerings(callbacks=None, donation=True):

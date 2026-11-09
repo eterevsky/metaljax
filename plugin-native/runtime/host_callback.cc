@@ -260,7 +260,12 @@ HostFn MakeHostCallback(int32_t index, std::vector<int32_t> operands,
       // Counted before the call (program.h `host_callbacks_entered`): from
       // here on the user's Python may have done something to the world, so
       // no recovery path may run this program or loop body again.
+      //
+      // ...and no collection point (program.h `GcCollectPoints`) for the
+      // handler's duration: what it calls in the plugin -- a transfer, a host
+      // read, another execute -- decides for itself, as on any other thread.
       ++t_callbacks_entered;
+      GcCollectPoints no_collection(false);
       SubmissionYield yielded;
       rc = g_trampoline(
           index, static_cast<int32_t>(in_bufs.size()),

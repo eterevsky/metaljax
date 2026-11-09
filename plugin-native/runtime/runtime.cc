@@ -41,6 +41,25 @@ bool is_resource_limit(const std::exception& e) {
   return std::string(e.what()).find("Resource limit") != std::string::npos;
 }
 
+namespace {
+constexpr const char kCapPoisoned[] =
+    "a command buffer failed at Metal's live-buffer cap";
+}  // namespace
+
+bool is_cap_poisoned(const std::exception& e) {
+  if (is_host_callback_error(e)) return false;
+  return std::string(e.what()).find(kCapPoisoned) != std::string::npos;
+}
+
+void throw_cap_poisoned(const char* where) {
+  // "Resource limit" in the text: the tape's ladder (program.cc
+  // `run_recovering`) reruns the program from its inputs on it, and the PJRT
+  // boundary maps it to RESOURCE_EXHAUSTED, like the allocator's own refusal.
+  throw std::runtime_error(
+      std::string("[metal::malloc] Resource limit: ") + kCapPoisoned +
+      " (in " + where + "); the values it computed are lost");
+}
+
 int64_t timing_now_ns() {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
              std::chrono::steady_clock::now().time_since_epoch())
@@ -138,6 +157,9 @@ void flush_eval(const std::vector<mx::array>& arrays, bool hard) {
   } catch (const std::exception& e) {
     if (!is_resource_limit(e)) throw;
   }
+  // What the failed eval encoded, committed before anything is freed -- the
+  // arrays evaluated again below include it (program.h `retire_failed_eval`).
+  if (!retire_failed_eval()) throw_cap_poisoned("an eager flush");
   debug_print("Metal buffer limit hit at eager flush; clearing cache and "
               "retrying");
   g_stats.limit_retries++;
@@ -373,6 +395,8 @@ void loop_eval(const std::vector<mx::array>& arrays) {
     retry = true;
   }
   if (retry) {
+    // Committed before anything is freed (program.h `retire_failed_eval`).
+    if (!retire_failed_eval()) throw_cap_poisoned("a loop flush");
     debug_print("Metal buffer limit hit at loop flush; clearing cache and "
                 "retrying");
     g_stats.limit_retries++;
@@ -470,10 +494,19 @@ void loop_flush(const std::vector<mx::array>& arrays, int64_t cost_units) {
 // is freed to the C allocator and never enters the buffer cache -- probed at
 // 4 KB, 256 KB and 256 MB per transfer, `mx::get_cache_memory()` stays at 0
 // through 16 GB of churn. What it does reclaim is what the work AROUND the
-// transfers left cached (a loader's casts and copies) plus, on the
-// embedder's side, whatever `g_gc_hook` breaks loose. Cheap either way: an
-// empty `clear_cache` is microseconds, and at 8 GB the cadence fires ~8
-// times in a 65 GB load.
+// transfers left cached (a loader's casts and copies). Cheap: an empty
+// `clear_cache` is microseconds, and at 8 GB the cadence fires ~8 times in a
+// 65 GB load.
+//
+// No Python collection here, unlike the Stage 1 harness's (`gc_collect`,
+// program.h): the cadence fires inside a transfer, on that transfer's own
+// path, and a collection there -- 16-35 ms per 8 GB, against the ~130 ms the
+// 8 GB take to move -- slowed a loop of 256 MB device_puts by 10% at a bare
+// jax heap and 15-25% at 0.3-1M objects
+// (logs/jax0120/donfollow/review1-regression/ab-summary.txt, the put_stream
+// cells; ab-put-summary.txt there has the 16 and 64 MB pieces, 11-16%).
+// Dead cycles holding a loader's arrays are the collection points' to free: a
+// buffer-cap recovery or the governor's hard line inside the next execute.
 //
 // The budget is a plain counter, like `g_flushed_cost`: both of this
 // function's callers hold the plugin's submission lock, so it is serialized
@@ -500,7 +533,6 @@ void ingest_account(int64_t bytes) {
   // pages in proportion to, and the sweep costs one pass over this process's
   // VM regions per 8 GB moved.
   sweep_page_cache(g_gov.sweep_min);
-  gc_collect();  // dead refcycles pin buffers clear_cache cannot free
   mx::clear_cache();
   if (g_cfg.debug || g_cfg.memdbg)
     debug_line("[metaljax-mem] ingest clear #" +

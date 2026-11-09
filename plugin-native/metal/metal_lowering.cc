@@ -4497,6 +4497,123 @@ std::unique_ptr<Plan> Analyze(mlir::Block& block) {
 
 }  // namespace kv
 
+// --------------------------------------------------------------------------
+// donation: which declared donors an execute consumes
+// --------------------------------------------------------------------------
+
+// A value's size as XLA:CPU's donation pass measures it: ShapeUtil::ByteSizeOf
+// after the CPU pipeline's SubByteNormalization, which packs the types XLA
+// counts as sub-byte -- `IsSubByteNonPredType`, a BitWidth under 8: int4 two
+// to a byte, uint2 four, f4e2m1fn two; `ceil` of the bits.  Not PRED, and not
+// the f6 types either: XLA's BitWidth for f6e2m3fn / f6e3m2fn is 8 (their
+// native size is one byte), so an f6 value counts one byte per element, as it
+// does here.  NOT this backend's storage, which keeps the packed ones one per
+// byte (or in an f16): the rule is about what XLA:CPU would do, and that is
+// what a jax program sees on CPU.
+int64_t XlaCpuByteSize(const ValueSpec& v) {
+  const int64_t n = v.element_count();
+  if (xla::primitive_util::IsSubByteNonPredType(v.type))
+    return (n * xla::primitive_util::BitWidth(v.type) + 7) / 8;
+  return n * xla::ShapeUtil::ByteSizeOfPrimitiveType(v.type);
+}
+
+// jax DECLARES donation (`mlir._set_up_aliases`); XLA decides which of the
+// declared donors an execute consumes, and those are the ones XLA:CPU deletes
+// -- every other donor stays the caller's, intact and usable (and donatable
+// again).  jax declares two kinds:
+//
+//   * `tf.aliasing_output = k`: jax found an output of the SAME aval (shape
+//     and dtype).  XLA's alias config, as is: always consumed.
+//   * `jax.buffer_donor`: jax found an unaliased output with the same ELEMENT
+//     COUNT and nothing better.  Only a proposal: XLA:CPU's
+//     OptimizeInputOutputBufferAlias (registered donors only, after HloDCE,
+//     just before copy insertion; xla/hlo/transforms/simplifiers/
+//     optimize_input_output_buffer_alias.cc) matches the donors to the
+//     outputs no `tf.aliasing_output` claimed, per memory space, by BYTE
+//     SIZE (`XlaCpuByteSize`): both lists sorted largest first (stable, so
+//     parameter and result order break ties), walked with two pointers, a
+//     donor and an output of equal size paired.  A donor left unpaired is
+//     not in the compiled module's alias config, so PJRT's execute
+//     (common_pjrt_client.cc: the parameters that may be donated are the
+//     alias config's) neither deletes it nor refuses it in a donated-and-
+//     read call.
+//
+// So, measured on XLA:CPU (logs/jax0120/donfollow/probe-cpu.out, the jax
+// 0.12 pin): f32->i32 of one shape, (4,6)->(24,), bool->int8, int4->uint4,
+// f8->int8 and int4[1]->int8[1] are consumed; f16->f32, f32->f16, c64->f32,
+// int4->int8, int8->int4, uint2->int8, f4->f8, f8->f32 and f8e8m0->f32 are
+// kept; of donors f32 and f16 with two i32[24] outputs, the f32 one alone.
+// Tokens are neither donors nor outputs.  One divergence, in Metal's
+// favour and left as it is: two parameters with `tf.aliasing_output` on ONE
+// output (jax emits that for a Ref and a donated argument of its aval) are
+// both consumed here, where XLA:CPU's alias config refuses the module at
+// compile (RET_CHECK `!alias_.element(output_index)`; review2 r2probe R2).
+// And one that is not decided here at all, left as a known divergence
+// (tests/test_donation_consumed.py pins it as an expected failure): at
+// EXECUTE, XLA:CPU keeps any donor it would consume -- a `tf.aliasing_output`
+// one too -- while something external references its buffer (PJRT's
+// PrepareArguments, allow_fallback_for_donation on CPU, falls back from a
+// donation hold to a usage hold, which only an external-reference hold makes
+// fail: abstract_tracked_device_buffer.cc).  On CPU `np.asarray(x)` is such a
+// reference, a zero-copy view held while the numpy array lives; on Metal it
+// is a host copy, so there is no reference to see, and the donor is deleted
+// (logs/jax0120/donfollow/review3-semantics/r3don-*.out X1-X3).
+// Static, so decided once here:
+// `donated_parameters` is the consumed set, and every runtime reader of
+// donation (the copy-rule exemption below, `output_donor`, the executable's
+// entry record, in-flight flag, clash check and deletion) reads that.
+void DecideDonations(const std::vector<std::pair<int, int64_t>>& aliased,
+                     const std::vector<int>& donors, LoweredProgram* lowered) {
+  const std::vector<ValueSpec>& params = lowered->parameters;
+  const std::vector<ValueSpec>& results = lowered->results;
+  std::vector<int>& consumed = lowered->donated_parameters;
+  std::vector<bool> claimed(results.size(), false);
+  for (const auto& [p, k] : aliased) {
+    consumed.push_back(p);
+    if (k >= 0 && static_cast<size_t>(k) < results.size()) claimed[k] = true;
+  }
+  lowered->declared_donors =
+      static_cast<int64_t>(aliased.size() + donors.size());
+  struct Sized {
+    int index;
+    int64_t bytes;
+  };
+  for (const bool host : {false, true}) {
+    std::vector<Sized> give, take;
+    for (int p : donors) {
+      const ValueSpec& v = params[static_cast<size_t>(p)];
+      if (v.type != xla::TOKEN && v.host_memory == host)
+        give.push_back({p, XlaCpuByteSize(v)});
+    }
+    if (give.empty()) continue;
+    for (size_t j = 0; j < results.size(); j++) {
+      const ValueSpec& v = results[j];
+      if (!claimed[j] && v.type != xla::TOKEN && v.host_memory == host)
+        take.push_back({static_cast<int>(j), XlaCpuByteSize(v)});
+    }
+    auto larger = [](const Sized& a, const Sized& b) {
+      return a.bytes > b.bytes;
+    };
+    std::stable_sort(give.begin(), give.end(), larger);
+    std::stable_sort(take.begin(), take.end(), larger);
+    size_t d = 0, o = 0;
+    while (d < give.size() && o < take.size()) {
+      if (give[d].bytes > take[o].bytes) {
+        d++;
+      } else if (give[d].bytes < take[o].bytes) {
+        o++;
+      } else {
+        consumed.push_back(give[d].index);
+        lowered->donor_aliases.emplace_back(give[d].index, take[o].index);
+        d++;
+        o++;
+      }
+    }
+  }
+  std::sort(consumed.begin(), consumed.end());
+  std::sort(lowered->donor_aliases.begin(), lowered->donor_aliases.end());
+}
+
 class Lowering {
  public:
   explicit Lowering(LowerContext* ctx) : ctx_(ctx) {}
@@ -12778,6 +12895,12 @@ void Lowering::FoldConstants(std::vector<int>& outputs) {
     vals = tmp.run({});
     mx::eval(vals);
   } catch (const std::exception& ex) {
+    // The lowering goes on, and its next eval -- or the first execute's, on
+    // this thread's stream -- would append to the command buffer this one
+    // left open: committed first, with `vals` (the graph it encoded) still
+    // held (program.h `retire_after_throw`).  A compile holds no submission
+    // lock, so the commit takes it.
+    retire_after_throw("a constant fold", /*lock=*/true);
     if (kDebug)
       std::fprintf(stderr,
                    "[metaljax-native] fold: evaluation failed (%s); keeping "
@@ -13131,19 +13254,25 @@ absl::StatusOr<LoweredProgram> Lowering::Run(mlir::func::FuncOp fn) {
   };
 
   LoweredProgram lowered;
+  // Donation is declared on the argument, in the two spellings jax emits
+  // (`mlir._set_up_aliases`): an aliased output, or a plain donor -- read as
+  // XLA's exporter reads them (mlir_hlo_to_hlo.cc: an integer
+  // `tf.aliasing_output`, a boolean `jax.buffer_donor`).  Which of them an
+  // execute CONSUMES is decided below, once the results are known
+  // (`DecideDonations`).
+  std::vector<std::pair<int, int64_t>> aliased;   // (parameter, its output)
+  std::vector<int> donors;
   for (mlir::BlockArgument arg : block.getArguments()) {
     RETURN_IF_ERROR(CheckValue(arg));
     ASSIGN_OR_RETURN(ValueSpec spec, spec_of(arg));
     lowered.parameters.push_back(std::move(spec));
-    // Donation is declared on the argument, in the two spellings jax emits
-    // (`mlir._set_up_aliases`): an aliased output, or a plain donor.  Which
-    // output it aliases does not matter here -- this engine never writes into
-    // an input -- but the caller's promise not to touch it again does, and
-    // `RunOnce` collects on it.
     const unsigned i = arg.getArgNumber();
-    if (fn.getArgAttr(i, "tf.aliasing_output") ||
-        fn.getArgAttr(i, "jax.buffer_donor"))
-      lowered.donated_parameters.push_back(static_cast<int>(i));
+    if (auto out =
+            fn.getArgAttrOfType<mlir::IntegerAttr>(i, "tf.aliasing_output")) {
+      aliased.emplace_back(static_cast<int>(i), out.getInt());
+    } else if (fn.getArgAttrOfType<mlir::BoolAttr>(i, "jax.buffer_donor")) {
+      donors.push_back(static_cast<int>(i));
+    }
     // A parameter's layout: what the caller asked for, and row-major for
     // "auto" (XLA:CPU's choice for an unconstrained parameter too).
     if (!IsToken(arg)) {
@@ -13204,6 +13333,7 @@ absl::StatusOr<LoweredProgram> Lowering::Run(mlir::func::FuncOp fn) {
         ReadMemoryKind(fn.getResultAttr(r, "mhlo.memory_kind"), "result"));
     lowered.results.push_back(std::move(spec));
   }
+  DecideDonations(aliased, donors, &lowered);
 
   // Which outputs may not be handed out as they stand: one that may BE an
   // argument's array, or one that reads a constant the Program holds for the
@@ -13219,7 +13349,9 @@ absl::StatusOr<LoweredProgram> Lowering::Run(mlir::func::FuncOp fn) {
   //
   // DONATION is the exemption, and it is the Python engine's too (`_dealias`
   // skips an output whose input was donated: the caller has promised not to
-  // touch that buffer again, which is precisely what licenses the alias).
+  // touch that buffer again, which is precisely what licenses the alias) --
+  // a CONSUMED donation (`donated_parameters`): a donor XLA keeps is a live
+  // argument, and an output that may be it is copied like any other.
   // Without it a training step pays a copy of every frozen parameter it
   // threads through -- measured on the LoRA row: 1,952 of 2,256 outputs
   // copied, ~10 GB per step, against 2,255 donated arguments.  The promise is
@@ -13340,7 +13472,36 @@ int64_t ValueSpec::element_count() const {
   return n;
 }
 
+namespace {
+
+// What MLX threw out of a lowering, as a status.  The lowering allocates --
+// every constant payload is a Metal buffer, and the constant fold and the
+// payload settle evaluate -- so at Metal's live-buffer cap it fails with the
+// allocator's refusal, which is the machine saying no (RESOURCE_EXHAUSTED,
+// the no-panic contract's clean OOM, as an execute's is: metal_executable.cc
+// RunOnce, metal_buffer.cc `Attempted`), not a lowering bug (INTERNAL).
+// `metal_client.cc CompileAndLoad` collects and retries once on it.  Never a
+// host callback's failure, whose text is the user's.
+absl::Status LoweringFailure(const char* what, const std::exception& e) {
+  const std::string msg = absl::StrCat("metaljax-native: ", what, ": ",
+                                       e.what());
+  if (!is_host_callback_error(e) &&
+      (is_resource_limit(e) || is_oom(e) ||
+       absl::StrContains(e.what(), "malloc]")))
+    return absl::ResourceExhaustedError(msg);
+  return absl::InternalError(msg);
+}
+
+}  // namespace
+
+namespace {
+thread_local int64_t t_lowerings = 0;
+}  // namespace
+
+int64_t LoweringsOnThisThread() { return t_lowerings; }
+
 absl::StatusOr<LoweredProgram> LowerModule(mlir::ModuleOp module) {
+  t_lowerings++;
   if (!module) return Decline("an empty module");
   if (kDumpModule) {
     std::string text;
@@ -13377,8 +13538,12 @@ absl::StatusOr<LoweredProgram> LowerModule(mlir::ModuleOp module) {
   try {
     return lowering.Run(main);
   } catch (const std::exception& e) {
-    return absl::InternalError(
-        absl::StrCat("metaljax-native: lowering failed: ", e.what()));
+    // With the lowering's arrays still held (`lowering`), what a failed eval
+    // left encoded is committed before anything frees them (program.h
+    // `retire_after_throw`) -- under the submission lock, which a compile
+    // does not otherwise hold.
+    retire_after_throw("a compile", /*lock=*/true);
+    return LoweringFailure("lowering failed", e);
   }
 }
 
@@ -13502,8 +13667,8 @@ absl::StatusOr<LoweredProgram> LowerModuleFused(
   try {
     lowered = lowering.Run(main);
   } catch (const std::exception& e) {
-    return absl::InternalError(
-        absl::StrCat("metaljax-native: fused lowering failed: ", e.what()));
+    retire_after_throw("a fused lowering", /*lock=*/true);   // as LowerModule
+    return LoweringFailure("fused lowering failed", e);
   }
   if (!lowered.ok()) return lowered;
   lowered->packs = plan.packs;

@@ -1364,6 +1364,10 @@ absl::Status VerifyMoe(RewritePlan* plan, const SubtreeEval& eval) {
       Debug(absl::StrCat(m->name, " falls back to the dense dispatch (", e.why,
                          ")"));
     } catch (const std::exception& e) {
+      // An eval that threw is committed before the next dispatch's verify
+      // (or the run) appends to its command buffer (program.h
+      // `retire_after_throw`).
+      retire_after_throw("an expert-dispatch verify");
       m->disabled = true;
       changed = true;
       Debug(absl::StrCat(m->name, " falls back to the dense dispatch (",

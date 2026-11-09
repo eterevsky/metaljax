@@ -1090,6 +1090,10 @@ absl::Status BuildStackedPacks(RewritePlan* plan, const PackContext& ctx) {
     } catch (const Reject& e) {
       why = e.why;
     } catch (const std::exception& e) {
+      // An eval that threw (Metal's buffer cap) is committed before the next
+      // candidate's eval appends to its command buffer (program.h
+      // `retire_after_throw`).
+      retire_after_throw("a stacked-weight relayout");
       why = e.what();
     }
     if (!why.empty()) {
@@ -1154,6 +1158,7 @@ absl::Status BuildStackedPacks(RewritePlan* plan, const PackContext& ctx) {
     } catch (const Reject& e) {
       why = e.why;
     } catch (const std::exception& e) {
+      retire_after_throw("a stacked-weight pack");   // as above
       why = e.what();
     }
     Debug(absl::StrCat("the members keep their own dots (", g->name,

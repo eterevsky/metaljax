@@ -19,6 +19,72 @@ namespace metaljax {
 
 namespace {
 
+// XLA's no-alias contract, the half `Program::run`'s static copy rule
+// (`copies_`) does not cover: two outputs that are the SAME array -- two
+// results reading one slot, or a handler handing one operand back for both --
+// would become two buffers, two jax arrays, on one storage.  The first
+// occurrence keeps the array and every later one is a fresh copy.  The
+// executable's storage check (metal_executable.cc `DealiasOutputs`) does not
+// make this redundant: it clears a DONATED identity without looking at its
+// storage, and the lowering names both outputs of a donated `(t, t)` as
+// identities of argument 0 (`output_donor`) -- this pass is what makes the
+// second one a copy.
+//
+// A hash set of the descriptors' addresses (`id`), open-addressed over a
+// table this thread reuses call to call: linear in the outputs and, once
+// warm, no allocation.  (The pairwise scan it replaced cost ~1 ms per call at
+// 3,000 outputs -- unravel_pytree-shaped programs.)  A few outputs keep the
+// pairwise scan, which beats clearing a table there.  A copy's id is new, so
+// it is never looked up, exactly as the scan never matched it.
+//
+// (Known: a misaligned VIEW copied here -- the second output of `(v, v)`,
+// v a bitcast of a byte slice at an odd offset -- is read by the device copy
+// at the aligned-down address: the MLX View bug `CopyApart` routes around
+// with a host copy, fixed in the fork and not yet in the vendored build.  The
+// static copies share it.)
+void separate_duplicates(std::vector<mx::array>& outs) {
+  const size_t n = outs.size();
+  if (n < 2) return;
+  constexpr size_t kPairwise = 16;
+  if (n <= kPairwise) {
+    for (size_t i = 1; i < n; i++) {
+      const std::uintptr_t id = outs[i].id();
+      for (size_t j = 0; j < i; j++) {
+        if (outs[j].id() == id) {
+          outs[i] = fresh_copy(outs[i]);
+          break;
+        }
+      }
+    }
+    return;
+  }
+  // At most half full, so a probe ends after a couple of steps.
+  size_t cap = 64;
+  while (cap < 2 * n) cap <<= 1;
+  static thread_local std::vector<std::uintptr_t> table;
+  if (table.size() < cap) table.resize(cap);
+  std::fill_n(table.begin(), cap, std::uintptr_t{0});
+  const size_t mask = cap - 1;
+  const int shift = 64 - __builtin_ctzll(static_cast<uint64_t>(cap));
+  for (size_t i = 0; i < n; i++) {
+    const std::uintptr_t id = outs[i].id();   // a live descriptor: never 0
+    // Fibonacci hashing: the multiply spreads the aligned addresses' low
+    // bits, the shift keeps its best-mixed top bits.
+    size_t h = static_cast<size_t>(
+        (static_cast<uint64_t>(id) * 0x9E3779B97F4A7C15ull) >> shift);
+    for (;; h = (h + 1) & mask) {
+      if (table[h] == 0) {
+        table[h] = id;
+        break;
+      }
+      if (table[h] == id) {
+        outs[i] = fresh_copy(outs[i]);
+        break;
+      }
+    }
+  }
+}
+
 // interpreter._eager_flush: settle everything the environment still
 // holds. Only that needs to survive -- pruned intermediates are already
 // unreferenced, so MLX frees them as the evaluation walks the graph
@@ -181,16 +247,18 @@ std::vector<mx::array> Program::run(std::vector<mx::array> inputs) {
   std::vector<mx::array> outs;
   {
     // Everything below builds on the CALLING thread's default MLX
-    // stream, which engine.execute has already pointed at a
-    // cross-thread-evaluable stream of this thread's own
-    // (engine.bind_thread) — it is the one entry point a native run can
-    // be reached through, so a threadbare caller is bound before it gets
-    // here.
+    // stream, which the plugin's entry points have already pointed at a
+    // cross-thread-evaluable stream of this thread's own (metal_stream.h
+    // `BindThread`), so a threadbare caller is bound before it gets here.
     //
     // An embedder that has an interpreter drops its lock before calling
-    // this (bindings.cc releases the GIL around it): nothing below needs
-    // one, and a waiter on `lock_` that held the GIL would deadlock
-    // against the recovery paths, which reacquire it through g_gc_hook.
+    // this (jaxlib releases the GIL around a PJRT execute): nothing below
+    // needs one, and a waiter on `lock_` that held the GIL would deadlock
+    // against the holder's host callbacks, whose trampoline takes it with
+    // `lock_` held -- and would stall the holder's recovery collections,
+    // which need it on the collector thread while the holder waits for them
+    // with `lock_` held: a stall bounded by METALJAX_GC_TIMEOUT_MS
+    // (program.h `lock_`, host.cc `gc_collect`).
     //
     // A thread that finds the program busy waits WITHOUT the embedder's
     // submission lock (program.h `SubmissionYield`): the run it waits for may
@@ -238,21 +306,7 @@ std::vector<mx::array> Program::run(std::vector<mx::array> inputs) {
       if (i >= 0 && static_cast<size_t>(i) < outs.size())
         outs[i] = fresh_copy(outs[i]);
     }
-    // XLA's no-alias contract, the half object identity cannot express
-    // across a language boundary: two outputs reading the SAME slot are
-    // one array, and nanobind hands each of them a fresh Python wrapper,
-    // so engine.execute's `seen_out` pass cannot see the
-    // duplicate. (Input aliasing is a static property of the program and
-    // is handled where it belongs — tape.py declined the shapes of
-    // forwarding that would reach here.)
-    for (size_t i = 1; i < outs.size(); i++) {
-      for (size_t j = 0; j < i; j++) {
-        if (outs[i].id() == outs[j].id()) {
-          outs[i] = fresh_copy(outs[i]);
-          break;
-        }
-      }
-    }
+    separate_duplicates(outs);
   }
   return outs;
 }
@@ -415,6 +469,7 @@ const std::vector<const void*>& Program::held_storage() const {
 
 std::vector<mx::array> Program::run_recovering(
     const std::vector<mx::array>& inputs) {
+  bool compiled_retried = false;
   for (int attempt = 0;; attempt++) {
     bool used_compiled = compile_ && !compile_disabled_;
     bool resource_limit = false;
@@ -459,7 +514,12 @@ std::vector<mx::array> Program::run_recovering(
       resource_limit = is_resource_limit(ex);
       err = std::current_exception();
     }
-    // Outside the handler, holding none of the failed attempt's arrays.
+    // Outside the handler, holding none of the failed attempt's arrays --
+    // and before anything below frees a buffer, what the failed eval left
+    // encoded is committed (program.h `retire_failed_eval`).  Whatever it
+    // computed was the failed attempt's own: every rung below starts over
+    // from `inputs`, so a buffer that failed anyway costs nothing here.
+    retire_failed_eval();
     if (no_rerun) {
       // The error stands, but Metal's buffer limit still gets the cache
       // cleared, as every rung below does: MLX's cache is bounded by BYTES
@@ -471,6 +531,28 @@ std::vector<mx::array> Program::run_recovering(
         mx::clear_cache();
       }
       std::rethrow_exception(err);
+    }
+    if (used_compiled && resource_limit && !compiled_retried) {
+      // Metal's cap met by the compiled graph may be the graph's own size --
+      // or buffers dead Python cycles pinned, which a collection frees: a
+      // config sweep's next step program meets the cap at its FIRST call,
+      // just as the last config's managers die, and demoting it here kept
+      // that whole config eager.  So once a collection round was answered
+      // (`gc_collect`: one that ran, or one the hook declined -- a finalizer
+      // of this thread's own collection, where the retry is one wasted rerun
+      // on a path that is failing anyway), the compiled graph gets one more
+      // try before it is retired; a graph too big to hold fails it and is
+      // retired below, one attempt later.  Not counted as an attempt: the
+      // eager rungs keep their retries.
+      if (gc_collect()) {
+        compiled_retried = true;
+        mx::clear_cache();
+        g_stats.limit_retries++;
+        debug_print("Metal buffer limit hit in the compiled native tape; "
+                    "collected, clearing cache and retrying it compiled");
+        attempt--;
+        continue;
+      }
     }
     if (used_compiled) {
       // Whatever went wrong, the compiled graph is what was running:

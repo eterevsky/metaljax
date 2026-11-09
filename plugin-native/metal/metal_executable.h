@@ -214,6 +214,8 @@ class MetalLoadedExecutable final : public xla::PjRtLoadedExecutable {
   std::vector<xla::PjRtDevice*> devices_;
   bool deleted_ = false;
   // The recognizers' tape and the state of the one attempt to build it.
+  // Held across the pack wave, under the submission lock; never across a
+  // point that yields that lock, and waited for with it yielded (`Tape`).
   mutable std::mutex fuse_mu_;
   mutable std::shared_ptr<const LoweredProgram> fused_;
   mutable bool fuse_done_ = false;   // tried and got nothing: do not retry

@@ -12,7 +12,7 @@ namespace metaljax {
 
 Config g_cfg;
 Stats g_stats;
-std::function<void()> g_gc_hook;
+std::atomic<GcHook> g_gc_hook{nullptr};
 SubmissionYieldHooks g_submission_yield;
 
 // StableHLO name -> opcode. Several names may share an opcode (chlo.erf is

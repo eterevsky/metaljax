@@ -605,12 +605,19 @@ void meter(const char* tag, const MemSample& s, int64_t want,
 // Reclaim what this process can, at most once every 250 ms: a governor that
 // dumped MLX's pool at every admitted transfer would be the P25 regression
 // again (a whole-pool dump costs ~70 ms on an eager main).
+//
+// No Python collection on this line (`gc_collect`, program.h): the squeeze is
+// where a steady state brushes the governor -- every admit of a pressured
+// decode loop lands here -- and one collection every 250 ms cost such a loop
+// 8% per step at a 1M-object heap (15 ms a collection;
+// logs/jax0120/donfollow/review1-semantics/squeeze.log), more at a bigger
+// one.  The hard line collects (`reclaim_hard`), which is where a run would
+// otherwise stall or be refused.
 void reclaim(const char* why) {
   const uint64_t now = now_ns();
   if (now - g_reclaim_ns < 250000000ull) return;
   g_reclaim_ns = now;
   g_stats.mem_reclaims++;
-  gc_collect();
   mx::clear_cache();
   // ...and the page cache this process filled, which on a load is the larger
   // half by far: MLX's pool holds megabytes there, the mapped checkpoint
@@ -621,7 +628,7 @@ void reclaim(const char* why) {
 }
 
 // --------------------------------------------------------------------------
-// past the hard line: settle, then reclaim
+// past the hard line: collect, settle, then reclaim
 // --------------------------------------------------------------------------
 //
 // `reclaim` above is the SOFT line's lever, and both of its properties are
@@ -648,10 +655,12 @@ void reclaim(const char* why) {
 //    later the handlers have moved everything into the cache, and nothing
 //    was going to clear it again.
 //
-// So past a hard line the governor SETTLES the device first -- waits for the
-// work in flight and then for its completion handlers -- and clears after,
-// with no rate limit; and it does so again on every stall tick, so that what
-// finishes during a stall goes back to the OS at once.
+// So past a hard line the governor SETTLES the device -- waits for the work
+// in flight and then for its completion handlers -- and clears after, with no
+// rate limit; and it does so again on every stall tick, so that what finishes
+// during a stall goes back to the OS at once.  Before the settle, at an
+// execute's collection points, it asks for a Python collection, the one step
+// that IS rate-limited (once a second: `reclaim_hard`).
 //
 // THE WAIT, and why it cannot wedge. `mx::synchronize()` commits this
 // thread's stream and blocks until its last command buffer completes. It
@@ -693,14 +702,16 @@ void reclaim(const char* why) {
 //
 // The lock means ONE THREAD IN MLX, not one PROGRAM in flight (0.12.0): a run
 // paused inside a host callback has yielded it (program.h `SubmissionYield`),
-// so another thread can be admitted and run a whole program while the paused
-// run's intermediates stay live.  The admission sees those transients in the
-// sample like any other process memory, and a thread stalled at a hard line
-// keeps the lock for up to METALJAX_MEM_STALL_MS -- during which the paused
-// run cannot take it back to finish and release its own.  So under pressure,
-// with callbacks on several threads, the stall can end in a refusal that
-// strict per-program serialization would have avoided by waiting.  Bounded
-// either way: a clean RESOURCE_EXHAUSTED, never a wedge.
+// and so has one waiting for a Python collection at a collection point
+// (program.h `gc_collect`: a cap recovery, or this ladder's hard line reached
+// from an execute), so another thread can be admitted and run a whole program
+// while the paused run's intermediates stay live.  The admission sees those
+// transients in the sample like any other process memory, and a thread
+// stalled at a hard line keeps the lock for up to METALJAX_MEM_STALL_MS --
+// during which the paused run cannot take it back to finish and release its
+// own.  So under pressure, with callbacks on several threads, the stall can
+// end in a refusal that strict per-program serialization would have avoided
+// by waiting.  Bounded either way: a clean RESOURCE_EXHAUSTED, never a wedge.
 
 // The flag `SubmissionLock` reads (metal_stream.cc), read the same way.
 bool submission_serialized() {
@@ -750,20 +761,46 @@ bool settle_device() {
 struct HardReclaim {
   int64_t settle_ns = 0;
   bool settled = true;
-  int64_t cache_found = 0;     // MLX's cache when the governor arrived
+  int64_t cache_found = 0;     // MLX's cache once the collection (if one ran)
+                               // was over: what it freed lands there too
   int64_t cache_settled = 0;   // ...once the device had settled
   int64_t live = 0;            // MLX's active memory after the settle
 };
 
-// Past a hard line: settle, then reclaim -- unconditionally, and exactly the
-// levers `reclaim` pulls (gc, MLX's pool, this process's mapped pages).
-// `collect` gates the Python collection: it takes the GIL and walks the whole
-// heap (tens of ms in a jax process, stopping every other Python thread), so
-// the stall ticks run it once a second rather than at every 10 ms tick --
-// what a tick is for is the device's tail reaching MLX's pool, which the clear
-// returns without it.
-HardReclaim reclaim_hard(bool collect) {
+// When the hard line last asked for a Python collection (`reclaim_hard`).
+// Atomic, and CLAIMED before the collection rather than stamped after it: a
+// thread waits for its collection with the submission lock yielded, so two
+// threads can be inside the ladder at once, and a second one arriving during
+// the first's collection would otherwise pass the check and ask for a second
+// collection right behind it.
+std::atomic<uint64_t> g_collect_ns{0};
+
+// Past a hard line, in this order: collect, settle, clear.  The levers
+// `reclaim` pulls (MLX's pool, this process's mapped pages) plus a Python
+// collection (`gc_collect`), which frees the device memory dead cycles still
+// pin.  The collection is rate-limited where the rest is not, to once a
+// second across every hard-line entry and stall tick: it walks the whole heap
+// (15-80 ms in a jax process, stopping every other Python thread), a run that
+// sits at the line would otherwise pay one per sync point, and what a tick is
+// for -- the device's tail reaching MLX's pool -- the clear returns without
+// it.  It runs FIRST, because the thread waits for it with the submission
+// lock yielded (program.h `gc_collect`): the settle and the clear then run
+// with the lock held again, as THE STREAM above requires, and see what the
+// collection freed.  Only at an execute's collection points
+// (`GcCollectPoints`): a transfer's, a host read's or a pack wave's hard line
+// reclaims without it (and gives the claimed second back).
+HardReclaim reclaim_hard() {
   HardReclaim r;
+  uint64_t last = g_collect_ns.load(std::memory_order_relaxed);
+  const uint64_t now = now_ns();
+  if (now - last >= 1000000000ull &&
+      g_collect_ns.compare_exchange_strong(last, now,
+                                           std::memory_order_relaxed)) {
+    uint64_t claimed = now;
+    if (!gc_collect())
+      g_collect_ns.compare_exchange_strong(claimed, last,
+                                           std::memory_order_relaxed);
+  }
   r.cache_found = static_cast<int64_t>(mx::get_cache_memory());
   const uint64_t t0 = now_ns();
   r.settled = settle_device();
@@ -774,7 +811,6 @@ HardReclaim reclaim_hard(bool collect) {
                              // left to do for the next 250 ms either
   g_stats.mem_reclaims++;
   g_stats.mem_settle_ns += r.settle_ns;
-  if (collect) gc_collect();
   mx::clear_cache();
   g_stats.mem_cleared_bytes +=
       std::max<int64_t>(0, r.cache_settled -
@@ -903,6 +939,82 @@ void pace(int64_t want) {
 
 }  // namespace
 
+// program.h `retire_failed_eval`: committed in EVERY mode.  THE STREAM's
+// rule (above) keeps the governor's settle from committing under
+// METALJAX_CONCURRENT_EXECUTE=1, where another thread may be encoding into
+// this stream -- but a failed eval left in the stream poisons the next eval
+// on it SILENTLY (a pack wave's outputs at relative error 1.0, 3 runs of 3:
+// logs/jax0120/donfollow/pr1-semantics/pk.log), and a concurrent encoder is
+// a hazard that mode's every eval on this stream already carries
+// (metal_stream.h).  Wrong values are the worse of the two.
+bool retire_failed_eval() {
+  bool clean = true;
+  auto commit_and_wait = [&clean] {
+    try {
+      mx::synchronize();
+    } catch (const std::exception& e) {
+      // The one error a commit-and-wait reports: a command buffer that
+      // failed on the device (MLX's encoder, backend/metal/device.cpp).
+      if (std::string(e.what()).find("Command buffer execution failed") ==
+          std::string::npos)
+        throw;
+      clean = false;
+    }
+  };
+  commit_and_wait();
+  // A buffer's completion handler records its failure, and may run after the
+  // wait above returned: wait for every handler (bounded, as the settle
+  // does), then look once more -- nothing has encoded since, so MLX has not
+  // reset the record (it does at the next new encoder).
+  const uint64_t t0 = now_ns();
+  mx::metal::DispatchStats d = mx::metal::dispatch_stats();
+  while (d.completed_command_buffers < d.command_buffers &&
+         now_ns() - t0 < kSettleCapNs) {
+    struct timespec ts = {0, 20000L};
+    nanosleep(&ts, nullptr);
+    d = mx::metal::dispatch_stats();
+  }
+  commit_and_wait();
+  if (!clean && (g_cfg.debug || g_cfg.memdbg))
+    debug_line("[metaljax] a command buffer failed on the device after an "
+               "eval threw: its values are lost");
+  return clean;
+}
+
+void retire_after_throw(const char* where, bool lock) noexcept {
+  // Never throws (program.h): one caller is a destructor running during an
+  // unwind (metal_qmm.cc `~NoCache`), where anything escaping -- a commit's
+  // error, or a narration's bad_alloc -- is std::terminate.
+  try {
+    struct Hold {
+      bool on;
+      explicit Hold(bool want)
+          : on(want && g_submission_yield.hold != nullptr &&
+               g_submission_yield.unhold != nullptr) {
+        if (on) g_submission_yield.hold();
+      }
+      ~Hold() {
+        if (on) g_submission_yield.unhold();
+      }
+    } hold(lock);
+    bool clean = true;
+    try {
+      clean = retire_failed_eval();
+    } catch (const std::exception& e) {
+      // Whatever else the commit reports, this boundary is already on its
+      // way out with an error of its own; the device's word is narration.
+      if (g_cfg.debug || g_cfg.memdbg)
+        debug_line(std::string("[metaljax] retiring after a failed eval (") +
+                   where + "): " + e.what());
+      return;
+    }
+    if (!clean && (g_cfg.debug || g_cfg.memdbg))
+      debug_line(std::string("[metaljax] the failed eval's command buffer (") +
+                 where + ") failed too; nothing reads what it held");
+  } catch (...) {
+  }
+}
+
 bool is_oom(const std::exception& e) {
   // A host callback's text is the user's (program.h): a callback that fails
   // because a program IT ran was refused is still a failed callback --
@@ -953,7 +1065,13 @@ MemSample governor_sample(bool force) {
     // before it -- the budget through the footprint, the machine lines
     // through the live page counts (`read_machine`).  (Every caller holds
     // the submission lock from its admit until its bytes are resident, so no
-    // admit is between the two when a sample is taken.)
+    // admit is between the two when a sample is taken.  The two things that
+    // yield the lock never fall inside that stretch: a host callback runs
+    // inside a tape, whose admits bring no bytes (`want` 0), and a Python
+    // collection runs inside the admit's own ladder -- before its bytes are
+    // counted, and followed by a fresh sample -- or at a cap recovery, after
+    // a failed allocation whose bytes never became resident: a sample then
+    // sees fewer bytes than were admitted, the conservative side.)
     g_headroom.store(headroom_of(g_sample), std::memory_order_relaxed);
     g_admitted.store(0, std::memory_order_relaxed);
     g_last_ns.store(g_sample.stamp_ns, std::memory_order_release);
@@ -967,7 +1085,8 @@ namespace {
 // loop sync point and at program entry.
 //
 //   1. TRIM     -- give back what this process is holding for convenience
-//                  (MLX's pool, dead Python cycles), then look again.
+//                  (MLX's pool, its mapped pages; past a hard line reached
+//                  from an execute, dead Python cycles too), then look again.
 //   2. PACE     -- past the soft line, hold the caller to a cumulative rate
 //                  so the reclaimer is not racing a 1.2 GB/s streamer. This
 //                  is the DEGRADE the contract prefers.
@@ -1030,12 +1149,13 @@ void admit_checked(int64_t want, MemWhere where, bool force) {
     return;
   }
 
-  // Hard line. Settle and reclaim, then stall -- settling and reclaiming again
-  // at every tick -- then refuse (see `reclaim_hard` for why each step
-  // settles first and none of them is rate-limited).
+  // Hard line. Collect (an execute's, at most once a second), settle and
+  // reclaim, then stall -- settling and reclaiming again at every tick --
+  // then refuse (see `reclaim_hard` for that order, and why the collection
+  // is its one rate-limited step).
   const uint64_t t_hard = now_ns();
   const int64_t cleared0 = g_stats.mem_cleared_bytes;
-  narrate_reclaim("hard line", reclaim_hard(/*collect=*/true));
+  narrate_reclaim("hard line", reclaim_hard());
   s = governor_sample(/*force=*/true);
   if (!over_hard_line(s, want, &why)) {
     g_stats.mem_degrades++;
@@ -1080,8 +1200,8 @@ void admit_checked(int64_t want, MemWhere where, bool force) {
     // What finished while this thread slept -- the tail of its own stream,
     // or memory another process gave back -- is only returned to the OS if
     // somebody clears MLX's pool, and past the hard line that is the
-    // governor.
-    const HardReclaim r = reclaim_hard(/*collect=*/ticks % 100 == 0);
+    // governor.  (Its collection runs at most once a second: `reclaim_hard`.)
+    const HardReclaim r = reclaim_hard();
     if (r.cache_settled >= (1LL << 20))
       narrate_reclaim("stall tick " + std::to_string(ticks), r);
     g_stats.mem_stall_ns += static_cast<int64_t>(now_ns() - t_tick);

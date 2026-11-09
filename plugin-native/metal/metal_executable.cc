@@ -673,15 +673,47 @@ int64_t DealiasOutputs(const std::vector<mx::array>& outs,
 // vendored MLX's View to fix, not this copy's.)
 //
 // Whatever MLX throws -- Metal's live-buffer cap, an allocation it cannot
-// make -- propagates to RunOnce's catch, which maps it.  Outside
-// `run_recovering`'s ladder on purpose: its rungs would buy nothing here.
-// Its rerun frees what a FAILED attempt held, and these copies hold nothing
-// but their own results (dropped with the error); its cache clear is what
-// MLX's malloc already did before it threw at the cap (allocator.cpp: at
-// `resource_limit_` it releases the cached buffers first); and its
-// `gc_collect` has no hook in this plugin (`g_gc_hook` is set by no one: jax
-// frees its arrays by reference count).  A retry would meet the same count.
+// make -- propagates to RunOnce, which maps it.  Outside `run_recovering`'s
+// ladder on purpose: most of its rungs would buy nothing here.  Its rerun
+// frees what a FAILED attempt held, and these copies hold nothing but their
+// own results (dropped with the error); its cache clear is what MLX's malloc
+// already did before it threw at the cap (allocator.cpp: at `resource_limit_`
+// it releases the cached buffers first).  The one rung that can is the
+// cycle collection (`gc_collect`: buffers dead Python cycles pin), so at the
+// cap RunOnce collects and copies once more, from the same sources -- narrated
+// and counted (`limit_retries`) like every other rung
+// (tests/test_gc_hook.py's dealias-copy case is where it is met).
 constexpr int64_t kHostCopyBytes = int64_t{8} << 20;
+
+// RunOnce's evaluation of a run's outputs, with the recovery Metal's buffer
+// cap gets wherever a run evaluates (runtime.cc `loop_eval`, `flush_eval`):
+// collect the dead Python cycles (`gc_collect`), clear MLX's cache, and
+// evaluate once more.  An eval that threw at the cap left what it never
+// reached pending and what it had reached encoded on the stream, so the
+// second one finishes the same graph -- no rerun, so no host callback runs
+// twice.  Needed here because a compiled tape (and an eager one's tail)
+// comes back from `Program::run` LAZY: its outputs are allocated by this
+// eval, outside `run_recovering`'s ladder, and that is where a sweep's dead
+// cycles meet the cap (logs/jax0120/donfollow/gc-*.log).
+void EvalRecovering(const std::vector<mx::array>& outs) {
+  try {
+    mx::eval(outs);
+    return;
+  } catch (const std::exception& e) {
+    if (!is_resource_limit(e)) throw;
+  }
+  // ...after what that eval encoded is committed: the second eval reads it,
+  // and a clear before the commit fails its command buffer (program.h
+  // `retire_failed_eval`).  If it failed anyway, those outputs are lost --
+  // the call fails cleanly, as it did before there was a collection.
+  if (!retire_failed_eval()) throw_cap_poisoned("the outputs");
+  debug_print("Metal buffer limit hit evaluating the outputs; collecting, "
+              "clearing the cache and evaluating again");
+  g_stats.limit_retries++;
+  gc_collect();
+  mx::clear_cache();
+  mx::eval(outs);
+}
 
 void CopyApart(std::vector<mx::array>& outs, const std::vector<size_t>& which) {
   int64_t host = 0;
@@ -736,7 +768,25 @@ MetalLoadedExecutable::MetalLoadedExecutable(
 
 std::shared_ptr<const LoweredProgram> MetalLoadedExecutable::Tape(
     const std::vector<mx::array>& inputs) const {
-  std::lock_guard<std::mutex> lock(fuse_mu_);
+  // `fuse_mu_` is held across the pack wave, which runs under the submission
+  // lock too -- so nothing in here may yield that lock (no collection point:
+  // program.h `gc_collect`), or a second caller could take it, block on this
+  // mutex while holding it, and leave this one unable to take it back (two
+  // threads repacking a projection pack under a tight budget hung on exactly
+  // that: logs/jax0120/donfollow/review1-semantics/dl-FIX.sample.txt).  And
+  // a caller that finds the mutex busy waits WITHOUT the submission lock, as
+  // a waiter on a program's run lock does (program.cc `run`): in the shipped
+  // configuration the holder has the submission lock and the mutex cannot be
+  // busy, so this is the rule that keeps it so should anything inside ever
+  // yield -- a waiter on `fuse_mu_` never holds the lock its holder needs.
+  // Nothing in here runs Python or re-enters this executable, so the holder
+  // is never this thread.
+  GcCollectPoints no_collection(false);
+  std::unique_lock<std::mutex> lock(fuse_mu_, std::try_to_lock);
+  if (!lock.owns_lock()) {
+    SubmissionYield yielded;
+    lock.lock();
+  }
   if (fused_ != nullptr) {
     // The pack is a pure function of the buffers its reconstruction read: a
     // call that hands over the same arrays reuses it, and one that does not
@@ -821,6 +871,10 @@ std::shared_ptr<const LoweredProgram> MetalLoadedExecutable::Tape(
   try {
     fused = LowerModuleFused(**module, inputs, /*proj_packs=*/!proj_off_);
   } catch (const std::exception& e) {
+    // The plain tape runs next, on this stream: what a failed eval of the
+    // pack wave left encoded is committed first (program.h
+    // `retire_after_throw`).
+    retire_after_throw("the recognizers");
     std::fprintf(stderr, "[metaljax-native] %s: recognizers failed (%s)\n",
                  name_.c_str(), e.what());
     std::fflush(stderr);
@@ -893,6 +947,13 @@ MetalLoadedExecutable::RunOnce(
   BindThread();
   SubmissionGuard submission = SubmissionLock();
   const int64_t t_lock = kTiming ? timing_now_ns() : 0;
+  // This execute's collection points (program.h `gc_collect`): the entry
+  // admission and, from the run on, everything that recovers from Metal's
+  // buffer cap or reaches the governor's hard line -- the places that yield
+  // the submission lock as a host callback does.  Not the arguments (their
+  // MetalBuffer state is the submission lock's to guard) and not `Tape`
+  // (`fuse_mu_`).  Restored on every way out.
+  GcCollectPoints gc_points(true);
 
   // The governor's look at the machine before a program is entered (the
   // no-panic contract, runtime/memory.cc).  Sampled, so a decode loop paying
@@ -906,6 +967,7 @@ MetalLoadedExecutable::RunOnce(
   } catch (const std::exception& e) {
     return absl::ResourceExhaustedError(e.what());
   }
+  gc_points.set(false);   // the arguments and the tape
 
   // XLA's donation contract is per CALL, not only per buffer: a caller that
   // hands the same buffer to a donated and to a plain position has asked for
@@ -913,7 +975,10 @@ MetalLoadedExecutable::RunOnce(
   // (`f(donate(a), a)`), and this plugin used to accept it and delete the
   // buffer out from under the second use.  XLA's own bookkeeping is called
   // here, so the three messages are word for word the ones jax users see on
-  // cpu/cuda/tpu.
+  // cpu/cuda/tpu.  "Donated" is what this execute CONSUMES
+  // (`LoweredProgram::donated_parameters`), as it is for XLA:CPU's check: a
+  // declared donor XLA's alias pass kept is read like any other argument, so
+  // passing it twice is no clash there either.
   absl::flat_hash_map<const void*, std::pair<bool, int>> donation_clashes;
   donation_clashes.reserve(argument_handles.size());
   const absl::flat_hash_set<int> donated(lowered_->donated_parameters.begin(),
@@ -1037,7 +1102,12 @@ MetalLoadedExecutable::RunOnce(
         bit.eval();   // a settled input, like every other one a tape sees
         inputs.push_back(std::move(bit));
       } catch (const std::exception& e) {
+        retire_after_throw("an argument's conversion");   // as RunOnce's below
         if (is_oom(e)) return absl::ResourceExhaustedError(e.what());
+        if (is_resource_limit(e) ||
+            std::string(e.what()).find("malloc]") != std::string::npos)
+          return absl::ResourceExhaustedError(absl::StrCat(
+              "metaljax-native: ", name_, " argument ", i, ": ", e.what()));
         return absl::InternalError(absl::StrCat(
             "metaljax-native: ", name_, " argument ", i, ": ", e.what()));
       }
@@ -1058,6 +1128,7 @@ MetalLoadedExecutable::RunOnce(
   const std::shared_ptr<const LoweredProgram> tape = Tape(inputs);
   for (const mx::array& pack : tape->packs) inputs.push_back(pack);
   const int64_t t_tape = kTiming ? timing_now_ns() : 0;
+  gc_points.set(true);    // the run, its outputs' evaluation, the dealias
   int64_t t_run = 0, t_eval = 0, t_contig = 0;
 
   std::vector<mx::array> outs;
@@ -1095,7 +1166,7 @@ MetalLoadedExecutable::RunOnce(
     // here is what makes every buffer this returns honestly ready, and it is
     // the one thing to revisit first when the plugin is measured -- the Stage
     // 1 engine hands out lazy arrays and submits with async_eval instead.
-    mx::eval(outs);
+    EvalRecovering(outs);
     if (kTiming) t_eval = timing_now_ns();
     // ...and MATERIALIZED.  A tape's output can be an MLX VIEW whose buffer is
     // smaller than the array says it is -- the plain case is a broadcast, which
@@ -1125,7 +1196,7 @@ MetalLoadedExecutable::RunOnce(
         refreshed = true;
       }
     }
-    if (refreshed) mx::eval(outs);
+    if (refreshed) EvalRecovering(outs);
     // ...and OWNED: no output's bytes overlap a live argument's (live when
     // the run took it: `entry`), a pack's, a constant's the executable holds
     // or another output's, and a donated argument's bytes back one output
@@ -1147,9 +1218,38 @@ MetalLoadedExecutable::RunOnce(
       std::vector<size_t> copy;
       const int64_t bytes = DealiasOutputs(outs, entry.list(), *tape, &copy);
       if (!copy.empty()) {
-        if (std::optional<std::string> refused = governed_copy(
-                bytes, MemWhere::kExecute, [&] { CopyApart(outs, copy); }))
-          return absl::ResourceExhaustedError(*refused);
+        // What a retry at Metal's buffer cap copies from (CopyApart replaces
+        // each output as it goes).  Only an execute that copies pays for it.
+        std::vector<mx::array> sources;
+        sources.reserve(copy.size());
+        for (size_t j : copy) sources.push_back(outs[j]);
+        std::optional<std::string> refused;
+        bool at_cap = false;
+        try {
+          refused = governed_copy(bytes, MemWhere::kExecute,
+                                  [&] { CopyApart(outs, copy); });
+        } catch (const std::exception& e) {
+          if (!is_resource_limit(e)) throw;
+          at_cap = true;
+        }
+        if (at_cap) {
+          // Outside the handler, as every recovery here is (program.cc
+          // `run_recovering`).
+          for (size_t k = 0; k < copy.size(); k++) outs[copy[k]] = sources[k];
+          // The failed copies' leftovers committed before anything is freed
+          // (program.h `retire_failed_eval`); the copies are rebuilt from
+          // `sources`, evaluated before any of them, so a buffer that failed
+          // anyway loses nothing read again.
+          retire_failed_eval();
+          debug_print("Metal buffer limit hit copying outputs apart; "
+                      "collecting, clearing the cache and copying again");
+          g_stats.limit_retries++;
+          gc_collect();
+          mx::clear_cache();
+          refused = governed_copy(bytes, MemWhere::kExecute,
+                                  [&] { CopyApart(outs, copy); });
+        }
+        if (refused) return absl::ResourceExhaustedError(*refused);
       }
     }
     if (kTiming) t_contig = timing_now_ns();
@@ -1199,6 +1299,12 @@ MetalLoadedExecutable::RunOnce(
       }
     }
   } catch (const std::exception& e) {
+    // Whatever failed last -- a rung's final eval, a retried copy -- may have
+    // left work encoded in this thread's open command buffer: committed
+    // before the next eval on the stream (the caller's next call, a host
+    // read) appends to it or a clear frees what it references (program.h
+    // `retire_after_throw`).
+    retire_after_throw("an execute");
     // A governor refusal is not an internal failure: it is the machine
     // saying no, and jax's users read the status code.  RESOURCE_EXHAUSTED
     // is what XLA's own backends raise for it (jax turns it into
@@ -1220,6 +1326,7 @@ MetalLoadedExecutable::RunOnce(
     return absl::InternalError(
         absl::StrCat("metaljax-native: ", name_, " failed: ", e.what()));
   }
+  gc_points.set(false);   // what follows wraps and deletes MetalBuffers
   if (kDebug) {
     // ...and, LAST on the line (parsers read the fields before it as one
     // run), the memory governor's machine readings (memory.cc
@@ -1263,17 +1370,20 @@ MetalLoadedExecutable::RunOnce(
   }
 
   // The donation contract (P13), collected only after a run that succeeded:
-  // an argument the module declares donated is the caller's to hand over, and
-  // XLA's rule is that they may not touch it again.  Its storage may now back
-  // ONE output, zero-copy (a donated identity, or a view or a reduce fold of
-  // it: `DealiasOutputs`; a computed output never lands on it, since the
-  // buffer holds its array through the run), and the buffer itself
-  // is released -- deleted here, so a reuse raises, and storage no output
-  // kept goes back to MLX's pool one execute earlier than the caller's own
-  // reference would have freed it.  A run that fails leaves it the caller's.
-  // `non_donatable_input_indices` is the caller taking the promise back for
-  // one call, and it wins: the arguments the entry record took as donated
-  // are the module's donated parameters this call did not take back.
+  // an argument this executable consumes (`donated_parameters`: the
+  // `tf.aliasing_output` ones and the `jax.buffer_donor` ones XLA:CPU's alias
+  // pass pairs with an output -- a donor it keeps stays the caller's, live
+  // through the whole run and after, as on XLA:CPU) is the caller's to hand
+  // over, and XLA's rule is that they may not touch it again.  Its storage
+  // may now back ONE output, zero-copy (a donated identity, or a view or a
+  // reduce fold of it: `DealiasOutputs`; a computed output never lands on
+  // it, since the buffer holds its array through the run), and the buffer
+  // itself is released -- deleted here, so a reuse raises, and storage no
+  // output kept goes back to MLX's pool one execute earlier than the caller's
+  // own reference would have freed it.  A run that fails leaves it the
+  // caller's.  `non_donatable_input_indices` is the caller taking the promise
+  // back for one call, and it wins: the arguments the entry record took as
+  // donated are the consumed parameters this call did not take back.
   const std::vector<ArgEntry>& took = entry.list();
   for (size_t i = 0; i < took.size(); i++)
     if (took[i].donated && argument_handles[i] != nullptr)
@@ -1633,6 +1743,22 @@ MetalExecutable::GetHloModules() const {
           hlo.status().message()));
     }
     SetEntryLayouts(lowered_->parameters, lowered_->results, **hlo);
+    // XLA:CPU's compiled module carries the buffer donors its alias pass
+    // paired with an output as input/output ALIASES (and no longer as
+    // donors); so does this one (`LoweredProgram::donor_aliases`), so
+    // `compiled.as_text()` names the same donation on both backends.
+    xla::HloModule& exported = **hlo;
+    for (const auto& [param, out] : lowered_->donor_aliases) {
+      const xla::ShapeIndex index = exported.result_shape().IsTuple()
+                                        ? xla::ShapeIndex{out}
+                                        : xla::ShapeIndex{};
+      if (exported.input_output_alias_config()
+              .SetUpAlias(index, param, xla::ShapeIndex{})
+              .ok())
+        exported.buffer_donor_config()
+            .RemoveBufferDonor(param, xla::ShapeIndex{})
+            .IgnoreError();
+    }
     hlo_ = std::shared_ptr<xla::HloModule>(std::move(*hlo));
   }
   return std::vector<std::shared_ptr<xla::HloModule>>{hlo_};

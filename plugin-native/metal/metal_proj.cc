@@ -1074,6 +1074,10 @@ absl::Status BuildProjPacks(RewritePlan* plan, const PackContext& ctx) {
     } catch (const Reject& e) {
       why = e.why;
     } catch (const std::exception& e) {
+      // An eval that threw (Metal's buffer cap) is committed before the next
+      // candidate's eval appends to its command buffer (program.h
+      // `retire_after_throw`).
+      retire_after_throw("a projection pack");
       why = e.what();
     }
     if (!why.empty()) {

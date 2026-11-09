@@ -1074,17 +1074,21 @@ def test_a_donated_buffer_backs_one_output(case):
     pieces of the buffer each have bytes of their own:
     test_disjoint_pieces_of_a_donated_buffer_stay_on_it).  XLA:CPU aliases
     no output of another byte size -- an int4 argument is packed, its int8
-    convert is not -- and then keeps the donated buffer; Metal deletes every
-    donated argument (a pre-existing divergence, not this file's:
-    review4-semantics/rv4f-*.out)."""
+    convert is not -- and then keeps the donated buffer, and so does Metal
+    (tests/test_donation_consumed.py has the whole rule): a KEPT donor is a
+    live argument, which no output may overlap, the storage-identity convert
+    included."""
     fn, host = _BACKS_ONE[case]
     cpu, metal = _both(lambda b: _donating(fn, b, host=host))
+    kept = host is _I4
     for b, res in (("cpu", cpu), ("metal", metal)):
-        assert res[5] or (b == "cpu" and host is _I4), b
-        assert sum(q == res[0] for q in res[1]) <= 1, (b, res[0], res[1])
+        assert res[5] != kept, b
+        assert sum(q == res[0] for q in res[1]) <= (0 if kept else 1), (
+            b, res[0], res[1])
         assert all(not o for o in res[3]), f"{b}: outputs overlap: {res[3]}"
-    assert sum(q == metal[0] for q in metal[1]) == 1, (
-        "no output kept the donated buffer (a copy donation did not need)")
+    if not kept:
+        assert sum(q == metal[0] for q in metal[1]) == 1, (
+            "no output kept the donated buffer (a copy donation did not need)")
     for g, w in zip(metal[4], cpu[4]):
         np.testing.assert_array_equal(g, w)
 
@@ -1783,6 +1787,102 @@ def test_the_holder_table_is_linear_in_the_pieces():
     assert med["overlap3000"] <= base + 200, (
         f"3,000 pieces and one overlapping view: {med['overlap3000']} us "
         f"against {base} us without a table")
+
+
+# --- outputs that are one array: Program::run's duplicate pass -----------------
+
+_DUPLICATES = {
+    # past the pairwise scan's 16 outputs, where the hash set runs
+    "40 x one computed value": J(lambda t: (t * 2,) * 40),
+    "64 outputs, every 3rd a repeat": J(lambda t: (lambda vs: tuple(
+        vs[i % 5] if i % 3 == 0 else t * i for i in range(64)))(
+            [t + k for k in range(5)])),
+    "30 x the argument": J(lambda t: (t,) * 30),
+    "2 x 20 repeats, interleaved": J(lambda t: (lambda a, b: tuple(
+        a if i % 2 else b for i in range(40)))(t * 2, t - 1)),
+    "8 x one value (the pairwise scan)": J(lambda t: (t * 3,) * 8),
+}
+
+
+@pytest.mark.parametrize("case", list(_DUPLICATES))
+def test_outputs_that_are_one_array_are_separate_buffers(case):
+    """Control (passes before and after): every output its own buffer, the
+    values XLA:CPU's, on both the pairwise path and the hashed one."""
+    _check_owned(_DUPLICATES[case])
+
+
+def test_a_donated_identity_repeated_backs_one_output():
+    """Control: `(t,) * 30` with t donated -- the lowering names every output
+    an identity of the donated argument, and only the duplicate pass keeps
+    them apart: one output on the donated buffer, 29 copies, no overlap."""
+    cpu, metal = _both(lambda b: _donating(lambda t: (t,) * 30, b))
+    for b, res in (("cpu", cpu), ("metal", metal)):
+        assert res[5], b
+        assert sum(q == res[0] for q in res[1]) <= 1, (b, res[1])
+        assert all(not o for o in res[3]), f"{b}: outputs overlap: {res[3]}"
+    assert sum(q == metal[0] for q in metal[1]) == 1
+    for g, w in zip(metal[4], cpu[4]):
+        np.testing.assert_array_equal(g, w)
+
+
+_DUP_TIMING_CHILD = r"""
+import numpy as np, jax, sys
+from jax.flatten_util import ravel_pytree
+dev = jax.devices("metal")[0]
+progs = {}
+for n in (1000, 3000):
+    tree = {f"p{i:05d}": np.zeros((8 + i % 5,), np.float32) for i in range(n)}
+    flat, unravel = ravel_pytree(tree)
+    x = jax.device_put(np.asarray(flat), dev)
+    f = jax.jit((lambda u: lambda t: u(t * 0.5 + 1.0))(unravel))
+    np.asarray(jax.tree_util.tree_leaves(f(x))[-1])   # compiled, warm
+    progs[n] = (f, x)
+# Interleaved blocks, so that drift (another job, thermal) lands on both
+# sizes alike; the first calls of a block are dropped by the parent.
+for _ in range(4):
+    for n in (1000, 3000):
+        f, x = progs[n]
+        print(f"BEGIN {n}", file=sys.stderr, flush=True)
+        for _ in range(30):
+            outs = f(x)
+        np.asarray(jax.tree_util.tree_leaves(outs)[-1])
+        print("END", file=sys.stderr, flush=True)
+"""
+
+
+def test_the_duplicate_pass_is_linear_in_the_outputs():
+    """The duplicate pass compared every output with every earlier one:
+    ~1 ms per call at 3,000 outputs (unravel_pytree-shaped programs), where
+    the program itself takes ~0.2 ms to run.  Measured as METALJAX_TIMING's
+    `run` phase (Program::run, which ends with the pass) at 1,000 and 3,000
+    outputs: tripling the outputs multiplied it by ~6.6 before
+    (logs/jax0120/donfollow/timing_a.log: 193 -> 1,275 us) and by ~3.3 with
+    the hash set (71 -> 232 us).  A wall-clock ratio, so the median of 100
+    calls per size, in interleaved blocks, against a bound of 5x: between
+    the two, with room for a loaded machine on either side."""
+    env = dict(os.environ, JAX_PLATFORMS="metal", METALJAX_TIMING="1")
+    proc = subprocess.run([sys.executable, "-c", _DUP_TIMING_CHILD], env=env,
+                          capture_output=True, text=True, timeout=600)
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    got, cur = {}, None
+    for ln in proc.stderr.splitlines():
+        if ln.startswith("BEGIN "):
+            cur = []
+            got.setdefault(int(ln[6:]), []).append(cur)
+        elif ln.startswith("END"):
+            cur = None
+        elif cur is not None:
+            m = re.search(r"\[metaljax-timing\] .*? run=(\d+) ", ln)
+            if m:
+                cur.append(int(m.group(1)))
+    assert sorted(got) == [1000, 3000] and all(
+        len(b) == 30 for v in got.values() for b in v) and all(
+        len(v) == 4 for v in got.values()), got
+    med = {n: float(np.median([t for b in v for t in b[5:]]))
+           for n, v in got.items()}
+    assert med[3000] <= 5.0 * med[1000], (
+        f"run phase {med[1000]} us at 1,000 outputs, {med[3000]} us at "
+        f"3,000: superlinear")
 
 
 _GOV_CHILD = r"""

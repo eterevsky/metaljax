@@ -16,9 +16,15 @@
 // paths of ToLiteral: a plain copy (f32, s8, pred), the widened f64 (stored
 // f32) and the emulated f8e4m3fn (stored as values, re-encoded per element).
 
+#include <limits.h>
+#include <mach-o/dyld.h>   // _NSGetExecutablePath
+#include <stdlib.h>
+#include <unistd.h>
+
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -175,9 +181,62 @@ int64_t ActiveWhen(const std::function<bool(int64_t)>& ok) {
   return a;
 }
 
+// The cap the fill below meets: a lowered one, unless
+// METALJAX_TEST_BUFFER_CAP=real asks for Metal's own.
+constexpr size_t kLoweredCap = 49900;
+
+bool RealCapAsked() {
+  const char* mode = std::getenv("METALJAX_TEST_BUFFER_CAP");
+  return mode != nullptr && std::string(mode) == "real";
+}
+
+// Re-execute this binary under rsrc_limit_interpose.dylib (the file's header
+// says why a test must not fill Metal's real cap), once, before MLX has read
+// its resource limit: with METALJAX_TEST_RSRC_LIMIT set, the process already
+// is that re-execution -- or a run by hand under the interposer.  The library
+// is METALJAX_TEST_INTERPOSER (bazel test: a runfiles path, relative to the
+// test's working directory), else the one bazel built beside this binary or
+// in its runfiles.  Returns only when it could not re-execute, which the cap
+// check before the fill reports as a failure.
+void LowerTheCap(char** argv) {
+  if (RealCapAsked() || std::getenv("METALJAX_TEST_RSRC_LIMIT") != nullptr)
+    return;
+  char exe[PATH_MAX];
+  uint32_t size = sizeof(exe);
+  if (_NSGetExecutablePath(exe, &size) != 0) return;
+  std::vector<std::string> candidates;
+  if (const char* lib = std::getenv("METALJAX_TEST_INTERPOSER"))
+    candidates.push_back(lib);
+  const std::string self(exe);
+  const std::string dir = self.substr(0, self.rfind('/') + 1);
+  candidates.push_back(dir + "rsrc_limit_interpose.dylib");
+  candidates.push_back(self +
+                       ".runfiles/metaljax_plugin_native/metal/"
+                       "rsrc_limit_interpose.dylib");
+  for (const std::string& c : candidates) {
+    char real[PATH_MAX];
+    if (realpath(c.c_str(), real) == nullptr || access(real, R_OK) != 0)
+      continue;
+    setenv("DYLD_INSERT_LIBRARIES", real, 1);
+    setenv("METALJAX_TEST_RSRC_LIMIT", std::to_string(kLoweredCap).c_str(),
+           1);
+    std::fflush(stdout);
+    std::fflush(stderr);
+    execv(exe, argv);
+    std::perror("buffer_layout_test: re-executing under the interposer");
+    return;
+  }
+  std::fprintf(stderr,
+               "buffer_layout_test: no rsrc_limit_interpose.dylib to lower "
+               "Metal's cap with (METALJAX_TEST_INTERPOSER, or beside %s)\n",
+               exe);
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  (void)argc;
+  LowerTheCap(argv);
   std::unique_ptr<xla::PjRtClient> client = metaljax::CreateMetalClient();
   xla::PjRtDevice* device = client->addressable_devices().front();
   xla::PjRtMemorySpace* memory = *device->default_memory_space();
@@ -587,7 +646,30 @@ int main() {
   // nothing in the run, and needs its buffer for the copy that keeps the
   // argument's storage out of jax's hands (metal_executable.cc
   // `DealiasOutputs`).
-  {
+  //
+  // At a LOWERED cap, unless asked: macOS 26.5's GPU driver keeps part of
+  // what a process's Metal resources cost once it has held more than 65,536
+  // of them at once -- ~92 MB of wired kernel memory for a fill to the real
+  // cap (~499k), until a reboot, and ~650 such processes leave the machine
+  // unable to allocate Metal buffers at all
+  // (logs/jax0120/donfollow/p2/r/leak*.log).  `LowerTheCap` re-executed this
+  // process under rsrc_limit_interpose.c, which lowers the cap MLX reads;
+  // METALJAX_TEST_BUFFER_CAP=real fills the real one instead.  A cap that
+  // did not come down is a FAILURE, not a skip: these are no-panic-contract
+  // checks, and `bazel test //...` is where a release runs them.
+  const size_t cap = std::get<size_t>(
+      mlx::core::gpu::device_info(0).at("resource_limit"));
+  const bool fill_cap = cap <= 60000 || RealCapAsked();
+  Check(fill_cap,
+        absl::StrCat("limit: Metal's live-buffer cap is ", cap,
+                     ", not lowered: rsrc_limit_interpose.dylib did not load "
+                     "(bazel builds //metal:rsrc_limit_interpose.dylib beside "
+                     "this test); METALJAX_TEST_BUFFER_CAP=real fills the "
+                     "real cap, at ~92 MB of kernel memory until a reboot"));
+  if (fill_cap) {
+    std::printf("limit: filling a cap of %zu (%s)\n", cap,
+                cap <= 60000 ? "lowered by rsrc_limit_interpose.dylib"
+                             : "Metal's own, METALJAX_TEST_BUFFER_CAP=real");
     namespace mx = mlx::core;
     const std::vector<uint8_t> host = HostValues(xla::F32, 4, n);
     const std::vector<int64_t> col = {0, 1, 2};

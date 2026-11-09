@@ -1,9 +1,9 @@
 """Buffer donation: the caller's promise not to reuse donated arguments.
 
 jax marks donated args in the lowered module (tf.aliasing_output /
-jax.buffer_donor); the plugin invalidates those buffers after execute.
-These run through the REAL backend (not the bare Interpreter) because
-donation is a PJRT-boundary contract.
+jax.buffer_donor); the plugin invalidates the ones XLA:CPU would consume
+after execute (tests/test_donation_consumed.py pins which).  These run
+through the REAL backend because donation is a PJRT-boundary contract.
 """
 
 import numpy as np

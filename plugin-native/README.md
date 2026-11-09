@@ -8,7 +8,8 @@ retirement (0.11.6) this is the only engine — the Python trampoline
 ```sh
 cd plugin-native
 bazel build //metal:libmetal_pjrt_native.dylib
-bazel test //...          # incl. the GIL-free runtime test below
+bazel test //...          # incl. the GIL-free runtime test below; the
+                          # cap fill runs at a lowered cap (RELEASING.md)
 
 cd .. && ./.venv/bin/python plugin-native/smoke_test.py    # it works at all
 ./.venv/bin/python plugin-native/execute_test.py           # vs jax-CPU
@@ -43,7 +44,7 @@ retirement. `CompileAndLoad` lowers the parsed StableHLO into one of its
 tape through the same C++ API and runs it on the GPU in a process with no
 interpreter in it.
 
-The dylib exports two symbols, and `metal/exported_symbols.exp` is what holds it
+The dylib exports three symbols, and `metal/exported_symbols.exp` is what holds it
 to exactly those: everything else — XLA, MLIR/LLVM, StableHLO, protobuf, absl —
 is private extern, because dyld coalesces weak definitions across images and an
 unrestricted export table makes this plugin SIGSEGV at `dlopen` in a process
@@ -54,7 +55,15 @@ XLA d8679698) and not 166. `GetPjrtApi` is the plugin; the other,
 `src/jax_plugins/metal/__init__.py` keeps the registry of Python callables that
 `jax.debug.print` / `pure_callback` / `io_callback` lower to and installs a
 ctypes callback here, so the GIL enters this plugin inside a user callback and
-nowhere else. Its C ABI is `runtime/host_callback.h`.
+nowhere else but the third export. Its C ABI is `runtime/host_callback.h`.
+The third, `metaljax_native_set_gc_hook`, takes the loader's `gc.collect()`,
+which an execute asks for where it recovers from Metal's live-buffer cap (dead
+Python cycles pin buffers the cap counts) or reaches the memory governor's
+hard line, before it clears MLX's cache, and nowhere else
+(`runtime/program.h` `gc_collect`). The plugin runs it on a collector thread
+of its own: the executing thread holds its program's run lock and must never
+run a finalizer, so it only waits for the collection, bounded
+(`METALJAX_GC_TIMEOUT_MS`, 10 s), with the submission lock yielded.
 
 XLA comes from the read-only `metaljax/xla-d8679698` checkout via
 `local_repository` (pinned to jax 0.12.0's XLA revision, built in WORKSPACE

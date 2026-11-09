@@ -6,6 +6,7 @@
 # shared executor runtime (//runtime).  The bazel helpers
 # live in //build_defs.
 
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("//build_defs:xla.bzl", "metaljax_cc_binary")
@@ -296,6 +297,7 @@ cc_library(
     hdrs = ["metal_c_pjrt.h"],
     deps = [
         ":metal_client",
+        "//runtime",
         "@com_google_absl//absl/status",
         "@xla//xla/pjrt:pjrt_client",
         "@xla//xla/pjrt/c:pjrt_c_api_hdrs",
@@ -318,7 +320,7 @@ cc_library(
 # `exported_symbols.exp` is what makes the dylib loadable into a process that
 # already holds another statically-linked protobuf or LLVM (TensorFlow,
 # array_record): see the file for the failure it prevents.  It also lets ld64
-# dead-strip everything unreachable from those two symbols, which is most of
+# dead-strip everything unreachable from those few symbols, which is most of
 # the image.
 metaljax_cc_binary(
     name = "libmetal_pjrt_native.dylib",
@@ -351,17 +353,70 @@ cc_test(
     ],
 )
 
+# `retire_failed_eval` under METALJAX_CONCURRENT_EXECUTE=1: the retire
+# commits there too, on a real leftover of an eval that threw, and the stream
+# is whole after it.  This pins the function every retiring rung calls; which
+# rungs call it is pinned end to end only where a test can steer a failure
+# into them (tests/test_failed_eval.py's pack wave, in both modes) -- the
+# submit-ahead failure (runtime/control.cc) is not one: the cap cannot be
+# steered into a speculative step.  Its own binary, because the mode is read
+# once per process.  `local` as above.
+cc_test(
+    name = "retire_concurrent_test",
+    size = "small",
+    srcs = ["retire_concurrent_test.cc"],
+    tags = ["local"],
+    deps = [
+        "//runtime",
+        "@mlx",
+    ],
+)
+
+# The collector pool's lifecycle (runtime/host.cc THE ROUNDS), with a C hook
+# standing in for the loader's: a burst of concurrent rounds gets a thread
+# each, the threads beyond the kept two exit once idle and their slots are
+# reused, no slot keeps a stale "busy" that would turn collection off past
+# the bound, and each way a round ends (collected, declined, timed out, past
+# the bound, a collector's own thread) is told apart.  `local` as above.
+cc_test(
+    name = "gc_collector_test",
+    size = "small",
+    srcs = ["gc_collector_test.cc"],
+    tags = ["local"],
+    deps = [
+        "//runtime",
+        "@mlx",
+    ],
+)
+
+# Test-only: answers MLX's iogpu.rsrc_limit lookup, so a test meets Metal's
+# live-buffer cap at a tenth of it (the file's header says why: a process
+# past 65,536 live Metal resources leaves kernel memory behind until a
+# reboot).  buffer_layout_test re-executes itself under it.
+cc_binary(
+    name = "rsrc_limit_interpose.dylib",
+    testonly = True,
+    srcs = ["rsrc_limit_interpose.c"],
+    linkshared = True,
+)
+
 # Non-default buffer layouts at the PJRT C++ boundary jax never reaches:
 # BufferFromHostBuffer's device_layout, ToLiteral into a layout that is not
 # the buffer's, CopyRawToHost, the external reference, a device copy -- plus
 # what they keep resident (MLX active memory), the governor's refusal of a
 # relayout, an eval MLX cannot allocate for (RESOURCE_EXHAUSTED, not an
-# abort), and strided host views.
+# abort), and strided host views.  Its fill to Metal's live-buffer cap runs
+# at a lowered cap: the test re-executes itself under the interposer above
+# (METALJAX_TEST_INTERPOSER names it in the runfiles), and fails rather than
+# skip if the cap did not come down (METALJAX_TEST_BUFFER_CAP=real fills the
+# real one instead).
 # `local` for the same reasons as above (Metal device, MLX kernel cache).
 cc_test(
     name = "buffer_layout_test",
     size = "small",
     srcs = ["buffer_layout_test.cc"],
+    data = [":rsrc_limit_interpose.dylib"],
+    env = {"METALJAX_TEST_INTERPOSER": "$(rootpath :rsrc_limit_interpose.dylib)"},
     tags = ["local"],
     deps = [
         ":metal_buffer",

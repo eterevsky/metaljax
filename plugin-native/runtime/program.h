@@ -68,6 +68,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -415,6 +416,57 @@ extern Stats g_stats;
 
 bool is_resource_limit(const std::exception& e);
 
+// After an eval THREW -- Metal's buffer cap, a kernel MLX could not build --
+// what that eval had already encoded is still in this thread's OPEN command
+// buffer, and the arrays it encoded for are marked evaluated: some held by
+// the caller (they will be read), some dropped with the failed attempt,
+// their buffers back in MLX's cache while that command buffer will still
+// write them.  Freeing the cache before it is committed -- `mx::clear_cache`
+// in a recovery, or MLX's own malloc at the cap -- releases buffers it
+// references, and Metal then fails the WHOLE buffer at execution
+// (kIOGPUCommandBufferCallbackErrorInvalidResource): every array in it holds
+// whatever its fresh buffer held, and MLX's encoder drops that error at the
+// next new encoder, so a retry that then succeeded returned those values
+// silently (a while loop whose carries came back zero:
+// logs/jax0120/donfollow/r2/wloop*.log; before the gc hook such a retry
+// failed again, and the buffer's failure surfaced as the INTERNAL "Invalid
+// Resource" instead of RESOURCE_EXHAUSTED).  So every recovery from a failed
+// eval RETIRES it first (memory.cc): commit, wait, wait for the completion
+// handlers -- before it frees, collects or retries anything.  Returns false
+// if a command buffer failed anyway: what it computed is lost, and a rung
+// that would read those arrays again must not retry in place but escalate
+// (`throw_cap_poisoned`) to one that starts over from the program's inputs.
+// In every mode, METALJAX_CONCURRENT_EXECUTE=1 included: there the
+// submission lock serializes nothing and another thread may be encoding into
+// this stream -- the hazard that mode's every eval here carries already
+// (metal/metal_stream.h) -- while a failed eval left open poisons the next
+// one silently (memory.cc has the measurement).
+bool retire_failed_eval();
+// The same at a boundary that turns a failed eval into a status or carries on
+// with something else (a recognizer's next candidate, a pack wave's next
+// match, a kernel probe's fallback, a compile's literal tape): commit what the
+// throw left encoded before the next eval appends to that command buffer or
+// anything frees what it references, never throwing.  Whether it failed is
+// narrated, not returned: the callers read nothing the failed eval computed.
+// `where` names the caller in that narration.  `lock` takes the embedder's
+// submission lock for the commit (`g_submission_yield.hold`), for a caller
+// that may hold none -- a compile, whose own evals run without it (THE STREAM,
+// memory.cc) -- and holds no other plugin mutex a holder of that lock could
+// be waiting for; a kernel probe (gdn.cc, mla.cc, ops_elementwise.cc), which
+// holds its build mutex, commits under exactly the locks its eval ran under.
+// Where it can, a caller keeps what the failed eval encoded for alive across
+// the call (its operands and outputs declared outside the `try`, as the kernel
+// probes and the constant fold do), so that nothing another thread allocates
+// meanwhile -- a compile holds no submission lock -- can be one of those
+// buffers; a pack's unwind cannot (its arrays are gone with the frames), and
+// commits what then references nothing anyone reads.  noexcept:
+// one caller is a destructor during an unwind (metal_qmm.cc `~NoCache`).
+void retire_after_throw(const char* where, bool lock = false) noexcept;
+// The escalation: a resource-limit error (`is_resource_limit` matches it) the
+// in-place rungs rethrow (`is_cap_poisoned`) and `run_recovering` reruns.
+bool is_cap_poisoned(const std::exception& e);
+[[noreturn]] void throw_cap_poisoned(const char* where);
+
 // A host CALLBACK's failure (host_callback.cc): the embedder's handler raised,
 // and the message is `kHostCallbackFailed` followed by the embedder's text --
 // for jax, a whole Python traceback, source lines and chained causes
@@ -463,33 +515,162 @@ mx::metal::DispatchStats DispatchSnapshotSettled();
 
 // Breaking reference cycles before a buffer-limit retry is an embedder's
 // business, not the tape's: what pins the buffers mx::clear_cache cannot free
-// is dead Python objects in refcycles (CLAUDE.md item 19), and Python's cycle
-// collector barely triggers under array workloads. The nanobind adapter sets
-// this to gc.collect; in a process with no interpreter it stays empty and
-// `gc_collect` is a no-op, which is the correct behaviour there — there are no
-// cycles to break.
-extern std::function<void()> g_gc_hook;
-void gc_collect();                              // host.cc: runs the hook
+// is dead Python objects in refcycles (CLAUDE.md item 19) -- a config sweep's
+// dropped model managers, each holding its parameters' device arrays -- and
+// Python's cycle collector reaches them late: measured on CPython 3.14.4,
+// whose old generation is collected incrementally, a 2M-object heap left 331
+// such managers (~497k buffers) uncollected until Metal's cap refused the next
+// execute (logs/jax0120/donfollow/gc-*.log).  The loader installs a hook that
+// runs a full gc.collect (src/jax_plugins/metal/__init__.py, through the
+// plugin's `metaljax_native_set_gc_hook`, metal/metal_c_pjrt.cc) and clears it
+// at interpreter exit; with no hook -- a process with no interpreter, or a
+// loader that predates the setter -- `gc_collect` is a no-op, which is the
+// correct behaviour there: there are no cycles to break.  A plain function
+// pointer, atomic because the exit-time clear may race a round; its argument
+// is the requesting thread (`pthread_self`, which is what Python's
+// `threading.get_ident()` returns on this platform), so that a hook can tell
+// a request from inside that thread's own collection.  It returns nonzero
+// when a full collection begun after the call has finished -- its own or
+// another thread's -- and 0 when it returned without one: collection off,
+// a forked child whose collector state died with its parent's threads, the
+// asking thread's own collection running (which cannot end while that
+// thread waits), or its own wait run out.  A caller whose retry is expensive
+// tells those apart (`GcRound` below).
+using GcHook = int (*)(uint64_t requester);
+extern std::atomic<GcHook> g_gc_hook;
+// host.cc: have the hook run, and say whether a collection was asked for
+// (`gc_collect_round` below says how the round ended).  It
+// runs only at a COLLECTION POINT (`GcCollectPoints` below), with a hook
+// installed, and NEVER ON THE CALLING THREAD: one of the plugin's collector
+// threads calls the hook for this request (ctypes takes the GIL there) while
+// the caller waits for it with the submission lock yielded, for at most
+// METALJAX_GC_TIMEOUT_MS
+// (10 s; 0 turns the collection off), then goes on whether or not it
+// finished.  The caller holds its program's run lock, and the collection
+// runs arbitrary finalizers: one that blocked on a lock held by a thread
+// waiting for this run wedged both threads for good when it ran here
+// (host.cc has the lock analysis).
+//
+// Where that is -- inside an execute (metal_executable.cc `RunOnce`), and one
+// compile point:
+//   * Metal's live-buffer cap, at every rung that recovers from it -- the
+//     tape's ladder (program.cc `run_recovering`), the eager and loop flushes
+//     (runtime.cc `flush_eval`, `loop_eval`), a while body's and an msl
+//     plan's retries (control.cc, msl.cc), RunOnce's evaluation of the outputs
+//     and its dealias copies (`EvalRecovering`, `CopyApart`'s retry).  The
+//     failure CLAUDE.md item 19 is about, and where a collection is the one
+//     rung that can free what is pinned;
+//   * the memory governor's HARD line, when an execute reaches it (its entry
+//     admission, a hard flush, a loop sync point, the dealias copies' admit):
+//     at most once a second, stall included (memory.cc `reclaim_hard`) -- a
+//     run about to stall or be refused is where dead cycles' device memory is
+//     worth a collection's 15-80 ms;
+//   * a compile whose lowering met Metal's cap (metal_client.cc
+//     `CompileAndLoad`: one more lowering after the collection), which holds
+//     no plugin lock there -- the same inventory as an execute's.
+// Nowhere else.  Not the governor's soft line (memory.cc `reclaim`) nor the
+// ingest cadence (runtime.cc `ingest_account`): those are a step's and a
+// transfer's own paths, and a collection there cost 8% of a pressured decode
+// step and 10-25% of a 256 MB transfer loop
+// (logs/jax0120/donfollow/review1-semantics/squeeze.log,
+// review1-regression/ab-summary.txt).  And not outside those collection
+// points -- a transfer, a MetalBuffer relayout or copy, a pack wave (`Tape`,
+// and the fused lowering it runs) -- whose callers keep state of their own
+// under the submission lock (MetalBuffer's fields; the executable's
+// `fuse_mu_`, held across the pack wave), which a yield would hand to another
+// thread mid-change: two threads repacking one projection pack under a tight
+// budget deadlocked on exactly that
+// (logs/jax0120/donfollow/review1-semantics/dl-FIX.sample.txt).  A
+// collection point is a place `Program::run`'s design already yields the
+// lock -- a host callback's -- or, the compile, one that holds nothing to
+// yield, and nothing else.
+//
+// One collector thread per concurrent request: the pool grows with the
+// requests (host.cc, THE ROUNDS), so a request from inside the collection
+// other rounds are waiting out is answered at once however many wait.
+bool gc_collect();
+// The same round, saying how it ended: kNone -- no request was posted (not
+// a collection point, no hook, METALJAX_GC_TIMEOUT_MS=0, a collector's own
+// thread, or a round already past the bound); kTimedOut -- posted, and not
+// answered inside the bound (a finalizer blocked: whatever it was to free
+// is still pinned); kDeclined -- the hook returned 0 for it, having run no
+// collection (`GcHook`: above all, a finalizer of the asking thread's own
+// collection reached this point, and that collection frees nothing until
+// the asking thread lets it finish); kCollected -- the hook returned once a
+// full collection begun after the request had finished.  `gc_collect` is
+// `!= kNone`, which is what a recovery rung that clears and retries anyway
+// needs; a caller whose retry is expensive (a compile's second lowering)
+// waits for kCollected.
+enum class GcRound { kNone, kTimedOut, kDeclined, kCollected };
+GcRound gc_collect_round();
+const char* gc_round_name(GcRound round);
+
+// The collector pool's lifecycle, for its native test
+// (metal/gc_collector_test.cc) only: how long a collector thread beyond the
+// kept ones idles before it exits (30 s), and what the pool holds now --
+// threads running, of those idle, the slots ever made and the ones free,
+// and the slots whose thread is inside a call (`busy`).
+void gc_collector_set_idle_exit_for_test(std::chrono::milliseconds idle);
+struct GcCollectorState {
+  int threads = 0;
+  int idle = 0;
+  int slots = 0;
+  int free_slots = 0;
+  int busy = 0;
+};
+GcCollectorState gc_collector_state_for_test();
+
+// Whether `gc_collect` may run on this thread: off unless a scope turns it
+// on.  RunOnce turns it on for its entry admission and from the run onward
+// (not for the arguments, MetalBuffer state, or the tape, `fuse_mu_`); a host
+// callback turns it off for the user's handler, whose own calls into the
+// plugin decide for themselves.  Each scope restores what it found, so a
+// RunOnce nested in a callback composes.
+class GcCollectPoints {
+ public:
+  explicit GcCollectPoints(bool on);
+  ~GcCollectPoints();
+  void set(bool on);
+  GcCollectPoints(const GcCollectPoints&) = delete;
+  GcCollectPoints& operator=(const GcCollectPoints&) = delete;
+
+ private:
+  bool saved_;
+};
 
 // The embedder's SUBMISSION lock, given up for the stretches of a run that
 // wait on something other than MLX (the plugin's `SubmissionLock`,
 // metal/metal_stream.h, serializes every MLX evaluation in the process).
-// Two such waits exist, and holding the lock across either is a deadlock:
+// Four such waits yield it (host.cc's lock inventory, at `gc_collect`, is the
+// whole picture), and holding the lock across any of them is a deadlock or,
+// for the bounded one, a stall:
 //   * a host callback (host_callback.cc): the embedder's handler takes the
 //     GIL, and a thread that holds the GIL -- jaxlib converting a device
 //     array to numpy holds it across the PJRT call -- may be waiting on the
 //     submission lock (lock-order GIL -> submission vs submission -> GIL);
 //   * `Program::run` waiting for ANOTHER thread's run of the same program,
-//     which may be inside such a callback and need the lock back to finish.
+//     which may be inside such a callback and need the lock back to finish;
+//   * `gc_collect` (host.cc) waiting for the plugin's collector thread, whose
+//     finalizers release metal arrays and may execute programs, which take
+//     the lock (bounded by METALJAX_GC_TIMEOUT_MS);
+//   * `Tape` (metal_executable.cc) waiting on a busy `fuse_mu_`, whose holder
+//     may need the lock back -- in the shipped configuration it cannot be
+//     busy there (its holder holds the submission lock), and the yield keeps
+//     it so should anything inside ever yield.
 // `release` gives up every level the calling thread holds and returns how
 // many (0: it held none, or the lock is off); `reacquire` takes that many
-// back.  Installed once, before any program runs; unset in an embedder with
-// no such lock, where yielding is a no-op.  Nothing in a yielded stretch may
-// evaluate MLX on this thread except through an entry point that takes the
-// lock itself.
+// back.  `hold` / `unhold` take and give back ONE level (recursively: a
+// thread that holds the lock already just counts one more), for a runtime
+// path reached from outside any entry point that holds it
+// (`retire_after_throw`'s `lock`).  Installed once, before any program runs;
+// unset in an embedder with no such lock, where yielding is a no-op.  Nothing
+// in a yielded stretch may evaluate MLX on this thread except through an
+// entry point that takes the lock itself.
 struct SubmissionYieldHooks {
   int (*release)() = nullptr;
   void (*reacquire)(int) = nullptr;
+  void (*hold)() = nullptr;
+  void (*unhold)() = nullptr;
 };
 extern SubmissionYieldHooks g_submission_yield;
 
@@ -1305,9 +1486,11 @@ class Program {
   // threads). One lock per program serializes those and nothing else;
   // distinct executables still run concurrently. An embedder that holds an
   // interpreter lock must drop it before calling `run`, never after: a
-  // waiter here holding the GIL would deadlock against the holder's recovery
-  // paths, which reacquire it through `g_gc_hook`. bindings.cc does exactly
-  // that.
+  // waiter here holding the GIL would deadlock against the holder's host
+  // callbacks, which take it (the trampoline) while this lock is held -- and
+  // would stall the holder's recovery collections, which need it on the
+  // collector thread while the holder waits (`gc_collect`, bounded).  jaxlib
+  // does: its execute releases the GIL around the PJRT call.
   //
   // A waiter gives up the embedder's submission lock while it waits
   // (`SubmissionYield`): the holder may be inside a host callback, which runs

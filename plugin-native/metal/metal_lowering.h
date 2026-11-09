@@ -28,6 +28,7 @@ Licensed under the Apache License, Version 2.0.
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/status/statusor.h"
@@ -97,11 +98,21 @@ struct LoweredProgram {
   std::shared_ptr<Program> program;
   std::vector<ValueSpec> parameters;
   std::vector<ValueSpec> results;
-  // P13: the parameters the caller DONATES -- `tf.aliasing_output` (an input
-  // XLA may write its output into) and `jax.buffer_donor` (one it may reuse
-  // for anything).  XLA's contract is that the caller may not touch such a
-  // buffer again, and jax relies on it: the executable deletes them.
+  // P13: the parameters an execute CONSUMES, sorted -- XLA's "parameters that
+  // may be donated": every `tf.aliasing_output` argument, and the
+  // `jax.buffer_donor` arguments XLA:CPU's alias pass pairs with an output of
+  // the same byte size (metal_lowering.cc `DecideDonations`).  XLA's contract
+  // is that the caller may not touch such a buffer again, and jax relies on
+  // it: the executable deletes them.  A declared donor NOT in this list is a
+  // live argument, as on XLA:CPU: kept, readable, donatable again.
   std::vector<int> donated_parameters;
+  // How many arguments the module declared donated, consumed or not
+  // (diagnostics).
+  int64_t declared_donors = 0;
+  // ...and which output each consumed `jax.buffer_donor` was paired with,
+  // (parameter, output) sorted: the input/output aliases XLA:CPU's compiled
+  // module gains, which `GetHloModules` writes into the HLO it hands back.
+  std::vector<std::pair<int, int>> donor_aliases;
   // Diagnostics: how many tape entries the program holds, and how many of
   // its outputs are copied out of the environment because they may alias an
   // argument or a constant the Program owns (XLA's no-alias contract).
@@ -171,6 +182,10 @@ struct LoweredProgram {
 };
 
 absl::StatusOr<LoweredProgram> LowerModule(mlir::ModuleOp module);
+// How many times `LowerModule` has been entered on the calling thread: a
+// compile reads it before and after to say how many lowerings it took
+// (metal_client.cc, the buffer-cap retry's narration).
+int64_t LoweringsOnThisThread();
 
 // The same module lowered again with the recognizers ON, against the concrete
 // arguments of an execute (P17).  Packing needs real buffers, so this runs at
