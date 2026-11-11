@@ -35,7 +35,12 @@ executes on the Metal device through plain `jax.numpy`.
   graphs and what to emit as generated MSL kernels, and replays it.
 - **Dtypes:** Metal/MLX have no float64. f32/f16/bf16/int/bool only;
   `jax_enable_x64` stays off. f64 in programs is an expected failure, not a
-  target.
+  target. Native plugin: ANY program that mentions f64/c128 declines at
+  compile (`element type f64`), including `jnp.array(..., float64)` and an
+  identity jit; only `device_put` buffers cross (stored f32, reported f64).
+  `METALJAX_F64=downcast` was Stage 1 only -- nothing native reads it.
+  Oleg, 2026-11-11: "For f64 let's continue to raise. It's better than
+  silently downcast."
 
 ## Ground rules
 - **Owned MLX build** (Oleg, 2026-08-17): metaljax vendors its own MLX,

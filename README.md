@@ -258,10 +258,12 @@ individually examined and classified with evidence
 
 **Intentional (platform constraints, will not change):**
 
-- **No float64.** Metal GPUs have no f64 ALUs. f64 values may pass
-  *through* the device (stored as f32), but f64 *compute* fails at
-  compile time naming the op; `METALJAX_F64=downcast` opts into f32
-  emulation. Keep `jax_enable_x64` off. Same policy for complex128.
+- **No float64.** Metal GPUs have no f64 ALUs. A program that mentions
+  an f64 value fails at compile time (`UNIMPLEMENTED: metaljax-native:
+  element type f64`) rather than run silently in f32. That includes
+  creating an f64 array with `jnp.array` and passing one through a
+  jitted function unchanged; there is no downcast switch. Keep
+  `jax_enable_x64` off. Same policy for complex128.
 - **One physical device.** `pmap`/`shard_map`/collectives **work on a
   single device** (replica groups of size 1); actual multi-device
   sharding has no hardware to run on.
@@ -384,7 +386,6 @@ category in [`notes/env-flags.md`](notes/env-flags.md).
 | `JAX_PLATFORMS` | *(unset)* | Set to `metal,cpu` (or `metal`) to select the backend; unset keeps CPU default. Host callbacks need `cpu` listed. |
 | `METALJAX_PLUGIN_PATH` | *(auto)* | Override the path to `libmetal_pjrt_native.dylib` — how a measurement pins one specific build. |
 | `METALJAX_MATMUL_PRECISION` | `high` | Which MLX kernels the M5's GEMM / attention / quantized matmul may use. `high`: f32 stays off the neural accelerators (exact, ~1e-6 vs f64) while bf16/f16 and quantized matmuls use them. `highest`: the pre-accelerator arch pin, no accelerator kernels for any dtype. `default`: MLX's own default (accelerator f32, ~8e-4). |
-| `METALJAX_F64` | `error` | Metal has no float64. Default: f64 values pass **through** the device (stored as f32, bit-identical to CPU), but any op that **computes** in f64 fails at compile time naming the op. `downcast`: emulate all f64 in f32 (one warning) — the opt-in for e.g. optax AdamW's `beta**step` under `jax_enable_x64`. |
 | `METALJAX_MEM_GOVERNOR` | `1` | The memory governor: under host-memory pressure the plugin paces ingest, sweeps the page cache and trims its buffer pool rather than letting the machine wire itself to death, and raises a clean `RESOURCE_EXHAUSTED` if that is not enough. `0` disables it. |
 | `METALJAX_MEM_BUDGET_MB` | ¾ of RAM | The governor's hard line on **this process's** footprint; past it a transfer or a program is refused. |
 | `METALJAX_MEM_SYS_MB` | ¾ of RAM | The governor's hard line on the **machine's** unreclaimable memory (wired + anonymous + compressor). Big checkpoint restores may need this raised (see *Known limitations*). |
@@ -559,8 +560,8 @@ matches CPU exactly on all 11 NaN-carrying outputs.
 ## Known limitations
 
 Three platform constraints are permanent (detailed under *Coverage and
-known gaps* above): no float64 or complex128 **compute** (pass-through
-is fine; `METALJAX_F64=downcast` emulates in f32), one physical device
+known gaps* above): no float64 or complex128 (programs that use them
+fail at compile time), one physical device
 (single-device `pmap`/`shard_map`/collectives work; real multi-device
 sharding has no hardware), and denormals flushing to zero on the GPU.
 
