@@ -40,13 +40,17 @@
 #include "host_lapack.h"
 
 #include <Accelerate/Accelerate.h>
+#include <dispatch/dispatch.h>
+#include <mlx/allocator.h>   // results are written into MLX-owned buffers
 
 #include <algorithm>
 #include <cmath>
 #include <complex>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -83,17 +87,30 @@ inline C Conj(const C& x) { return std::conj(x); }
 inline float Abs(float x) { return std::fabs(x); }
 inline float Abs(const C& x) { return std::abs(x); }
 
-// row-major (m x n) -> column-major, and back.
+// row-major (m x n) -> column-major, and back.  Tiled: a naive sweep writes
+// (or reads) one of the two sides with a stride of a whole matrix row, which
+// at n = 1000+ costs a cache miss per element; 32 x 32 tiles keep both sides
+// in L1.  Same values in the same places, so nothing downstream can tell.
+constexpr int64_t kTile = 32;
+
 template <class T>
 void ToCol(const T* row, T* col, int64_t m, int64_t n) {
-  for (int64_t i = 0; i < m; i++)
-    for (int64_t j = 0; j < n; j++) col[i + j * m] = row[i * n + j];
+  for (int64_t i0 = 0; i0 < m; i0 += kTile)
+    for (int64_t j0 = 0; j0 < n; j0 += kTile) {
+      const int64_t i1 = std::min(m, i0 + kTile), j1 = std::min(n, j0 + kTile);
+      for (int64_t j = j0; j < j1; j++)
+        for (int64_t i = i0; i < i1; i++) col[i + j * m] = row[i * n + j];
+    }
 }
 
 template <class T>
 void ToRow(const T* col, T* row, int64_t m, int64_t n) {
-  for (int64_t i = 0; i < m; i++)
-    for (int64_t j = 0; j < n; j++) row[i * n + j] = col[i + j * m];
+  for (int64_t i0 = 0; i0 < m; i0 += kTile)
+    for (int64_t j0 = 0; j0 < n; j0 += kTile) {
+      const int64_t i1 = std::min(m, i0 + kTile), j1 = std::min(n, j0 + kTile);
+      for (int64_t i = i0; i < i1; i++)
+        for (int64_t j = j0; j < j1; j++) row[i * n + j] = col[i + j * m];
+    }
 }
 
 // --------------------------------------------------------------------------
@@ -321,20 +338,46 @@ void Trsm(CBLAS_UPLO uplo, CBLAS_DIAG diag, Int n, Int nrhs, const C* a,
               a, n, b, nrhs);
 }
 
+// The general form, for the solve that runs straight on the operand and the
+// result buffer: every flag stablehlo.triangular_solve carries maps onto one
+// of CBLAS's, row-major included.
+void TrsmFull(CBLAS_SIDE side, CBLAS_UPLO uplo, CBLAS_TRANSPOSE trans,
+              CBLAS_DIAG diag, Int m, Int n, const float* a, Int lda,
+              float* b) {
+  cblas_strsm(CblasRowMajor, side, uplo, trans, diag, m, n, 1.0f, a, lda, b,
+              n);
+}
+void TrsmFull(CBLAS_SIDE side, CBLAS_UPLO uplo, CBLAS_TRANSPOSE trans,
+              CBLAS_DIAG diag, Int m, Int n, const C* a, Int lda, C* b) {
+  const C one(1.0f, 0.0f);
+  cblas_ctrsm(CblasRowMajor, side, uplo, trans, diag, m, n, &one, a, lda, b,
+              n);
+}
+
 // --------------------------------------------------------------------------
 // host buffers
 // --------------------------------------------------------------------------
 
-// One operand, settled and copied to the host in the COMPUTE type.
+// One operand, settled and READ IN PLACE in the compute type.
 // `_np_in`: halves compute in f32, so the only two compute types are f32 and
 // complex64 and every operand of one call shares one of them.
+//
+// Unified memory: an evaluated, row-contiguous MLX array of the compute type
+// IS a host buffer, so the handler reads it where it lies -- no Contiguous op
+// (which costs a scheduler round trip even when it moves nothing) and no
+// staging copy.  Only an operand that needs a conversion (a half to f32) or
+// is not row-contiguous (a broadcast, a strided view) is materialized first.
+// `keep` holds the array, and so the storage `base` points into, for as long
+// as the handler runs; nothing writes through `base` (every handler copies
+// what it factorizes into its own workspace or into a result first).
 template <class T>
 struct Operand {
-  std::vector<T> data;
+  mx::array keep = mx::array(0.0f);
+  const T* base = nullptr;
   std::vector<int64_t> shape;
   int64_t per_item = 0;
   int64_t per() const { return per_item; }   // elements per batch item
-  const T* at(int64_t b) const { return data.data() + b * per_item; }
+  const T* at(int64_t b) const { return base + b * per_item; }
   int64_t dim(int64_t i) const {
     const int64_t r = static_cast<int64_t>(shape.size());
     return i < 0 ? shape[static_cast<size_t>(r + i)]
@@ -345,80 +388,95 @@ struct Operand {
 template <class T>
 Operand<T> Read(const mx::array& x, mx::Dtype compute, int64_t batch) {
   Operand<T> out;
-  mx::array c = mx::contiguous(mx::astype(x, compute));
+  mx::array c = x.dtype() == compute ? x : mx::astype(x, compute);
   c.eval();
-  out.data.resize(static_cast<size_t>(c.size()));
-  if (c.size() > 0)
-    std::memcpy(out.data.data(), c.data<T>(), out.data.size() * sizeof(T));
+  if (c.size() > 0 && !c.flags().row_contiguous) {
+    c = mx::contiguous(c);
+    c.eval();
+  }
+  out.keep = c;
+  if (c.size() > 0) out.base = out.keep.template data<T>();
   for (auto d : c.shape()) out.shape.push_back(static_cast<int64_t>(d));
   out.per_item = batch > 0 ? static_cast<int64_t>(c.size()) / batch : 0;
   return out;
 }
 
-// One declared result, accumulated on the host.  The buffer's element type is
-// the compute type of the DECLARED dtype -- f32 for f32/f16/bf16, complex64
-// for complex, int32 for the integer results LU's pivots are -- and `Finish`
-// casts it back, which is `_batch_apply`'s trailing `.astype(spec[1])`.
+// One declared result, written on the host straight into the storage of the
+// array it becomes.  The buffer's element type is the compute type of the
+// DECLARED dtype -- f32 for f32/f16/bf16, complex64 for complex, int32 for
+// the integer results LU's pivots are -- and `Finish` casts it back, which is
+// `_batch_apply`'s trailing `.astype(spec[1])` (a no-op unless halved).
+//
+// The block comes from MLX's own allocator, as a CPU op's output does: on
+// unified memory a Metal buffer is host memory, so the handler writes the
+// result where the device will read it, with no staging block and no copy
+// on the way out.  It starts zeroed (a recycled buffer holds anything): an
+// integer result nobody writes, an FFI `info`, must read 0.
 class Out {
  public:
   Out(const HostSpec& spec, int64_t batch) : spec_(spec) {
     total_ = Numel(spec.shape);
     per_ = batch > 0 ? total_ / batch : 0;
-    if (is_complex(spec.dtype)) {
-      c_.assign(static_cast<size_t>(total_), C(0.0f, 0.0f));
-    } else if (is_float(spec.dtype)) {
-      f_.assign(static_cast<size_t>(total_), 0.0f);
-    } else {
-      i_.assign(static_cast<size_t>(total_), 0);
+    src_ = is_complex(spec.dtype) ? mx::complex64
+                                  : (is_float(spec.dtype) ? mx::float32
+                                                          : mx::int32);
+    if (total_ > 0) {
+      const size_t nbytes = static_cast<size_t>(total_) * src_.size();
+      mx::allocator::Buffer buf = mx::allocator::malloc(nbytes);
+      if (buf.ptr() == nullptr)
+        throw std::runtime_error(
+            "metaljax: host linalg could not allocate a result");
+      mx::Shape shp;
+      for (int64_t d : spec_.shape)
+        shp.push_back(static_cast<mx::ShapeElem>(d));
+      arr_ = mx::array(buf, std::move(shp), src_);
+      // Resolved ONCE: `data<T>()` asks the Metal buffer for its contents
+      // (an Objective-C message) on every call, which the batch loops below
+      // would otherwise pay per item -- measured 2x on 65536 4x4 choleskys.
+      ptr_ = arr_.data<char>();
+      std::memset(ptr_, 0, nbytes);
     }
   }
 
-  float* f(int64_t b) { return f_.data() + b * per_; }
-  C* c(int64_t b) { return c_.data() + b * per_; }
-  int32_t* i(int64_t b) { return i_.data() + b * per_; }
+  float* f(int64_t b) { return reinterpret_cast<float*>(ptr_) + b * per_; }
+  C* c(int64_t b) { return reinterpret_cast<C*>(ptr_) + b * per_; }
+  int32_t* i(int64_t b) {
+    return reinterpret_cast<int32_t*>(ptr_) + b * per_;
+  }
   int64_t per() const { return per_; }
 
   // Fill one batch item with a quiet NaN (an integer result stays at zero):
   // what `_metal_eigh`/`_metal_svd` do for a non-finite operand and
   // `_cholesky` for a factorization that fails.
   void PoisonItem(int64_t b) {
+    if (per_ == 0) return;
     const float nan = std::numeric_limits<float>::quiet_NaN();
-    for (int64_t k = 0; k < per_; k++) {
-      if (!f_.empty()) f_[b * per_ + k] = nan;
-      if (!c_.empty()) c_[b * per_ + k] = C(nan, nan);
+    if (src_ == mx::complex64) {
+      std::fill(c(b), c(b) + per_, C(nan, nan));
+    } else if (src_ == mx::float32) {
+      std::fill(f(b), f(b) + per_, nan);
     }
   }
 
-  // The staging block becomes the array's own storage -- one allocation, one
-  // copy, freed by MLX when the array dies, which is the ingest path's
-  // arrangement (metal_client.cc `BufferFromHostBuffer`).  Zero-size never
-  // touches a pointer: MLX 0.32 hands out null-backed empty buffers.
+  // Zero-size never touches a pointer: MLX 0.32 hands out null-backed empty
+  // buffers.
   mx::array Finish() const {
-    mx::Shape shp;
-    for (int64_t d : spec_.shape) shp.push_back(static_cast<mx::ShapeElem>(d));
-    if (total_ == 0) return mx::zeros(shp, spec_.dtype);
-    const mx::Dtype src =
-        !c_.empty() ? mx::complex64 : (!f_.empty() ? mx::float32 : mx::int32);
-    const void* from = !c_.empty() ? static_cast<const void*>(c_.data())
-                                   : (!f_.empty()
-                                          ? static_cast<const void*>(f_.data())
-                                          : static_cast<const void*>(i_.data()));
-    const size_t nbytes = static_cast<size_t>(total_) * src.size();
-    void* stage = std::malloc(nbytes);
-    if (stage == nullptr)
-      throw std::runtime_error("metaljax: host linalg could not stage a result");
-    std::memcpy(stage, from, nbytes);
-    return mx::astype(
-        mx::array(stage, shp, src, [](void* p) { std::free(p); }), spec_.dtype);
+    if (total_ == 0) {
+      mx::Shape shp;
+      for (int64_t d : spec_.shape)
+        shp.push_back(static_cast<mx::ShapeElem>(d));
+      return mx::zeros(shp, spec_.dtype);
+    }
+    return mx::astype(arr_, spec_.dtype);
   }
 
  private:
   HostSpec spec_;
   int64_t total_ = 0;
   int64_t per_ = 0;
-  std::vector<float> f_;
-  std::vector<C> c_;
-  std::vector<int32_t> i_;
+  mx::Dtype src_ = mx::float32;
+  mx::array arr_ = mx::array(0.0f);
+  char* ptr_ = nullptr;
 };
 
 std::vector<Out> MakeOuts(const HostLinalgCall& call, int64_t batch) {
@@ -464,6 +522,155 @@ T* ItemOf(Out& o, int64_t b) {
 }
 
 // --------------------------------------------------------------------------
+// the batch loop
+// --------------------------------------------------------------------------
+//
+// LAPACK is a one-matrix library and XLA:CPU loops a batch on one thread.  A
+// batch of SMALL matrices is where that loses to a device: 65536 4x4 LUs are
+// 65536 short calls, ~0.1 us each, and jax's generic device loop factorized
+// them all at once (lu 2.8x faster than the serial host loop).  So the loop
+// is split into chunks that GCD runs on every core.  Measured at every order
+// up to n = 1000 (batch 16: 4.0-4.6x over the serial loop; Accelerate's
+// getrf/potrf hardly thread inside one call), so the rule is work, not size:
+// any batch of two or more items with at least 2^16 flops-ish (batch * n^3)
+// between them (`ForBatch`); the triangular solve has its own rule, which
+// counts the right-hand sides (`TrsmParallel`).  Chunks are capped so that
+// the workspaces of the chunks that run at once stay under kWorkspaceBudget
+// (a 4000x4000 f32 item is 64 MB of column-major copy).  Items are independent and write disjoint
+// result items, and each chunk has its own workspace; nothing in a chunk
+// touches MLX, the embedder or a lock.  A throw inside a chunk is carried
+// out and rethrown here, never across GCD.  The numbers are in
+// notes/host-lu-2026-11.md; METALJAX_HOST_LINALG_PARALLEL=0 keeps every loop
+// serial (the A/B switch).
+//
+// Each chunk runs Accelerate SINGLE-THREADED (BLASSetThreading is a per-
+// thread setting, restored on the way out): the chunks already are the
+// parallelism, and Accelerate's own threads on top of them oversubscribe
+// the cores.  That was 4-10x SLOWER than BEFORE's serial loop on batched
+// triangular solves with wide right-hand sides (1024 x 4x4 with 512 rhs:
+// cblas_strsm threads over the columns of B; serial 1.8 ms, chunked 23.9,
+// chunked single-threaded 0.31 -- round2/micro/trsm_par2.txt), while getrf
+// and potrf measured the same either way (round2/micro/getrf_par.txt).
+constexpr int64_t kWorkspaceBudget = int64_t{256} << 20;
+constexpr int64_t kMaxChunks = 64;
+
+bool ParallelEnabled() {
+  static const bool on = [] {
+    const char* v = std::getenv("METALJAX_HOST_LINALG_PARALLEL");
+    return v == nullptr || std::string(v) != "0";
+  }();
+  return on;
+}
+
+// Accelerate single-threaded on THIS thread for the guard's lifetime
+// (macOS 15+; older systems keep Accelerate's default).
+class SingleThreadedBlas {
+ public:
+  SingleThreadedBlas() {
+    if (__builtin_available(macOS 15.0, *)) {
+      old_ = static_cast<int>(BLASGetThreading());
+      set_ = BLASSetThreading(BLAS_THREADING_SINGLE_THREADED) == 0;
+    }
+  }
+  ~SingleThreadedBlas() {
+    if (__builtin_available(macOS 15.0, *)) {
+      if (set_) BLASSetThreading(static_cast<BLAS_THREADING>(old_));
+    }
+  }
+  SingleThreadedBlas(const SingleThreadedBlas&) = delete;
+  SingleThreadedBlas& operator=(const SingleThreadedBlas&) = delete;
+
+ private:
+  int old_ = 0;
+  bool set_ = false;
+};
+
+// body(lo, hi) runs items [lo, hi); `want_parallel` is the caller's work
+// rule, `item_bytes` the workspace one chunk allocates.  Whenever the batch
+// has two or more items that are not workspace-bound, Accelerate runs
+// single-threaded on the serial path too: for a batch of small items its
+// internal threading only costs (cblas_strsm on 1024 4x4 items with 512
+// rhs: 1.9 ms default, 0.31 single-threaded; round2/micro/trsm_grid.txt has
+// single <= default in every cell), and a workspace-bound item (> 128 MB)
+// keeps Accelerate's own threading.  METALJAX_HOST_LINALG_PARALLEL=0 is the
+// round-0 serial loop: no chunks, Accelerate's default threading.
+template <class F>
+void RunChunks(int64_t batch, bool want_parallel, int64_t item_bytes,
+               F&& body) {
+  const int64_t chunks =
+      std::min({batch, kMaxChunks,
+                std::max<int64_t>(1, kWorkspaceBudget /
+                                         std::max<int64_t>(item_bytes, 1))});
+  const bool parallel = ParallelEnabled() && want_parallel && chunks >= 2;
+  if (!parallel) {
+    if (ParallelEnabled() && batch >= 2 && chunks >= 2) {
+      SingleThreadedBlas single;
+      body(int64_t{0}, batch);
+    } else {
+      body(int64_t{0}, batch);
+    }
+    return;
+  }
+  struct Ctx {
+    F* body;
+    int64_t batch;
+    int64_t chunks;
+    std::mutex mu;
+    std::exception_ptr err;
+  };
+  Ctx ctx{&body, batch, chunks, {}, nullptr};
+  dispatch_apply_f(
+      static_cast<size_t>(ctx.chunks), DISPATCH_APPLY_AUTO, &ctx,
+      [](void* p, size_t c) {
+        auto* x = static_cast<Ctx*>(p);
+        const int64_t i = static_cast<int64_t>(c);
+        const int64_t lo = x->batch * i / x->chunks;
+        const int64_t hi = x->batch * (i + 1) / x->chunks;
+        SingleThreadedBlas single;
+        try {
+          (*x->body)(lo, hi);
+        } catch (...) {
+          std::lock_guard<std::mutex> l(x->mu);
+          if (!x->err) x->err = std::current_exception();
+        }
+      });
+  if (ctx.err) std::rethrow_exception(ctx.err);
+}
+
+// The rule for the factorizations (getrf, potrf): any batch of two or more
+// items with at least 2^16 flops-ish (batch * n^3) between them.  In double:
+// batch * n^3 overflows int64 for a reachable wide operand (lu of a
+// (2, 1, 2000000) f32 matrix is 16 MB), which would read as "small".
+template <class F>
+void ForBatch(int64_t batch, int64_t n, int64_t item_bytes, F&& body) {
+  const double e = static_cast<double>(std::max<int64_t>(n, 4));
+  RunChunks(batch, static_cast<double>(batch) * e * e * e >= 65536.0,
+            item_bytes, std::forward<F>(body));
+}
+
+// The rule for batched triangular solves.  cblas_strsm has two regimes.  A
+// narrow B (nrhs < 128) runs a path whose concurrent calls scale, so the
+// batch goes parallel once it holds ~2^20 flops counting ~256 per call
+// (n^2 * nrhs + 256 per item).  A wide B takes a path whose concurrent calls
+// SERIALIZE for ~1.5 us each (in the C++ grid, 4096 chunked calls floor at
+// 6.1 ms and 65536 at 97 ms whatever the work; round2/micro/trsm_grid.txt),
+// so only items worth well over that (n^2 * nrhs >= 2^17) on a batch of
+// >= 2^24 flops go parallel.  Round 1's rule (batch * n^3) ignored nrhs:
+// 1024 4x4 solves with 512 rhs ran 8.7x slower than BEFORE.  A first round-2
+// cut also sent n * nrhs >= 1024 serial (the grid's 64x64-with-16-rhs cell
+// lost 1.2-1.5x chunked), but in the plugin that cost 16384 32x32 solves
+// with 32 rhs 2.8x and 4 2000x2000 solves 3.1x against round 1
+// (round2/cost/table-fix6.txt), so the narrow rule is nrhs alone.
+bool TrsmParallel(int64_t batch, int64_t n, int64_t nrhs) {
+  if (batch < 2) return false;
+  const double per = static_cast<double>(n) * static_cast<double>(n) *
+                     static_cast<double>(nrhs);
+  const double b = static_cast<double>(batch);
+  if (nrhs < 128) return b * (per + 256.0) >= 1048576.0;
+  return per >= 131072.0 && b * per >= 16777216.0;
+}
+
+// --------------------------------------------------------------------------
 // the handlers
 // --------------------------------------------------------------------------
 
@@ -488,28 +695,34 @@ bool AllFinite<C>(const C* p, int64_t n) {
 // other one untouched, so it is zeroed here -- numpy's cholesky does the same,
 // and XLA's result is triangular.  A factorization that fails is all NaN
 // (`np.linalg.LinAlgError` in the Python handler).
+//
+// The transposes stay although the row-major buffer read as column-major is
+// already a usable operand (A^T = conj(A) for the Hermitian matrix potrf
+// assumes, with the other `uplo`): Accelerate's potrf("U") measured 3-6x
+// slower than "L" below n = 32 (logs/jax0120/lu/micro/potrf.txt), more than
+// the two tiled transposes cost.
 template <class T>
 void RunCholesky(const HostLinalgCall& call, const Operand<T>& a,
                  int64_t batch, std::vector<Out>& outs) {
   const int64_t n = a.dim(-1);
   const Int ln = Fit(n, "cholesky n");
-  std::vector<T> col(static_cast<size_t>(n * n));
-  std::vector<T> row(static_cast<size_t>(n * n));
-  for (int64_t b = 0; b < batch; b++) {
-    ToCol(a.at(b), col.data(), n, n);
-    Int info = 0;
-    if (n > 0) Potrf(call.lower ? "L" : "U", ln, col.data(), &info);
-    if (info != 0) {
-      outs[0].PoisonItem(b);
-      continue;
+  const int64_t ws = n * n * static_cast<int64_t>(sizeof(T));
+  ForBatch(batch, n, ws, [&](int64_t lo, int64_t hi) {
+    std::vector<T> col(static_cast<size_t>(std::max<int64_t>(n * n, 1)));
+    for (int64_t b = lo; b < hi; b++) {
+      ToCol(a.at(b), col.data(), n, n);
+      Int info = 0;
+      if (n > 0) Potrf(call.lower ? "L" : "U", ln, col.data(), &info);
+      if (info != 0) {
+        outs[0].PoisonItem(b);
+        continue;
+      }
+      for (int64_t i = 0; i < n; i++)
+        for (int64_t j = 0; j < n; j++)
+          if (call.lower ? (j > i) : (j < i)) col[i + j * n] = T(0);
+      ToRow(col.data(), ItemOf<T>(outs[0], b), n, n);
     }
-    for (int64_t i = 0; i < n; i++)
-      for (int64_t j = 0; j < n; j++)
-        if (call.lower ? (j > i) : (j < i)) col[i + j * n] = T(0);
-    ToRow(col.data(), row.data(), n, n);
-    std::memcpy(ItemOf<T>(outs[0], b), row.data(),
-                static_cast<size_t>(n * n) * sizeof(T));
-  }
+  });
 }
 
 // @Qr / lapack_?geqrf_ffi: geqrf, whose results are the packed factorization
@@ -759,44 +972,96 @@ void RunEig(const HostLinalgCall& call, const Operand<T>& a, int64_t batch,
 // metaljax_lu -- getrf, plus the permutation jax derives from its pivots.
 // LAPACK's ipiv is ONE-based; jax (like scipy's wrapper, which the Python
 // handler used) wants it zero-based, and the permutation is the swap sweep.
+//
+// Since 0.12.0 this is jnp.linalg.solve/inv/det/slogdet's factorization for
+// EVERY shape (the loader no longer lowers static shapes to jax's generic
+// device loop), so the batch loop is the hot path: one column-major
+// workspace, factorized in place, transposed straight into the result.
 template <class T>
 void RunLu(const Operand<T>& a, int64_t batch, std::vector<Out>& outs) {
   const int64_t m = a.dim(-2), n = a.dim(-1), k = std::min(m, n);
   const Int lm = Fit(m, "lu m"), ln = Fit(n, "lu n");
-  std::vector<T> col(static_cast<size_t>(std::max<int64_t>(m * n, 1)));
-  std::vector<T> row(static_cast<size_t>(std::max<int64_t>(m * n, 1)));
-  std::vector<Int> ipiv(static_cast<size_t>(std::max<int64_t>(k, 1)), 0);
-  for (int64_t b = 0; b < batch; b++) {
-    Int info = 0;
-    if (k == 0) {
-      std::memcpy(ItemOf<T>(outs[0], b), a.at(b),
-                  static_cast<size_t>(a.per()) * sizeof(T));
-    } else {
-      ToCol(a.at(b), col.data(), m, n);
-      Getrf(lm, ln, col.data(), ipiv.data(), &info);
-      // info > 0 is a singular factor, which is still a valid factorization
-      // (XLA returns it too); only info < 0 -- an illegal argument -- poisons
-      // the result.
-      if (info < 0) {
-        outs[0].PoisonItem(b);
-      } else {
-        ToRow(col.data(), row.data(), m, n);
-        std::memcpy(ItemOf<T>(outs[0], b), row.data(),
-                    static_cast<size_t>(m * n) * sizeof(T));
-      }
-    }
-    if (outs.size() > 1)
-      for (int64_t i = 0; i < k; i++)
-        outs[1].i(b)[i] = static_cast<int32_t>(ipiv[i] - 1);
-    if (outs.size() > 2) {
-      int32_t* perm = outs[2].i(b);
-      for (int64_t i = 0; i < m; i++) perm[i] = static_cast<int32_t>(i);
-      for (int64_t i = 0; i < k; i++) {
-        const int64_t j = static_cast<int64_t>(ipiv[i]) - 1;
-        if (j >= 0 && j < m) std::swap(perm[i], perm[j]);
-      }
-    }
+  const int64_t ws = m * n * static_cast<int64_t>(sizeof(T));
+  if (m == 1 && n == 1) {
+    // A scalar's getrf is the identity -- factor a, pivot 0, permutation 0
+    // (LAPACK's i?amax of one element is 1, and a zero pivot is info > 0,
+    // still returned) -- so a batch of them is a copy.  Per-item getrf calls
+    // made a 1M batch of 1x1 LUs 3.3x slower than the device loop it
+    // replaced (review2-regression, lu1b1048576 1.30 -> 4.24 ms).  The
+    // results start zeroed, so pivots and permutation need no writes.
+    if (batch > 0)
+      std::memcpy(ItemOf<T>(outs[0], 0), a.at(0),
+                  static_cast<size_t>(batch) * sizeof(T));
+    return;
   }
+  ForBatch(batch, std::max(m, n), ws, [&](int64_t lo, int64_t hi) {
+    std::vector<T> col(static_cast<size_t>(std::max<int64_t>(m * n, 1)));
+    std::vector<Int> ipiv(static_cast<size_t>(std::max<int64_t>(k, 1)), 0);
+    for (int64_t b = lo; b < hi; b++) {
+      Int info = 0;
+      if (k == 0) {
+        if (a.per() > 0)
+          std::memcpy(ItemOf<T>(outs[0], b), a.at(b),
+                      static_cast<size_t>(a.per()) * sizeof(T));
+      } else {
+        ToCol(a.at(b), col.data(), m, n);
+        Getrf(lm, ln, col.data(), ipiv.data(), &info);
+        // info > 0 is a singular factor, which is still a valid
+        // factorization (XLA returns it too); only info < 0 -- an illegal
+        // argument -- poisons the result.
+        if (info < 0) {
+          outs[0].PoisonItem(b);
+        } else {
+          ToRow(col.data(), ItemOf<T>(outs[0], b), m, n);
+        }
+      }
+      if (outs.size() > 1) {
+        int32_t* piv = outs[1].i(b);
+        for (int64_t i = 0; i < k; i++)
+          piv[i] = static_cast<int32_t>(ipiv[i] - 1);
+      }
+      if (outs.size() > 2) {
+        int32_t* perm = outs[2].i(b);
+        for (int64_t i = 0; i < m; i++) perm[i] = static_cast<int32_t>(i);
+        for (int64_t i = 0; i < k; i++) {
+          const int64_t j = static_cast<int64_t>(ipiv[i]) - 1;
+          if (j >= 0 && j < m) std::swap(perm[i], perm[j]);
+        }
+      }
+    }
+  });
+}
+
+// metaljax_lu_pivots_to_permutation -- lax.linalg.lu_pivots_to_permutation,
+// which jax.scipy.linalg.lu_solve calls on lu_factor's pivots.  jax's generic
+// rule (every non-GPU platform, XLA:CPU included) is a k-trip fori_loop of
+// gathers and scatters; XLA:CPU runs it natively in microseconds, but on the
+// device it was a loop of dispatches -- 3.7-6.3 ms at n=100, 32-45 ms at
+// n=1000.  This is the same sweep on the host, item by item, with the generic
+// rule's index semantics for pivots getrf never produces: the READ of
+// permutation[j] normalizes a negative j (j + m) and then clamps into
+// [0, m) (jnp indexing), the WRITE of permutation[j] normalizes and DROPS an
+// out-of-range j (`.at[j].set`).
+void RunPivotsToPermutation(const Operand<int32_t>& piv, int64_t batch,
+                            std::vector<Out>& outs) {
+  const int64_t k = piv.dim(-1);
+  const int64_t m = outs[0].per();
+  ForBatch(batch, 1, 0, [&](int64_t lo, int64_t hi) {
+    for (int64_t b = lo; b < hi; b++) {
+      int32_t* perm = outs[0].i(b);
+      for (int64_t i = 0; i < m; i++) perm[i] = static_cast<int32_t>(i);
+      if (m == 0) continue;
+      const int32_t* sw = piv.at(b);
+      for (int64_t i = 0; i < k && i < m; i++) {
+        int64_t j = sw[i];
+        if (j < 0) j += m;
+        const int64_t jr = std::clamp<int64_t>(j, 0, m - 1);
+        const int32_t x = perm[i], y = perm[jr];
+        perm[i] = y;
+        if (j >= 0 && j < m) perm[j] = x;
+      }
+    }
+  });
 }
 
 // metaljax_schur -- gees with jobvs='V', sort='N': (T, Z), real Schur form for
@@ -933,46 +1198,90 @@ void RunTriangularSolve(const HostLinalgCall& call, const Operand<T>& a,
   const int64_t n = a.dim(-1);
   const int64_t brows = b.dim(-2), bcols = b.dim(-1);
   const int64_t nrhs = call.left ? bcols : brows;   // after the right-side flip
-  std::vector<T> m(static_cast<size_t>(std::max<int64_t>(n * n, 1)));
-  std::vector<T> x(static_cast<size_t>(std::max<int64_t>(brows * bcols, 1)));
-  std::vector<T> t(static_cast<size_t>(std::max<int64_t>(brows * bcols, 1)));
-  for (int64_t bi = 0; bi < batch; bi++) {
-    bool lower = call.lower;
-    const T* ap = a.at(bi);
-    for (int64_t i = 0; i < n * n; i++)
-      m[static_cast<size_t>(i)] = call.conjugate ? Conj(ap[i]) : ap[i];
-    if (call.transpose) {
-      for (int64_t i = 0; i < n; i++)
-        for (int64_t j = i + 1; j < n; j++) std::swap(m[i * n + j], m[j * n + i]);
-      lower = !lower;
-    }
-    if (call.perturb && !call.unit && n > 0) {
-      // XLA's perturb_singular: nudge tiny diagonal entries so the solve
-      // produces finite values instead of inf/nan.
-      float big = 1.0f;
-      for (int64_t i = 0; i < n; i++) big = std::max(big, Abs(m[i * n + i]));
-      const float eps = big * 1e-30f;
-      for (int64_t i = 0; i < n; i++)
-        if (Abs(m[i * n + i]) < eps) m[i * n + i] = T(eps);
-    }
-    if (call.left) {
-      std::memcpy(x.data(), b.at(bi),
+  // The direct arm: CBLAS takes every flag combination but one (a conjugate
+  // WITHOUT a transpose, which jax never emits -- it conjugates the operand
+  // itself) on the row-major operand, so the solve runs in place on the
+  // result with no workspace copies.  `perturb` and an exactly-zero pivot
+  // (the singular case, `LeftSolve`) keep the copying arm below.
+  const bool direct_ok = !call.perturb && !(call.conjugate && !call.transpose);
+  const CBLAS_TRANSPOSE trans =
+      !call.transpose ? CblasNoTrans
+                      : (call.conjugate ? CblasConjTrans : CblasTrans);
+  const Int lrows = Fit(brows, "trsm m"), lcols = Fit(bcols, "trsm n"),
+            lda = Fit(std::max<int64_t>(n, 1), "trsm lda");
+  Fit(nrhs, "trsm nrhs");
+  const int64_t ws = (n * n + 2 * brows * bcols) *
+                     static_cast<int64_t>(sizeof(T));   // the copying arm's
+  RunChunks(batch, TrsmParallel(batch, n, nrhs), ws, [&](int64_t lo,
+                                                         int64_t hi) {
+    std::vector<T> m, x, t;
+    for (int64_t bi = lo; bi < hi; bi++) {
+      if (direct_ok) {
+        const T* ap = a.at(bi);
+        bool zero_pivot = false;
+        if (!call.unit)
+          for (int64_t i = 0; i < n && !zero_pivot; i++)
+            zero_pivot = ap[i * n + i] == T(0);
+        if (!zero_pivot) {
+          if (brows * bcols == 0) continue;
+          T* dst = ItemOf<T>(outs[0], bi);
+          std::memcpy(dst, b.at(bi),
+                      static_cast<size_t>(brows * bcols) * sizeof(T));
+          if (n > 0)
+            TrsmFull(call.left ? CblasLeft : CblasRight,
+                     call.lower ? CblasLower : CblasUpper, trans,
+                     call.unit ? CblasUnit : CblasNonUnit, lrows, lcols, ap,
+                     lda, dst);
+          continue;
+        }
+      }
+      if (m.empty()) {
+        m.resize(static_cast<size_t>(std::max<int64_t>(n * n, 1)));
+        x.resize(static_cast<size_t>(std::max<int64_t>(brows * bcols, 1)));
+        t.resize(static_cast<size_t>(std::max<int64_t>(brows * bcols, 1)));
+      }
+      bool lower = call.lower;
+      const T* ap = a.at(bi);
+      for (int64_t i = 0; i < n * n; i++)
+        m[static_cast<size_t>(i)] = call.conjugate ? Conj(ap[i]) : ap[i];
+      if (call.transpose) {
+        for (int64_t i = 0; i < n; i++)
+          for (int64_t j = i + 1; j < n; j++)
+            std::swap(m[i * n + j], m[j * n + i]);
+        lower = !lower;
+      }
+      if (call.perturb && !call.unit && n > 0) {
+        // XLA's perturb_singular: nudge tiny diagonal entries so the solve
+        // produces finite values instead of inf/nan.
+        float big = 1.0f;
+        for (int64_t i = 0; i < n; i++)
+          big = std::max(big, Abs(m[i * n + i]));
+        const float eps = big * 1e-30f;
+        for (int64_t i = 0; i < n; i++)
+          if (Abs(m[i * n + i]) < eps) m[i * n + i] = T(eps);
+      }
+      if (call.left) {
+        std::memcpy(x.data(), b.at(bi),
+                    static_cast<size_t>(brows * bcols) * sizeof(T));
+        LeftSolve(m.data(), n, x.data(), nrhs, lower, call.unit);
+      } else {
+        // X op(A) = B  <=>  op(A)^T X^T = B^T
+        for (int64_t i = 0; i < n; i++)
+          for (int64_t j = i + 1; j < n; j++)
+            std::swap(m[i * n + j], m[j * n + i]);
+        const T* bp = b.at(bi);
+        for (int64_t i = 0; i < brows; i++)
+          for (int64_t j = 0; j < bcols; j++)
+            t[j * brows + i] = bp[i * bcols + j];
+        LeftSolve(m.data(), n, t.data(), nrhs, !lower, call.unit);
+        for (int64_t i = 0; i < brows; i++)
+          for (int64_t j = 0; j < bcols; j++)
+            x[i * bcols + j] = t[j * brows + i];
+      }
+      std::memcpy(ItemOf<T>(outs[0], bi), x.data(),
                   static_cast<size_t>(brows * bcols) * sizeof(T));
-      LeftSolve(m.data(), n, x.data(), nrhs, lower, call.unit);
-    } else {
-      // X op(A) = B  <=>  op(A)^T X^T = B^T
-      for (int64_t i = 0; i < n; i++)
-        for (int64_t j = i + 1; j < n; j++) std::swap(m[i * n + j], m[j * n + i]);
-      const T* bp = b.at(bi);
-      for (int64_t i = 0; i < brows; i++)
-        for (int64_t j = 0; j < bcols; j++) t[j * brows + i] = bp[i * bcols + j];
-      LeftSolve(m.data(), n, t.data(), nrhs, !lower, call.unit);
-      for (int64_t i = 0; i < brows; i++)
-        for (int64_t j = 0; j < bcols; j++) x[i * bcols + j] = t[j * brows + i];
     }
-    std::memcpy(ItemOf<T>(outs[0], bi), x.data(),
-                static_cast<size_t>(brows * bcols) * sizeof(T));
-  }
+  });
 }
 
 // The Thomas sweep for a SINGULAR tridiagonal system: like the triangular
@@ -1064,6 +1373,7 @@ BatchOf BatchSource(HostLinalg kind) {
     case HostLinalg::kOrgqr:            return {0, 2};
     case HostLinalg::kTriangularSolve:  return {1, 2};   // `b`, as the Python
     case HostLinalg::kTridiagonalSolve: return {3, 2};
+    case HostLinalg::kLuPivotsToPermutation: return {0, 1};
     default:                            return {0, 2};
   }
 }
@@ -1124,6 +1434,11 @@ std::vector<mx::array> Run(const HostLinalgCall& call, mx::Dtype compute,
                              Read<T>(ins[2], compute, batch),
                              Read<T>(ins[3], compute, batch), batch, outs);
       break;
+    case HostLinalg::kLuPivotsToPermutation:
+      // Integer in, integer out: the compute type plays no part.
+      RunPivotsToPermutation(Read<int32_t>(ins[0], mx::int32, batch), batch,
+                             outs);
+      break;
   }
   return Finish(outs);
 }
@@ -1138,6 +1453,10 @@ HostFn MakeHostLinalg(HostLinalgCall call) {
       throw std::invalid_argument(
           "metaljax: a host linalg result this file cannot type");
   }
+  if (call.kind == HostLinalg::kLuPivotsToPermutation &&
+      (call.results.size() != 1 || call.results[0].dtype != mx::int32))
+    throw std::invalid_argument(
+        "metaljax: lu_pivots_to_permutation wants one int32 result");
   return [call = std::move(call)](const std::vector<mx::array>& ins)
              -> std::vector<mx::array> {
     if (ins.empty())

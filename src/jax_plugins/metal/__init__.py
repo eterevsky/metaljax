@@ -599,30 +599,74 @@ def _register_linalg_lowerings(callbacks=None, donation=True):
             return emit(ctx, "metaljax_tridiagonal", [operand],
                         "L" if lower else "U")
 
-        # LU: jax's generic (non-cpu/gpu/tpu) lowering is a *python* blocked
-        # factorization — `for k in range(0, min(m, n), 128)` — so a symbolic
-        # *matrix* dimension cannot enter it ('_DimExpr' object cannot be
-        # interpreted as an integer, and min() on two unrelated symbols is
-        # inconclusive). Only those shapes go to a host getrf, whose result
-        # shapes travel with the call. Symbolic BATCH dimensions are fine
-        # (they are vmap axes, not loop bounds) and keep the on-device
-        # factorization, as do fully static shapes: the two algorithms round
-        # differently, and at bfloat16 that difference is visible, so the
-        # host path must not take work the device path can do.
-        try:
-            generic_lu = mlir.lower_fun(ll._lu_python, multiple_results=True)
+        # LU: every shape but a static 1x1 (below) goes to the host getrf
+        # (Accelerate LAPACK; the 'metaljax_lu' custom call ->
+        # plugin-native/runtime/host_lapack.cc RunLu), static and
+        # shape-polymorphic alike, batch dimensions looped on the host.
+        # jax's generic (non-cpu/gpu/tpu) rule is a Python blocked
+        # factorization that runs as a device loop -- ~5,800 dispatches per
+        # call at n=100, 25-150x slower than XLA:CPU -- and its fori_loop
+        # carry breaks under shard_map with a mesh-varying operand.  The
+        # host result may round differently from XLA:CPU's (the way
+        # jax-on-CUDA's cusolver does); Oleg's ruling (2026-11-11): that is
+        # acceptable GPU behavior.  jax 0.12 refuses f16/bf16 (and integer)
+        # lu at trace time on every backend, so only f32/c64 reach this
+        # rule; the handler's f16/bf16 upcast serves old serialized
+        # artifacts' metaljax_lu calls only.
+        #
+        # The exception: both matrix dims the static int 1 (any batch,
+        # static or symbolic).  getrf of a scalar is the identity with pivot
+        # 0, so lu = operand, pivots = permutation = 0 -- what RunLu's 1x1
+        # shortcut returns, bitwise XLA:CPU's -- as plain device ops: no
+        # host call, so the LU no longer makes its program impure (a 1x1
+        # solve in a scan body paid a host round trip per step for it; grad
+        # of a 1000-step scan measured 1.11-1.14x slower than BEFORE, main's
+        # jax generic device-loop LU).  The zeros are COMPUTED from the
+        # operand's bits (i ^ i, i - i: exact for every bit pattern), not
+        # broadcast constants: a broadcast output reaches the plugin as an
+        # MLX view over one element, which the executable materializes in a
+        # second eval -- full_like_aval zeros cost a batched 1x1 lu ~0.35 ms
+        # vs ~0.19 (1.07-1.18x BEFORE at batch 2..4096).  Two different ops,
+        # so the two results are not one array the de-aliasing pass copies.
+        # A symbolic matrix dim never takes this branch, and neither does an
+        # f64 / c128 operand (x64 mode): its parts do not bitcast to int32,
+        # and it keeps the host call so that the program declines at compile
+        # with the f64 policy's own message, like every other f64 program.
+        # notes/host-lu-2026-11.md has the routing rule and the cost map.
+        def lu_1x1(a):
+            import numpy as np
+            from jax import lax
+            r = lax.real(a) if np.issubdtype(a.dtype, np.complexfloating) else a
+            i = lax.bitcast_convert_type(r, np.int32)   # pivots are int32
+            i = lax.squeeze(i, (i.ndim - 1,))      # (..., 1, 1) -> (..., 1)
+            return [a, lax.bitwise_xor(i, i), lax.sub(i, i)]
 
-            def lu_rule(ctx, operand, **_):
-                m_n = ctx.avals_in[0].shape[-2:]
-                if all(isinstance(d, int) for d in m_n):
-                    return generic_lu(ctx, operand)
-                return emit(ctx, "metaljax_lu", [operand])
+        def lu_rule(ctx, operand, **_):
+            import numpy as np
+            m, n = ctx.avals_in[0].shape[-2:]
+            narrow = np.dtype(ctx.avals_in[0].dtype) in (
+                np.dtype(np.float32), np.dtype(np.complex64))
+            if (narrow and isinstance(m, int) and isinstance(n, int)
+                    and m == n == 1):
+                return mlir.lower_fun(lu_1x1, multiple_results=True)(
+                    ctx, operand)
+            return emit(ctx, "metaljax_lu", [operand])
 
-            mlir.register_lowering(ll.lu_p, lu_rule, platform="metal")
-        except AttributeError:
-            # jax renamed its private generic LU; leaving lu_p unregistered
-            # keeps static-shape LU working (jax's own default rule).
-            logger.warning("metaljax: shape-polymorphic LU unavailable")
+        mlir.register_lowering(ll.lu_p, lu_rule, platform="metal")
+
+        # lu's permutation step, which jax.scipy.linalg.lu_solve applies to
+        # lu_factor's pivots: jax's generic rule (XLA:CPU's too) is a k-trip
+        # fori_loop of gathers and scatters, a loop of dispatches on the
+        # device (3.7-6.3 ms at n=100, 32-45 ms at n=1000).  The host sweep
+        # (host_lapack.cc RunPivotsToPermutation) keeps the generic rule's
+        # index semantics, out-of-range pivots included.
+        def lu_pivots_rule(ctx, pivots, *, permutation_size, **_):
+            # permutation_size reaches the host through the declared result
+            # type (emit() takes it from ctx.avals_out), not as an argument.
+            return emit(ctx, "metaljax_lu_pivots_to_permutation", [pivots])
+
+        mlir.register_lowering(ll.lu_pivots_to_permutation_p, lu_pivots_rule,
+                               platform="metal")
 
         def tri_solve_rule(ctx, a, b, *, left_side, lower, transpose_a,
                            conjugate_a, unit_diagonal,
@@ -684,6 +728,7 @@ def _register_linalg_lowerings(callbacks=None, donation=True):
             "metaljax_lu", "metaljax_schur", "metaljax_hessenberg",
             "metaljax_tridiagonal", "metaljax_triangular_solve",
             "metaljax_tridiagonal_solve", "metaljax_callback",
+            "metaljax_lu_pivots_to_permutation",
         }
     except Exception as e:  # jax internals moved; degrade to unsupported
         logger.warning("metaljax: linalg lowering registration failed: %s", e)

@@ -1139,7 +1139,8 @@ class AutoResultOrders {
 // src/jax_plugins/metal/__init__.py registers for the primitives jax has NO
 // platform-independent lowering for (eigh, svd, eig, schur, hessenberg,
 // tridiagonal), for the two solves whose `perturb_singular` no StableHLO op
-// can carry, and for LU at a symbolic matrix dimension.
+// can carry, and for LU and its pivots-to-permutation sweep (every shape
+// since 0.12.0: notes/host-lu-2026-11.md).
 //
 // The `lapack_*geqrf/orgqr_ffi` names are jax's CPU QR targets; they reach
 // this plugin only inside a deserialized artifact, and their result
@@ -1170,6 +1171,8 @@ const absl::flat_hash_map<std::string, HostLinalg>& HostTargets() {
       {"metaljax_tridiagonal", HostLinalg::kTridiagonal},
       {"metaljax_triangular_solve", HostLinalg::kTriangularSolve},
       {"metaljax_tridiagonal_solve", HostLinalg::kTridiagonalSolve},
+      {"metaljax_lu_pivots_to_permutation",
+       HostLinalg::kLuPivotsToPermutation},
   };
   return *table;
 }

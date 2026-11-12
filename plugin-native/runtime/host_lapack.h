@@ -44,6 +44,8 @@ enum class HostLinalg {
   kTriangularSolve,   // stablehlo.triangular_solve,
                       // metaljax_triangular_solve              trsm
   kTridiagonalSolve,  // metaljax_tridiagonal_solve             getrf/getrs
+  kLuPivotsToPermutation,  // metaljax_lu_pivots_to_permutation   (no LAPACK:
+                           // getrf's swap sweep on int32 pivots)
 };
 
 // One declared result of the call, read off the op's result type.  The shape
