@@ -22,8 +22,17 @@ thread_local int t_bound_stream = -1;
 void BindThread() {
   // The initializer of a function-local thread_local runs once per thread, on
   // the thread's first arrival -- which is exactly the "bind once" the Python
-  // engine gets from its threading.local flag.
+  // engine gets from its threading.local flag.  After that, the per-call cost
+  // is the thread_local guard's test and nothing else.
   static thread_local const bool bound = [] {
+    // UNDER THE SUBMISSION LOCK (metal_stream.h, BindThread): creating the
+    // stream inserts its command encoder into MLX's process-wide map, which
+    // every evaluation reads without a lock of MLX's own -- a lookup that
+    // overlaps the insert segfaults or misses.  Every caller takes this lock
+    // the moment BindThread returns, holding nothing more than it holds
+    // here, so taking it a moment earlier adds no wait that was not there;
+    // recursive if the thread holds it already.
+    SubmissionGuard submission = SubmissionLock();
     mx::Stream s = mx::new_thread_unsafe_stream(mx::default_device());
     mx::set_default_stream(s);
     t_bound_stream = s.index;

@@ -115,3 +115,96 @@ def test_threaded_executes_subprocess():
     assert r.returncode == 0, (
         f"exited {r.returncode}\n{r.stdout}\n{r.stderr}")
     assert "threaded ok" in r.stdout, r.stdout
+
+
+# --- first entries beside running executes ------------------------------
+
+_FIRST_ENTRIES = """
+import sys, threading, traceback
+import numpy as np, jax, jax.numpy as jnp
+dev = jax.devices("metal")[0]
+W = np.random.default_rng(0).standard_normal((32, 32)).astype(np.float32) / 8
+
+@jax.jit
+def chain(x, w):
+    for _ in range(40):          # kernels the fuser cannot merge
+        x = jnp.tanh(x @ w)
+        x = x - x.mean(axis=1, keepdims=True)
+    return x
+
+@jax.jit
+def small(x):
+    return (x * 2.0 + 1.0).sum()
+
+x0 = np.random.default_rng(1).standard_normal((32, 32)).astype(np.float32)
+w = jax.device_put(W, dev)
+want_chain = np.asarray(chain(jax.device_put(x0, dev), w))
+probe = np.arange(64, dtype=np.float32)
+want = float((probe * 2.0 + 1.0).sum())
+shared = jax.device_put(probe, dev)
+errors, stop = [], threading.Event()
+
+def evaluator():
+    try:
+        x = jax.device_put(x0, dev)
+        while not stop.is_set():
+            if not np.allclose(np.asarray(chain(x, w)), want_chain,
+                               rtol=1e-4, atol=1e-5):
+                errors.append("an evaluator's result changed")
+                return
+    except BaseException:
+        errors.append(traceback.format_exc())
+
+def fresh(k):
+    try:
+        if k % 3 == 0:
+            got = float(np.asarray(small(jax.device_put(probe, dev))))
+        elif k % 3 == 1:
+            got = float(np.asarray(small(probe)))
+        else:
+            got = float(np.asarray(shared).sum() * 2.0 + 64.0)
+        if abs(got - want) > 1e-3:
+            errors.append(f"fresh thread {k}: {got} != {want}")
+    except BaseException:
+        errors.append(traceback.format_exc())
+
+evals = [threading.Thread(target=evaluator) for _ in range(3)]
+for t in evals:
+    t.start()
+done = 0
+while done < NFRESH and not errors:
+    batch = [threading.Thread(target=fresh, args=(done + j,))
+             for j in range(16)]
+    for t in batch:
+        t.start()
+    for t in batch:
+        t.join()
+    done += len(batch)
+stop.set()
+for t in evals:
+    t.join()
+print("\\n".join(errors) if errors else f"first entries ok {done}")
+"""
+
+
+def test_first_entries_beside_running_executes():
+    """Fresh threads entering the plugin for the FIRST time (a transfer, a
+    jitted call on a host array, a host read) while other threads keep
+    executing.  A thread's first entry creates its MLX stream
+    (metal_stream.cc `BindThread`): an insert into MLX's process-wide
+    command-encoder map, which every evaluation reads.  Until 2026-11 that
+    insert ran outside the submission lock and could land under another
+    thread's lookup -- a segfault in `get_command_encoder`, or "There is no
+    Stream(gpu, N)" as INTERNAL (notes/bindthread-race-2026-11.md has the
+    rates; plugin-native's bindthread_race_test hits it far harder).  In a
+    child process: the crash is the failure that matters."""
+    env = dict(os.environ, JAX_PLATFORMS="metal,cpu",
+               PYTHONPATH=os.pathsep.join(
+                   [os.path.join(ROOT, "src"),
+                    os.environ.get("PYTHONPATH", "")]))
+    code = _FIRST_ENTRIES.replace("NFRESH", "1200")
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True,
+                       text=True, env=env, timeout=300)
+    assert r.returncode == 0, (
+        f"exited {r.returncode}\n{r.stdout}\n{r.stderr[-4000:]}")
+    assert "first entries ok" in r.stdout, r.stdout + r.stderr[-4000:]

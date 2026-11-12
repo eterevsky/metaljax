@@ -353,6 +353,24 @@ cc_test(
     ],
 )
 
+# A thread's first `BindThread` (one insert into MLX's process-wide
+# command-encoder map) against a thread evaluating under the submission lock
+# (lookups in that map): waves of fresh threads through many rehashes, every
+# lookup found and every value right.  Fails on a plugin that creates the
+# stream outside the lock (notes/bindthread-race-2026-11.md).  `local` as
+# above.
+cc_test(
+    name = "bindthread_race_test",
+    size = "small",
+    srcs = ["bindthread_race_test.cc"],
+    tags = ["local"],
+    deps = [
+        ":metal_stream",
+        "//runtime",
+        "@mlx",
+    ],
+)
+
 # `retire_failed_eval` under METALJAX_CONCURRENT_EXECUTE=1: the retire
 # commits there too, on a real leftover of an eval that threw, and the stream
 # is whole after it.  This pins the function every retiring rung calls; which

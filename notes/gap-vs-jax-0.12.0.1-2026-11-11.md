@@ -171,8 +171,11 @@ fixes are held outside main because they fail on the shipped MLX: `test_cumulati
   queued).
 - A loop kernel plan the lowering cannot express fails the whole jit instead of falling back (no
   known trigger).
-- Rare "no Stream(gpu, 1)" INTERNAL (being investigated in a separate session); MLX evaluated
-  during compile without the submission lock.
+- FIXED 2026-11-12 (notes/bindthread-race-2026-11.md): "no Stream(gpu, N)" INTERNAL and a
+  segfault in `get_command_encoder` when a thread entered the plugin for the first time while
+  another evaluated; MLX evaluated during compile without the submission lock. Still possible in
+  principle, no known trigger: the same INTERNAL from a lazy array built on a never-bound
+  compiling thread and evaluated on another.
 - At MLX's buffer cap: a bare `RuntimeError` from `device_put`; INTERNAL at a host callback's
   operand settle.
 - Re-entrant execution from a host callback raises or deadlocks; a segfault at interpreter exit

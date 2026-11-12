@@ -942,8 +942,21 @@ MetalClient::CompileAndLoad(xla::MaybeOwningMlirModule module,
         " replicas x ", build.num_partitions(), " partitions"));
   }
 
+  // The lowering EVALUATES (the constant fold, the payloads it settles to
+  // leaves, kernel probes): MLX work like any other, so it runs under the
+  // submission lock like every other path that drives evaluation
+  // (metal_stream.h SubmissionLock).  Without it, a compile on a thread that
+  // was bound earlier looks its stream up in MLX's process-wide encoder map
+  // while another thread's first `BindThread` inserts into it (the
+  // 2026-11 race, notes/bindthread-race-2026-11.md).  The lowering only: the
+  // collection point below must hold no plugin lock, so each lowering takes
+  // the lock and gives it back.
+  auto lower = [&mlir_module] {
+    SubmissionGuard submission = SubmissionLock();
+    return LowerModule(mlir_module);
+  };
   const int64_t lowerings_before = LoweringsOnThisThread();
-  absl::StatusOr<LoweredProgram> lowered_or = LowerModule(mlir_module);
+  absl::StatusOr<LoweredProgram> lowered_or = lower();
   if (!lowered_or.ok() && absl::IsResourceExhausted(lowered_or.status()) &&
       absl::StrContains(lowered_or.status().message(), "Resource limit")) {
     // Metal's live-buffer cap, met by the lowering's own allocations (its
@@ -958,8 +971,9 @@ MetalClient::CompileAndLoad(xla::MaybeOwningMlirModule module,
     //
     // A COLLECTION POINT (runtime/program.h `gc_collect`), by the same lock
     // inventory as an execute's (runtime/host.cc).  The compiling thread
-    // holds no plugin lock here: CompileAndLoad never takes the submission
-    // lock, no MetalBuffer state, and no `fuse_mu_` (only `Tape` holds that,
+    // holds no plugin lock here: CompileAndLoad holds the submission lock
+    // only inside each lowering (`lower`, released by now), no MetalBuffer
+    // state, and no `fuse_mu_` (only `Tape` holds that,
     // and it lowers through LowerModuleFused, never through here); the
     // kernel-build mutexes the lowering takes are released with it.  Nested
     // in a host callback it holds the calling run's `lock_`, with the
@@ -1004,7 +1018,7 @@ MetalClient::CompileAndLoad(xla::MaybeOwningMlirModule module,
                      "a collection ran, cleared the cache, lowering again\n");
         std::fflush(stderr);
       }
-      lowered_or = LowerModule(mlir_module);
+      lowered_or = lower();
     } else if (kDebug) {
       std::fprintf(stderr,
                    "[metaljax-native] Metal buffer limit hit compiling; %s, "

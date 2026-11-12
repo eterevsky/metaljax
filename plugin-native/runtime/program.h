@@ -457,17 +457,18 @@ bool retire_failed_eval();
 // narrated, not returned: the callers read nothing the failed eval computed.
 // `where` names the caller in that narration.  `lock` takes the embedder's
 // submission lock for the commit (`g_submission_yield.hold`), for a caller
-// that may hold none -- a compile, whose own evals run without it (THE STREAM,
-// memory.cc) -- and holds no other plugin mutex a holder of that lock could
-// be waiting for; a kernel probe (gdn.cc, mla.cc, ops_elementwise.cc), which
-// holds its build mutex, commits under exactly the locks its eval ran under.
-// Where it can, a caller keeps what the failed eval encoded for alive across
-// the call (its operands and outputs declared outside the `try`, as the kernel
-// probes and the constant fold do), so that nothing another thread allocates
-// meanwhile -- a compile holds no submission lock -- can be one of those
-// buffers; a pack's unwind cannot (its arrays are gone with the frames), and
-// commits what then references nothing anyone reads.  noexcept:
-// one caller is a destructor during an unwind (metal_qmm.cc `~NoCache`).
+// that may hold none -- the lowerings, whose usual caller (CompileAndLoad,
+// RunOnce) already holds it, so the take is recursive there -- and holds no
+// other plugin mutex a holder of that lock could be waiting for; a kernel
+// probe (gdn.cc, mla.cc, ops_elementwise.cc), which holds its build mutex,
+// commits under exactly the locks its eval ran under.  Where it can, a caller
+// keeps what the failed eval encoded for alive across the call (its operands
+// and outputs declared outside the `try`, as the kernel probes and the
+// constant fold do), so that nothing another thread allocates meanwhile --
+// the allocator is not the submission lock's -- can be one of those buffers;
+// a pack's unwind cannot (its arrays are gone with the frames), and commits
+// what then references nothing anyone reads.  noexcept: one caller is a
+// destructor during an unwind (metal_qmm.cc `~NoCache`).
 void retire_after_throw(const char* where, bool lock = false) noexcept;
 // The escalation: a resource-limit error (`is_resource_limit` matches it) the
 // in-place rungs rethrow (`is_cap_poisoned`) and `run_recovering` reruns.

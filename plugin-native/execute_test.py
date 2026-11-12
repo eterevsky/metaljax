@@ -15411,6 +15411,16 @@ def main():
     # 0 crashes in 30 full-suite runs -- so a segfault here means the lock
     # was lifted (METALJAX_CONCURRENT_EXECUTE=1) or regressed; see
     # notes/cpp-p4-gather-scatter.md.
+    #
+    # The lock left one source of the same crash until 2026-11: each pool
+    # thread's FIRST entry creates its stream (`BindThread`), an insert into
+    # that same map, and that ran BEFORE the entry point took the lock -- so
+    # a thread binding here could rehash the map under another thread's
+    # lookup (a segfault in get_command_encoder in this case on 2026-11-12,
+    # with the other pool threads inside BindThread), or make the lookup miss
+    # ("There is no Stream(gpu, N)", INTERNAL).  The stream is created under
+    # the lock now; notes/bindthread-race-2026-11.md, and
+    # metal/bindthread_race_test.cc for the test that hits it hard.
     import concurrent.futures
 
     try:

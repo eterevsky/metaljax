@@ -12937,8 +12937,9 @@ void Lowering::FoldConstants(std::vector<int>& outputs) {
     // The lowering goes on, and its next eval -- or the first execute's, on
     // this thread's stream -- would append to the command buffer this one
     // left open: committed first, with `vals` (the graph it encoded) still
-    // held (program.h `retire_after_throw`).  A compile holds no submission
-    // lock, so the commit takes it.
+    // held (program.h `retire_after_throw`).  Under the submission lock:
+    // CompileAndLoad holds it around the lowering, and the commit takes it
+    // again (recursively) for any caller that does not.
     retire_after_throw("a constant fold", /*lock=*/true);
     if (kDebug)
       std::fprintf(stderr,
@@ -13579,8 +13580,9 @@ absl::StatusOr<LoweredProgram> LowerModule(mlir::ModuleOp module) {
   } catch (const std::exception& e) {
     // With the lowering's arrays still held (`lowering`), what a failed eval
     // left encoded is committed before anything frees them (program.h
-    // `retire_after_throw`) -- under the submission lock, which a compile
-    // does not otherwise hold.
+    // `retire_after_throw`) -- under the submission lock, which
+    // CompileAndLoad already holds around the lowering (the retire takes it
+    // again, recursively, for any caller that does not).
     retire_after_throw("a compile", /*lock=*/true);
     return LoweringFailure("lowering failed", e);
   }

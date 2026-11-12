@@ -32,6 +32,29 @@ namespace metaljax {
 //
 // Every entry point that touches MLX calls this first: transfers in, transfers
 // out, and execute.
+//
+// The first call on a thread creates the stream UNDER the submission lock
+// (below), and the lock is what makes that safe: `new_thread_unsafe_stream`
+// inserts the stream's command encoder into MLX's process-wide map
+// (backend/metal/eval.cpp; guarded only by MLX's own `all_streams()` mutex,
+// which no reader takes), and every evaluation looks its stream up in that
+// map (device.cpp `get_command_encoder`) with no lock of MLX's own.  Until
+// 2026-11 the stream was created before the entry point took the lock, so a
+// thread arriving for the first time could insert -- and rehash -- while a
+// thread inside the lock was looking up: a segfault in
+// `get_command_encoder`, or a lookup that MISSES and throws "There is no
+// Stream(gpu, N) in current thread." (INTERNAL at the PJRT boundary).
+// notes/bindthread-race-2026-11.md has the crashes, the rates and the
+// stress test (bindthread_race_test.cc).  Taking the lock here adds no wait:
+// every caller takes it the moment this returns, holding exactly what it
+// holds here; the lock is recursive; and MLX's `all_streams()` mutex, taken
+// inside it, is a leaf -- MLX never waits on a plugin lock while holding it.
+// After the first call this is a thread_local test and nothing more.
+//
+// What it leaves behind: MLX never removes a thread-unsafe stream, so every
+// thread ever bound keeps a stream, a CommandEncoder and an MTLCommandQueue
+// in that map for the life of the process (the churn numbers are in the
+// note).
 void BindThread();
 
 // The index of the MLX stream `BindThread` gave this thread (-1 before it
@@ -48,9 +71,17 @@ int BoundStreamIndex();
 // segfault inside metal::get_command_encoder ~5% of runs (measured 4/74 at
 // the pinned command-buffer budgets; the Stage 1 plugin never sees this only
 // because the GIL serializes its entries).  Until MLX's map is safe, every
-// path that drives evaluation -- execute, host transfers in -- holds this
-// lock.  METALJAX_CONCURRENT_EXECUTE=1 lifts it, for measuring the day an
-// MLX fix lands; a returned lock that owns nothing is that flag, not an
+// path that drives evaluation -- execute, host transfers in and out, a
+// compile's lowering (metal_client.cc, since 2026-11) -- holds this lock,
+// and so does the one thing that WRITES the map: a thread's first
+// `BindThread` (above).  That second half is what the lock long missed:
+// with evaluations serialized and stream creation not, a thread's first
+// arrival could still insert into the map under a lookup -- the crash
+// above in a smaller form (two segfaults on 2026-11-12, in execute_test.py's
+// "32 executes on 8 threads" and test_gc_hook.py; notes/
+// bindthread-race-2026-11.md).  METALJAX_CONCURRENT_EXECUTE=1 lifts the
+// lock, for measuring the day an MLX fix lands, and is unsafe for exactly
+// this reason; a returned lock that owns nothing is that flag, not an
 // error.
 //
 // RECURSIVE, since P13: same-thread re-entry is not the concurrency this lock
