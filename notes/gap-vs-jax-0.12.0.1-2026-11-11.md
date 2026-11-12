@@ -225,12 +225,30 @@ Oleg's answers of 2026-11-11 to the questions this review raised:
    12.0". Deferred on that rule: duplicate-index `.at[].set`, the persistent compilation cache,
    `geqp3`, `spsolve`, the uint32 slice starts, XlaTransform, `sqrtm` speed.
 
+Oleg's answers of 2026-11-12 to the two questions left open:
+
+6. **`jax.device_put` of an f64 array**: "If it supports specify the device type, you specify f64
+   and the actual uploaded array is f32, then raise. Otherwise, if it looks like it can support
+   conversions, then leave as is." `device_put(x, device, *, src, donate, may_alias)` takes no
+   dtype, and with x64 off jax itself converts an f64 array to f32 before the upload on every
+   backend (the result says float32). Left as is. What remains is x64 mode only: the Metal array
+   is labelled float64 and holds f32 values (1e300 reads back as inf), and no program can consume
+   it. To be stated in the README.
+7. **intwrap and algsimp**: "How significant is it? If it's unlikely to break models and is not
+   tested, then let's defer." Both deferred past 0.12.0.
+   - intwrap: only a comparison of a wrapped signed expression with its own operand inside one
+     compiled kernel (`(x + 1) > x` at INT_MAX); the wrapped values are right, and unsigned
+     arithmetic (RNG, hashing) is not affected.
+   - algsimp: XLA's simplifier folds that change special values under jit. The one with a
+     realistic trigger is `x * mask` => `select(mask, x, 0)`: a same-shape masked loss with
+     inf/NaN under the mask (and the masked cotangents of its gradient) is finite on stock jax
+     under jit and NaN on Metal. CPU eager gives NaN too, and a broadcast mask (`m[:, None]`) is
+     not rewritten on CPU either. None of the validated models (19 model rows, texmo's 106 + 223
+     configs) reaches it. First item after 0.12.0; until then the README names the difference
+     and the `jnp.where` spelling.
+
 Still open:
 
-- Whether `jax.device_put` of an f64 NumPy array should raise too. Today it is accepted, stored as
-  f32 and reported as f64, which is a silent loss of precision of the kind answer 1 rejects.
-- Whether intwrap and algsimp (both paused, neither breaks an upstream test) are deferred by
-  answer 5 as well.
 - Carried from before: the uint1 xfails sign-off, the narrow-float "Metal-favoured" pins, ragged
   deviation 2, non-identity reduce inits, and the cost confirmations sent on 2026-11-09.
 
@@ -238,9 +256,9 @@ Still open:
 
 | Item | Closes | State |
 |---|---|---|
-| MLX update to v0.32.4 + re-vendor | all of 3.1, the quantized-matmul NaN, complex 0**0 (with a fork fix); ~1,200 held tests land | decided, not started; estimated 3-5 days |
-| intwrap | signed-overflow comparisons | paused, partial |
-| algsimp | `x * mask` and the other XLA simplifier folds | paused, sweeps only |
+| MLX update to v0.32.4 + re-vendor | all of 3.1, the quantized-matmul NaN, complex 0**0 (with a fork fix); ~1,200 held tests land | port phase started 2026-11-11; gates after it |
+| intwrap | signed-overflow comparisons | deferred past 0.12.0 (section 7, answer 7) |
+| algsimp | `x * mask` and the other XLA simplifier folds | deferred past 0.12.0; the `x * mask` rule first (section 7, answer 7) |
 | stagepool | out-of-memory near the limit | queued |
 | MLX fusion bug #8 | the 2 sparse failures and the scatter-add risk | no item; check after the MLX update |
 | `j012-pool`, `j012-lu`, `j012-ctan` | the pooling cap; `solve` / `inv` speed and the shard_map failure; complex `tan` / `tanh` | started 2026-11-11 |
