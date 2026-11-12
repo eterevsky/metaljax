@@ -12,6 +12,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <complex>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -361,6 +364,320 @@ bool prove_float_remainder(mx::Dtype dt) {
   return ok;
 }
 
+namespace {
+
+// complex64 tanh / tan as ONE kernel of its own.  The formulation is
+// XLA:CPU's (dtypes.cc `ctanh_parts`, which stays as the fallback): as an
+// mx::compile composition its ~60 real ops split into several fused kernels
+// that each stream the whole array (measured 7.6 ms at 1e7 elements, vs
+// 0.45 for MLX's one-kernel tanh -- round2/ctime.txt), so the same
+// arithmetic is spelled here once.  Custom kernels build with MathModeSafe
+// (MLX CompileOptions' default), so no fast-math rewrite applies; fma is
+// explicit.  The expm1 is Norbert Juffa's (MLX's kernels/expm1f.h) WITH the
+// second Cody-Waite term of the ln 2 reduction that MLX's copy drops
+// (dtypes.cc `expm1_accurate`: mx::expm1 is 10-3000 ULP for x >= 0.35).
+// sin / cos are the kernel's own `mjn_sincos`, not metal::precise: the
+// GPU's are 2-3 ULP (XLA:CPU's 0-1), and 4 cos^2 b doubles cos's relative
+// error wherever it dominates the denominator -- small |a| at ANY b, not
+// only near the poles -- which left complex tan / tanh up to 7 ULP off.
+// mjn_sincos: Payne-Hanek reduction of |b| > pi/4 against a 96-bit window
+// of 2/pi (every f32 b, no Cody-Waite range limit), r as hi + lo, Taylor
+// polynomials on [-pi/4, pi/4] carrying the lo tail; results as hi + lo
+// (hi alone <= 1 ULP), so 4 sin b cos b, 4 cos^2 b and the denominator are
+// formed in double-float and each quotient corrected once.  Measured: <= 3
+// ULP from the correctly rounded value on 9.4M points (XLA:CPU 4-5;
+// notes/complex-tan-2026-11.md).
+const char kCtanhHeader[] = R"(
+constant uint mjn_2opi[12] = {
+    0u, 0u, 0xa2f9836eu, 0x4e441529u, 0xfc2757d1u, 0xf534ddc0u,
+    0xdb629599u, 0x3c439041u, 0xfe5163abu, 0xdebbc561u, 0xb7246e3au,
+    0x424dd2e0u};
+// 2/pi = 0.[mjn_2opi[2]][mjn_2opi[3]]... (two zero words in front: the
+// window of |b| just above pi/4 starts before the binary point).
+inline uint mjn_win(uint a, uint c, uint sh) {
+  return sh == 0u ? a : ((a << sh) | (c >> (32u - sh)));
+}
+// (sin b, its low part, cos b, its low part): hi + lo ~0.1 ULP.  The lo
+// parts matter: tanh's denominator squares cos b, and from a ROUNDED cos
+// (even a correctly rounded one) 4 cos^2 b carries twice its 0.5-ULP
+// relative error, which near a binade edge of the result is 4-5 ULP.
+inline float4 mjn_sincos(float b) {
+  float ab = metal::abs(b);
+  float rh = b, rl = 0.0f;
+  uint q = 0u;
+  if (!(ab <= 0.785398163f)) {
+    // |b| = m 2^E, m a 24-bit integer.  Bits k <= E-2 of 2/pi contribute
+    // multiples of 4 to m 2^E 2/pi, so the 96 bits from k = E-1 give the
+    // quadrant (mod 4) and a 94-bit fraction: |b| 2/pi mod 4 = R 2^-94.
+    uint ib = as_type<uint>(ab);
+    int e = int(ib >> 23) - 150;
+    ulong m = ulong((ib & 0x7fffffu) | 0x800000u);
+    int u0 = e + 62;               // >= 38 here; <= 167 for inf / NaN
+    int w = u0 >> 5;
+    uint sh = uint(u0 & 31);
+    uint t0 = mjn_2opi[w], t1 = mjn_2opi[w + 1], t2 = mjn_2opi[w + 2],
+         t3 = mjn_2opi[w + 3];
+    ulong p0 = m * ulong(mjn_win(t2, t3, sh));
+    ulong p1 = m * ulong(mjn_win(t1, t2, sh)) + (p0 >> 32);
+    ulong p2 = m * ulong(mjn_win(t0, t1, sh)) + (p1 >> 32);
+    // fraction bits 93..30 (2^64 scale); rounding to the nearest quadrant
+    // is the top bit, and the two's-complement view is the signed rest.
+    ulong fr = (p2 << 34) | ((p1 & 0xffffffffull) << 2) |
+               ((p0 & 0xffffffffull) >> 30);
+    q = uint(p2 >> 30) + uint(fr >> 63);
+    long sf = as_type<long>(fr) >> 1;   // fraction * 2^63, in [-2^62, 2^62)
+    float fh = float(sf);
+    float fl = float(sf - long(fh));
+    fh *= 1.08420217e-19f;              // 2^-63, exact
+    fl *= 1.08420217e-19f;
+    // r = (fh + fl) pi/2 as rh + rl, pi/2 = 1.5707964 - 4.371139e-08
+    float x = fh * 1.57079637f;
+    float y = metal::fma(fh, 1.57079637f, -x);
+    y = metal::fma(fl, 1.57079637f, y);
+    y = metal::fma(fh, -4.37113883e-08f, y);
+    rh = x + y;
+    rl = y - (rh - x);
+    if (b < 0.0f) { rh = -rh; rl = -rl; q = 0u - q; }
+  }
+  float s = rh * rh;
+  float se = metal::fma(rh, rh, -s);         // rh^2 = s + se exactly
+  float ps = metal::fma(metal::fma(metal::fma(2.75573192e-6f, s,
+                                              -1.98412698e-4f), s,
+                                   8.33333377e-3f), s, -1.66666672e-1f) * s;
+  float si = metal::fma(rh, ps, metal::fma(rl, -0.5f * s, rl));
+  float sn = rh + si;
+  float snl = si - (sn - rh);
+  float pc = metal::fma(metal::fma(metal::fma(-2.75573188e-7f, s,
+                                              2.48015876e-5f), s,
+                                   -1.38888892e-3f), s, 4.16666679e-2f);
+  float h = 0.5f * s;
+  float wv = 1.0f - h;
+  float corr = (1.0f - wv) - h;
+  float ct = metal::fma(s * s, pc,
+                        metal::fma(-0.5f, se, metal::fma(-rh, rl, corr)));
+  float cs = wv + ct;
+  float csl = ct - (cs - wv);
+  q &= 3u;
+  float4 v = (q == 0u) ? float4(sn, snl, cs, csl)
+           : (q == 1u) ? float4(cs, csl, -sn, -snl)
+           : (q == 2u) ? float4(-sn, -snl, -cs, -csl)
+                       : float4(-cs, -csl, sn, snl);
+  if (ab == 0.0f) v.x = b;                   // sin(-0) = -0
+  if (!metal::isfinite(b)) v = float4(b - b, 0.0f, b - b, 0.0f);
+  return v;
+}
+inline float mjn_expm1(float a) {
+  float j = metal::clamp(metal::rint(a * 1.442695f), -125.0f, 128.0f);
+  float f = metal::fma(j, -6.93145752e-1f, a);
+  f = metal::fma(j, -1.42860677e-6f, f);
+  float s = f * f;
+  float r = 1.97350979e-4f;
+  r = metal::fma(r, f, 1.39309070e-3f);
+  r = metal::fma(r, f, 8.33343994e-3f);
+  r = metal::fma(r, f, 4.16668020e-2f);
+  r = metal::fma(r, f, 1.66666716e-1f);
+  r = metal::fma(r, f, 4.99999970e-1f);
+  float u = (j == 1.0f) ? (f + 0.5f) : f;
+  float v = metal::fma(r, s, u);
+  float t = metal::ldexp(0.5f, int(j));
+  float y = t - 0.5f;
+  float x = (t - y) - 0.5f;
+  float o = metal::fma(v, t, x) + y;
+  o = o + o;
+  if (j == 1.0f) o = v + v;
+  if (j == 0.0f) o = v;
+  if (a > 88.8f) o = INFINITY;
+  if (a < -87.0f) o = -1.0f;
+  if (a == 0.0f || metal::isnan(a)) o = a;
+  return o;
+}
+inline float2 mjn_ctanh(float a, float b) {
+  float e1 = mjn_expm1(a + a);
+  float e2 = mjn_expm1(-(a + a));
+  float4 sc = mjn_sincos(b);
+  float sb = sc.x, sl = sc.y, cb = sc.z, cl = sc.w;
+  float real_num = e1 - e2;
+  // 4 sin b cos b and 4 cos^2 b as hi + lo from the hi + lo sin / cos, the
+  // denominator -e1 e2 + 4 cos^2 b two-summed, and each quotient corrected
+  // once against the low parts (skipped at 0 -- signed zeros -- and where
+  // the correction is not finite: inf / NaN operands).
+  float p = sb * cb;
+  float pl = metal::fma(sb, cb, -p) + metal::fma(sb, cl, sl * cb);
+  float imag_num = 4.0f * p;
+  float c2 = cb * cb;
+  float c2l = metal::fma(cb, cb, -c2) + 2.0f * (cb * cl);
+  float m2 = -(e1 * e2);
+  float d4 = 4.0f * c2;
+  float den = m2 + d4;
+  float dt = den - m2;
+  float denl = ((m2 - (den - dt)) + (d4 - dt)) + 4.0f * c2l;
+  float re = metal::precise::divide(real_num, den);
+  float rc = metal::fast::divide(metal::fma(-re, den, real_num) - re * denl,
+                                 den);
+  if (re != 0.0f && metal::isfinite(rc)) re += rc;
+  if (m2 == INFINITY) re = metal::copysign(1.0f, a);
+  float im = metal::precise::divide(imag_num, den);
+  float ic = metal::fast::divide(
+      metal::fma(-im, den, imag_num) + 4.0f * pl - im * denl, den);
+  if (im != 0.0f && metal::isfinite(ic)) im += ic;
+  bool a_inf = metal::isinf(a), s_nan = metal::isnan(imag_num);
+  if (s_nan && !a_inf) re = NAN;
+  if (b == 0.0f || (a_inf && s_nan)) im = 0.0f;
+  return float2(re, im);
+}
+)";
+
+// tanh: (re, im) of tanh(a + ib).  tan z = -i tanh(iz): tanh of
+// (-Im z, Re z), then (im, -re).
+const char kCtanhSource[] = R"(
+    uint i = thread_position_in_grid.x;
+    complex64_t w = z[i];
+    float2 t = mjn_ctanh(w.real, w.imag);
+    out[i] = complex64_t(t.x, t.y);
+)";
+const char kCtanSource[] = R"(
+    uint i = thread_position_in_grid.x;
+    complex64_t w = z[i];
+    float2 t = mjn_ctanh(-w.imag, w.real);
+    out[i] = complex64_t(t.y, -t.x);
+)";
+
+struct CtanhState {
+  std::mutex mu;
+  std::optional<mx::fast::CustomKernelFunction> fn[2];   // tanh, tan
+  std::optional<bool> ok[2];
+};
+
+CtanhState& Ctanh() {
+  static CtanhState* s = new CtanhState();
+  return *s;
+}
+
+// Flat, like fmod_launch: every call is the kernel the probe built.
+mx::array ctanh_launch(const mx::fast::CustomKernelFunction& fn,
+                       const mx::array& x) {
+  const int64_t n = static_cast<int64_t>(x.size());
+  const int tg = static_cast<int>(std::min<int64_t>(n, 256));
+  const mx::Shape flat{static_cast<mx::ShapeElem>(n)};
+  mx::array r = fn({mx::reshape(x, flat)}, {flat}, {mx::complex64},
+                   {static_cast<int>(n), 1, 1}, {tg, 1, 1}, {}, std::nullopt,
+                   false, {})[0];
+  return mx::reshape(r, x.shape());
+}
+
+// The fused-op arm (`ctanh_parts`): an unproven kernel, a zero-size or
+// >2^31-element operand.
+mx::array ctanh_ops(const mx::array& x, bool tan) {
+  if (tan) {
+    auto [tr, ti] = ctanh_parts(mx::negative(mx::imag(x)), mx::real(x));
+    return make_complex(ti, mx::negative(tr));
+  }
+  auto [re, im] = ctanh_parts(mx::real(x), mx::imag(x));
+  return make_complex(re, im);
+}
+
+mx::array complex_tanh(const mx::array& x, bool tan) {
+  if (x.size() == 0 || x.size() >= (size_t{1} << 31)) return ctanh_ops(x, tan);
+  CtanhState& st = Ctanh();
+  std::optional<mx::fast::CustomKernelFunction> fn;
+  {
+    std::lock_guard<std::mutex> lock(st.mu);
+    if (!st.ok[tan].value_or(false)) return ctanh_ops(x, tan);
+    fn = st.fn[tan];
+  }
+  return ctanh_launch(*fn, x);
+}
+
+}  // namespace
+
+bool prove_complex_tanh(bool tan) {
+  CtanhState& st = Ctanh();
+  std::lock_guard<std::mutex> lock(st.mu);
+  if (st.ok[tan].has_value()) return *st.ok[tan];
+  // METALJAX_CTANH_KERNEL=0 keeps the fused-op spelling (the fallback's
+  // own test, tests/test_complex_tan.py).
+  if (const char* v = std::getenv("METALJAX_CTANH_KERNEL");
+      v != nullptr && std::string(v) == "0") {
+    debug_print("complex tanh kernel disabled (METALJAX_CTANH_KERNEL=0)");
+    st.ok[tan] = false;
+    return false;
+  }
+  bool ok = false;
+  std::vector<mx::array> held;   // the probe's arrays, across a retire (gdn.cc)
+  try {
+    if (!st.fn[tan].has_value())
+      st.fn[tan] = mx::fast::metal_kernel(
+          tan ? "mjn_ctan" : "mjn_ctanh", {"z"}, {"out"},
+          tan ? kCtanSource : kCtanhSource, kCtanhHeader);
+    // Built at its first eval, so prove it here, synchronously: values
+    // against double-precision std::tanh within 4 ULP (the small component
+    // at |a| = 20 included -- MLX's kernel answers 0 there), and the
+    // special values bit for bit.  TWICE: fewer than 8 elements bind in the
+    // `constant` address space, more in `device` -- two libraries.
+    const std::complex<float> cases[] = {
+        {0.5f, 1.0f}, {20.0f, 1.0f}, {-3.0f, 2.0f}, {0.2f, 12.5f},
+        {1000.0f, 2.0f}, {INFINITY, INFINITY}, {-0.0f, 2.0f}};
+    auto ulp = [](float g, float w) {
+      int32_t a, b;
+      std::memcpy(&a, &g, 4);
+      std::memcpy(&b, &w, 4);
+      int64_t ka = a < 0 ? -int64_t(a & 0x7fffffff) : a;
+      int64_t kb = b < 0 ? -int64_t(b & 0x7fffffff) : b;
+      return std::llabs(ka - kb);
+    };
+    ok = true;
+    for (int reps : {1, 4}) {
+      std::vector<std::complex<float>> zs;
+      for (int k = 0; k < reps; k++)
+        for (const auto& c : cases)
+          // tan's kernel takes w = (Im c, -Re c): it evaluates tanh at
+          // (-Im w, Re w) = c and stores (Im, -Re) of it.
+          zs.push_back(tan ? std::complex<float>(c.imag(), -c.real()) : c);
+      const int n = static_cast<int>(zs.size());
+      mx::array z = mx::array(reinterpret_cast<const float*>(zs.data()),
+                              {n, 2}, mx::float32);
+      z = mx::reshape(mx::view(z, mx::complex64), {n});
+      mx::array r = ctanh_launch(*st.fn[tan], z);
+      held.insert(held.end(), {z, r});
+      mx::eval(r);
+      const std::complex<float>* v = r.data<std::complex<float>>();
+      for (int k = 0; k < reps; k++) {
+        for (int c = 0; c < 7; c++, v++) {
+          // tanh(c) as the kernel reports it
+          std::complex<float> t =
+              tan ? std::complex<float>(-v->imag(), v->real()) : *v;
+          const std::complex<float> zc = cases[c];
+          if (c < 4) {
+            const std::complex<double> w =
+                std::tanh(std::complex<double>(zc.real(), zc.imag()));
+            ok = ok && ulp(t.real(), static_cast<float>(w.real())) <= 4 &&
+                 ulp(t.imag(), static_cast<float>(w.imag())) <= 4;
+          } else if (c == 4) {   // (1, -0): sin 4 < 0
+            ok = ok && t.real() == 1.0f && t.imag() == 0.0f &&
+                 std::signbit(t.imag());
+          } else if (c == 5) {   // XLA:CPU's (1, +0)
+            ok = ok && t.real() == 1.0f && t.imag() == 0.0f;
+          } else {               // tanh(-0 + 2i): real part -0
+            ok = ok && t.real() == 0.0f && std::signbit(t.real());
+          }
+        }
+      }
+    }
+    debug_print(ok ? std::string("complex ") + (tan ? "tan" : "tanh") +
+                         " kernel proven"
+                   : std::string("complex ") + (tan ? "tan" : "tanh") +
+                         " kernel answered wrong; the fused ops run instead");
+  } catch (const std::exception& e) {
+    retire_after_throw("the complex tanh kernel probe");   // gdn.cc
+    if (is_oom(e)) return false;   // the machine, not the kernel: unproven
+    debug_print(std::string("complex tanh kernel did not build (") +
+                e.what() + "); the fused ops run instead");
+    ok = false;
+  }
+  st.ok[tan] = ok;
+  return ok;
+}
+
 bool Program::step_elementwise(const Entry& e,
                                std::vector<std::optional<mx::array>>& env,
                                bool in_trace) const {
@@ -393,13 +710,28 @@ bool Program::step_elementwise(const Entry& e,
         break;
       }
       // _exp: e^a * (cos b, sin b), with sin's zero kept exact so that
-      // inf * 0 does not become NaN.
+      // inf * 0 does not become NaN.  Where e^a overflows (a > ~88.72) the
+      // product is formed as (e^(a/2) * cos b) * e^(a/2), as StableHLO's
+      // complex-math expander (run by jax when it serializes the module)
+      // forms a top-level complex exp: the result is finite whenever |cos b|
+      // or |sin b| is small enough.  This arm is reached by the complex exps
+      // CHLO's legalization emits after that expansion ran (sinh / cosh:
+      // e^(z + log 1/2) +- e^(-z + log 1/2); XLA:CPU expands those again,
+      // the plugin's parse does not), which otherwise
+      // overflowed to inf in the strip |Re z| in (88.7, 89.4) and wherever
+      // cos / sin of Im z is small.
       mx::array a = mx::real(x), b = mx::imag(x);
       mx::array ex = mx::exp(a);
+      mx::array half = mx::exp(mx::multiply(a, weak(0.5, a)));
+      mx::array big = mx::isinf(ex);
+      mx::array cb = mx::cos(b), sb = mx::sin(b);
       env[e.outs[0]] = make_complex(
-          mx::multiply(ex, mx::cos(b)),
+          mx::where(big, mx::multiply(mx::multiply(half, cb), half),
+                    mx::multiply(ex, cb)),
           mx::where(mx::equal(b, weak(0.0, b)), b,
-                    mx::multiply(ex, mx::sin(b))));
+                    mx::where(big,
+                              mx::multiply(mx::multiply(half, sb), half),
+                              mx::multiply(ex, sb))));
       break;
     }
     case kFloor: env[e.outs[0]] = mx::floor(in(0)); break;
@@ -440,17 +772,22 @@ bool Program::step_elementwise(const Entry& e,
         env[e.outs[0]] = mx::tan(x);
         break;
       }
-      // _tan: C99 says tan(x +- i*inf) = +-i whatever the real part.
-      mx::array im = mx::imag(x);
-      mx::array pole = mx::isinf(im);
-      mx::array safe =
-          mx::where(pole, make_complex(mx::zeros_like(im), im), x);
-      env[e.outs[0]] = mx::where(
-          pole, make_complex(mx::zeros_like(im), mx::sign(im)),
-          mx::tan(safe));
+      // _tan: tan z = -i tanh(iz), iz = (-Im z, Re z) -- XLA:CPU's
+      // rotation of the same formulation (`complex_tanh` above).  C99's
+      // pole rule tan(x +- i*inf) = (+-0, +-1) falls out of the overflow
+      // limit.
+      env[e.outs[0]] = complex_tanh(x, true);
       break;
     }
-    case kTanh: env[e.outs[0]] = mx::tanh(in(0)); break;
+    case kTanh: {
+      const mx::array& x = in(0);
+      if (!is_complex(x.dtype())) {
+        env[e.outs[0]] = mx::tanh(x);
+        break;
+      }
+      env[e.outs[0]] = complex_tanh(x, false);
+      break;
+    }
     case kSquare: env[e.outs[0]] = mx::square(in(0)); break;
 
     case kCbrt: {
@@ -501,10 +838,13 @@ bool Program::step_elementwise(const Entry& e,
       break;
     }
     case kExpm1: {
-      // _expm1 / _expm1_f32: MLX's Metal expm1 kernel is fast-math (worst
-      // relative error 2.0e-5), and exp(x)-1 is ~1 ULP except near zero
-      // where it cancels -- so use expm1 only there. Halves keep their
-      // own expm1, which is already accurate.
+      // _expm1 / _expm1_f32: MLX's Metal expm1 kernel is inaccurate away
+      // from 0 (10-3000 ULP for x >= 0.25: its Cody-Waite reduction drops
+      // ln 2's low part, see dtypes.cc expm1_accurate), and exp(x)-1 is
+      // 1-4 ULP except near zero where it cancels -- so use expm1 only
+      // there. (expm1_accurate, ~1 ULP, is what the complex tanh/tan
+      // fallback uses; moving this op onto it is a separate, measured
+      // change.) Halves keep their own expm1, accurate at their precision.
       const mx::array& x = in(0);
       if (is_complex(x.dtype())) {
         // exp(z)-1 cancels catastrophically; the C99 reconstruction.

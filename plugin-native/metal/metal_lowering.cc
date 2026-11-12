@@ -1482,6 +1482,19 @@ void ProveFloatRemainder(mlir::Operation* op, absl::string_view name) {
   if (dt.has_value()) prove_float_remainder(*dt);
 }
 
+// Complex64 stablehlo.tan / tanh run as one kernel of their own
+// (ops_elementwise.cc `complex_tanh`), proven here like the remainder's.
+void ProveComplexTanh(mlir::Operation* op, absl::string_view name) {
+  if ((name != "stablehlo.tan" && name != "stablehlo.tanh") ||
+      op->getNumResults() != 1)
+    return;
+  auto t = mlir::dyn_cast<mlir::RankedTensorType>(op->getResult(0).getType());
+  if (!t) return;
+  auto c = mlir::dyn_cast<mlir::ComplexType>(t.getElementType());
+  if (!c || !c.getElementType().isF32()) return;
+  prove_complex_tanh(name == "stablehlo.tan");
+}
+
 // reduce_window's own materialization cap (tape.py `_WINDOW_MAX`); above it
 // the Python handler raises, so the tape declines instead of asking MLX for a
 // view with more elements than the device can hold.
@@ -10828,6 +10841,7 @@ absl::Status Lowering::LowerOpImpl(mlir::Operation* op) {
   std::vector<int> outs{Bind(op->getResult(0))};
   TaintResults(op, name, ins, outs);
   ProveFloatRemainder(op, name);
+  ProveComplexTanh(op, name);
   // The subnormal-divisor fold's facts about the new slot.
   if (kSubnormalDivFold && name == "stablehlo.select" && ins.size() == 3 &&
       ElementName(op->getResult(0)) == std::string("f32")) {
@@ -12591,6 +12605,7 @@ absl::StatusOr<int> Lowering::LowerMoeNode(const MoeMatch& m,
       }
       ASSIGN_OR_RETURN(int opcode, Opcode(name));
       ProveFloatRemainder(node.op, name);
+      ProveComplexTanh(node.op, name);
       Emit(opcode, std::move(ins), {s}, std::move(attrs), std::nullopt, 0, {},
            {}, {}, RegridOf(node.op, name));
       return s;

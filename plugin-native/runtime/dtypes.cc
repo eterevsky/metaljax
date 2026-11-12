@@ -10,6 +10,7 @@
 #include "program.h"
 
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -442,11 +443,77 @@ mx::array cabs(const mx::array& z) {
                    mx::full(a.shape(), kInf, mx::float32), out);
 }
 
-// _expm1_f32: MLX's Metal expm1 kernel is fast-math; exp(x)-1 is ~1 ULP
-// except near zero where it cancels, so expm1 is used only there.
+// _expm1_f32: MLX's Metal expm1 kernel is inaccurate away from 0 (see
+// expm1_accurate); exp(x)-1 is ~1-4 ULP except near zero where it cancels,
+// so MLX's expm1 is used only there (|x| < 0.25, where it is ~1 ULP).
 mx::array expm1_f32(const mx::array& x) {
   return mx::where(mx::less(mx::abs(x), weak(0.25, x)), mx::expm1(x),
                    mx::subtract(mx::exp(x), weak(1.0, x)));
+}
+
+// expm1 to ~1 ULP from real ops: Norbert Juffa's expm1f -- the algorithm
+// of MLX's own kernel (kernels/expm1f.h) -- with the second Cody-Waite term
+// of the ln 2 reduction that MLX's copy drops.  Without it the reduced
+// argument is off by j * 1.4e-6 and MLX's mx::expm1 measures 10-3000 ULP
+// for x >= 0.25 (72 at 0.4, 336 at 9.7, 3068 at 88.7; negative x up to 35),
+// 1 ULP only for |x| < 0.35 where j = 0 (and used there).  No fma: ln2_hi has 15
+// significant bits, so j * ln2_hi is exact for |j| <= 128, and the
+// polynomial is evaluated with separate multiply / add (contraction by the
+// Metal compiler would only make it more accurate).  Overflow, -1 below
+// x = -87, inf / -inf / NaN / -0 as expm1's.
+//
+// Every constant goes through `c`: mx::compile bakes a rank-0 leaf into the
+// fused kernel's source as a `%.7g` literal, which moves ln2_hi
+// (0.6931457519531250 -> 0.6931458) and some coefficients by an ULP or more
+// -- enough to make j * ln2_hi inexact and the compiled expm1 64-128 ULP off
+// at x ~ 30..88 while the eager one is 1 ULP.  A value `%.7g` does not
+// round-trip rides in a one-element buffer reshaped to rank 0 per call, the
+// lowering's own rank-0 rule (ops_shape.cc kConstant).
+mx::array expm1_accurate(const mx::array& x) {
+  const mx::array a = mx::astype(x, mx::float32);
+  auto c = [](float v) {
+    char text[32];
+    std::snprintf(text, sizeof(text), "%.7g", static_cast<double>(v));
+    if (std::strtod(text, nullptr) == static_cast<double>(v))
+      return mx::array(v, mx::float32);
+    return mx::reshape(mx::array(&v, mx::Shape{1}, mx::float32), mx::Shape{});
+  };
+  // j = rint(a / ln 2), kept where 2^(j-1) is a normal float
+  const mx::array j =
+      mx::clip(mx::round(mx::multiply(a, c(1.442695f))), c(-125.0f), c(128.0f));
+  // f = a - j ln 2 in two exact-product steps (Cody-Waite)
+  mx::array f = mx::subtract(a, mx::multiply(j, c(6.93145752e-1f)));
+  f = mx::subtract(f, mx::multiply(j, c(1.42860677e-6f)));
+  // r ~ (expm1(f) - f) / f^2 on [-ln2/2, ln2/2]
+  const mx::array s = mx::multiply(f, f);
+  mx::array r = c(1.97350979e-4f);
+  for (float k : {1.39309070e-3f, 8.33343994e-3f, 4.16668020e-2f,
+                  1.66666716e-1f, 4.99999970e-1f})
+    r = mx::add(mx::multiply(r, f), c(k));
+  const mx::array j_is1 = mx::equal(j, c(1.0f));
+  const mx::array u = mx::where(j_is1, mx::add(f, c(0.5f)), f);
+  const mx::array v = mx::add(mx::multiply(r, s), u);
+  // t = 2^(j-1); expm1 = 2 (v t + (t - 0.5)).  pow(2, n) is exact for every
+  // integral n in [-126, 127] on this GPU (round2/probes/mx_expm1.cc checks
+  // all of them, eager and compiled); unlike building t from its exponent
+  // bits, it keeps the whole composition in one fused kernel (a bitcast
+  // view splits the mx::compile graph, ~1.7x the time at 1e7 elements).
+  const mx::array t = mx::power(c(2.0f), mx::subtract(j, c(1.0f)));
+  const mx::array half = c(0.5f);
+  const mx::array y = mx::subtract(t, half);
+  const mx::array xc = mx::subtract(mx::subtract(t, y), half);
+  mx::array out = mx::add(mx::add(mx::multiply(v, t), xc), y);
+  out = mx::add(out, out);
+  out = mx::where(j_is1, mx::add(v, v), out);
+  // j == 0 (|x| < ~0.347): MLX's kernel is right there and, with its fma
+  // polynomial, correctly rounded more often than this non-fma one -- the
+  // difference shows near tanh's poles, where -e1 e2 = 4a^2 + ... meets a
+  // small 4 cos^2 b (FIX7 vs FIX3: 3468 vs 292 components over CPU + 2).
+  out = mx::where(mx::equal(j, c(0.0f)), mx::expm1(a), out);
+  out = mx::where(mx::greater(a, c(88.8f)), c(std::numeric_limits<float>::infinity()), out);
+  out = mx::where(mx::less(a, c(-87.0f)), c(-1.0f), out);
+  // expm1(+-0) = +-0 (the reduction's -0 - (-0) is +0)
+  return mx::where(mx::equal(a, c(0.0f)), a, out);
 }
 
 // _csqrt: Kahan's rearrangement of the C99 formula. The textbook
@@ -479,6 +546,55 @@ mx::array csqrt(const mx::array& z) {
       make_complex(mx::multiply(re, unscale), mx::multiply(im, unscale));
   return mx::where(mx::logical_and(mx::isfinite(x), mx::isfinite(y)), out,
                    mx::sqrt(z));
+}
+
+// _ctanh: complex tanh from real ops, the formulation XLA:CPU's elemental
+// emitter uses (EmitComplexUnaryOp kTanh), so the two backends round alike.
+// The fused-op fallback of ops_elementwise.cc `complex_tanh`, whose kernel
+// spells the same arithmetic in one pass:
+//   tanh(a+ib) = (e^2a - e^-2a + 4i sin b cos b) / (e^2a + e^-2a + 2cos 2b)
+// with e^2a - e^-2a = expm1(2a) - expm1(-2a) (no cancellation near a = 0),
+// e^2a + e^-2a - 2 = -expm1(2a) expm1(-2a) and 2 + 2cos 2b = 4cos^2 b (no
+// cancellation where the denominator nears zero).  MLX's kernel computes
+// tan b (1 - tanh^2 a) / (1 + ...) for the imaginary part, which cancels
+// once tanh a rounds toward 1 (|a| > ~2) and is exactly 0 from |a| ~ 9.
+// Once the exponential overflows, the real part is its limit +-1 and the
+// imaginary part 4 sin b cos b / inf a correctly signed zero.  Special
+// values follow XLA:CPU's selects bit for bit, including its +0 imaginary
+// part for b = -0 (C99's conj symmetry would give -0; MLX's kernel gave +0
+// too).
+std::pair<mx::array, mx::array> ctanh_parts(const mx::array& a,
+                                            const mx::array& b) {
+  const mx::array two_a = mx::add(a, a);
+  // A true expm1, as XLA:CPU's: expm1_f32's exp(x)-1 arm is 3-4 ULP on
+  // 0.25 <= |x| < 3, and MLX's own kernel is worse there (expm1_accurate).
+  const mx::array e1 = expm1_accurate(two_a);
+  const mx::array e2 = expm1_accurate(mx::negative(two_a));
+  const mx::array real_num = mx::subtract(e1, e2);
+  const mx::array cb = mx::cos(b), sb = mx::sin(b);
+  const mx::array four = mx::array(4.0f, mx::float32);
+  const mx::array imag_num = mx::multiply(four, mx::multiply(cb, sb));
+  const mx::array exp_sum_m2 = mx::negative(mx::multiply(e1, e2));
+  const mx::array denom =
+      mx::add(exp_sum_m2, mx::multiply(mx::multiply(cb, cb), four));
+  const mx::array inf = mx::array(static_cast<float>(kInf), mx::float32);
+  const mx::array one = mx::array(1.0f, mx::float32);
+  // copysign(1, a): read the sign bit (-0 counts).
+  const mx::array a_neg = mx::less(mx::view(a, mx::int32),
+                                   mx::array(0, mx::int32));
+  const mx::array limit = mx::where(a_neg, mx::negative(one), one);
+  mx::array re = mx::where(mx::equal(exp_sum_m2, inf), limit,
+                           mx::divide(real_num, denom));
+  mx::array im = mx::divide(imag_num, denom);
+  const mx::array a_inf = mx::isinf(a);
+  const mx::array sin2b_nan = mx::isnan(imag_num);
+  re = mx::where(mx::logical_and(sin2b_nan, mx::logical_not(a_inf)),
+                 mx::full(a.shape(), std::nanf(""), mx::float32), re);
+  const mx::array zero = mx::array(0.0f, mx::float32);
+  im = mx::where(mx::logical_or(mx::equal(b, zero),
+                                mx::logical_and(a_inf, sin2b_nan)),
+                 zero, im);
+  return {re, im};
 }
 
 std::vector<std::pair<std::string, int>> dtype_codes() {

@@ -216,6 +216,9 @@ mx::array e8m0_code(const mx::array& u);
 // when it would not build or answered wrong -- the handler then runs the
 // fused-op spelling, which is exact only where MLX does not fuse it.
 bool prove_float_remainder(mx::Dtype dt);
+// complex64 tanh (tan = true: tan) as one kernel, built and proven once at
+// lowering (ops_elementwise.cc); false = the fused-op spelling runs.
+bool prove_complex_tanh(bool tan);
 
 bool is_bool(const mx::Dtype& d);
 bool is_float(const mx::Dtype& d);
@@ -247,7 +250,11 @@ mx::array total_order_key(const mx::array& x);
 mx::array make_complex(mx::array re, mx::array im);
 mx::array cabs(const mx::array& z);
 mx::array expm1_f32(const mx::array& x);
+mx::array expm1_accurate(const mx::array& x);
 mx::array csqrt(const mx::array& z);
+// (re, im) of tanh(a + ib), a and b f32 (XLA:CPU's formulation).
+std::pair<mx::array, mx::array> ctanh_parts(const mx::array& a,
+                                            const mx::array& b);
 
 // --------------------------------------------------------------------------
 // runtime disciplines (M3)

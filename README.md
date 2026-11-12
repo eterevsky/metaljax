@@ -281,8 +281,19 @@ individually examined and classified with evidence
   transcendentals (log/trig/hyperbolic family) follow MLX's kernel
   semantics rather than C99. Finite inputs match CPU; full C99 pole
   behavior would need per-element branches in hot paths (policy: not
-  worth the slowdown). `sqrt`/`rsqrt`/`exp`/`expm1`/`tan`/`abs`/`sign`
-  are rebuilt and exact.
+  worth the slowdown). `sqrt`/`rsqrt`/`exp`/`expm1`/`abs`/`sign`
+  are rebuilt for C99 special values (their remaining accuracy gaps are
+  listed in `notes/complex-tan-2026-11.md`); `tan`/`tanh` are computed in
+  XLA:CPU's own formulation, as one Metal kernel with its own expm1 and
+  sin/cos (the GPU's real cos/sin are 2-3 ULP, and tanh's 4cos^2(Im z)
+  denominator doubles that wherever |Re z| is small), so both components
+  stay within 3 ULP of the correctly rounded value across the plane
+  (XLA:CPU 4-5; MLX's kernel lost the small one once |Re|, resp. |Im|,
+  passed ~2) and the special values are XLA:CPU's. The kernel does not fuse
+  with its neighbours: complex tanh inside a compiled loop body or a fused
+  chain costs 1.3-4x the old lowering, growing with array size (4x at 1e7
+  elements per step); complex tan got 3-5x faster. The cost table is in
+  the notes.
 
 **Remaining audited gaps** (every one re-examined during the 0.11.0
 parity campaign and approved as-is; each carries evidence in
