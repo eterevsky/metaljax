@@ -144,7 +144,7 @@ fixes are held outside main because they fail on the shipped MLX: `test_cumulati
 
 | Gap | Detail |
 |---|---|
-| **Pooling size cap** | `lax.reduce_window` declines at compile ("reduce_window materialization too large") when output elements x window elements > 2e8. A ResNet stem 3x3/2 max pool on 112x112x64 stops compiling at batch 111; a VGG 2x2 pool on 224x224x64 at batch 63. The **avg-pool gradient** stops ~4x earlier (batch 28 / 16). No knob lifts it. A `reshape(...).max(...)` rewrite compiles at batch 8192. Small images are far from the cap. |
+| **Pooling size cap** (FIXED 2026-11-12, notes/pooling-size-cap-2026-11.md: every such program compiles and matches CPU, tested to batch 8192) | `lax.reduce_window` declined at compile ("reduce_window materialization too large") when output elements x window elements > 2e8. A ResNet stem 3x3/2 max pool on 112x112x64 stops compiling at batch 111; a VGG 2x2 pool on 224x224x64 at batch 63. The **avg-pool gradient** stops ~4x earlier (batch 28 / 16). No knob lifts it. A `reshape(...).max(...)` rewrite compiles at batch 8192. Small images are far from the cap. |
 | f64 values under x64 | `jnp.array(..., float64)` and any jit that touches an f64 value raise. Kept by decision (section 7); the README text that promised pass-through and `METALJAX_F64=downcast` (which no plugin or loader code reads) was corrected on 2026-11-11. `jax.device_put` of an f64 NumPy array is still accepted and stored as f32. |
 | DLPack export | `np.from_dlpack(metal_array)` and `jax.dlpack.from_dlpack(metal_array)` raise; `np.asarray` works. Refused by jax/jaxlib. |
 | Persistent compilation cache | `jax_compilation_cache_dir` has no effect and prints nothing. Two blockers: jax's platform list (tpu/gpu/cpu/neuron) and no `SerializeExecutable` in the plugin. |
@@ -156,7 +156,8 @@ fixes are held outside main because they fail on the shipped MLX: `test_cumulati
   `unique_indices=True` is passed. `add` / `set` / `min` / `max` / real `multiply` work at 1e6 rows.
 - `lax.rng_uniform` (legacy; `jax.random` works).
 - `lax.reduce_precision` with exponent bits > 8 and mantissa < 23, or on an f8/f6/f4 operand.
-- `lax.reduce_window` with negative padding.
+- `lax.select_and_scatter` with negative padding (jax never emits it; `lax.reduce_window` with
+  negative padding works since 2026-11-12).
 - `jax.scipy.linalg.qr(pivoting=True)`; `sparse.linalg.spsolve`; `buffer_callback`;
   `memoryview(array)`; `serialize_executable`; memory kind `unpinned_host`; user `jax.ffi` targets;
   tiled layouts; 64-bit THREE_FRY `rng_bit_generator` (x64); XlaTransform; the private async
@@ -264,7 +265,7 @@ Still open:
 | algsimp | `x * mask` and the other XLA simplifier folds | deferred past 0.12.0; the `x * mask` rule first (section 7, answer 7) |
 | stagepool | out-of-memory near the limit | queued |
 | MLX fusion bug #8 | the 2 sparse failures and the scatter-add risk | no item; check after the MLX update |
-| `j012-pool`, `j012-lu`, `j012-ctan` | the pooling cap; `solve` / `inv` speed and the shard_map failure; complex `tan` / `tanh` | started 2026-11-11 |
+| `j012-pool`, `j012-lu`, `j012-ctan` | the pooling cap; `solve` / `inv` speed and the shard_map failure; complex `tan` / `tanh` | all three on main 2026-11-12 (notes/pooling-size-cap-2026-11.md, host-lu-2026-11.md, complex-tan-2026-11.md) |
 | Deferred past 0.12.0 (section 7, answer 5) | duplicate-index set, compilation cache, `geqp3`, `spsolve`, uint32 slice starts, XlaTransform, `sqrtm` | no items |
 | Release steps | gate tooling still names jax 0.11.2; whitelist file to build and vet; README is stale; candidate, A/B battery, gate, wheel | after the fixes |
 

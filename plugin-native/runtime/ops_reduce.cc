@@ -10,6 +10,7 @@
 
 #include "program.h"
 
+#include <cstdlib>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -101,6 +102,14 @@ mx::array monoid_identity(int64_t kind, mx::Dtype dt) {
 // the materialization at the end, which is not an optimization but a
 // workaround: MLX 0.32 reductions over a strided view read stale device
 // memory once the reshape folds the window block into a non-unit stride.
+//
+// That materialization is [out..., window] elements.  A monoid window and
+// select_and_gather_add's select do not materialize at all where the
+// lowering chose the FOLD (mode 5, `window_fold`; mode 1 with a fold,
+// `select_gather_fold`), and past the one-piece cap the rest runs in SLABS
+// along one output dimension (metal_lowering.cc `DecideWindow`,
+// `PlanSlabs`), each slab a view of the same padded operand at an offset,
+// evaluated before the next is built (`over_slabs`).
 
 struct WindowPlan {
   struct Dil {
@@ -117,6 +126,9 @@ struct WindowPlan {
   mx::Shape flat;      // out_sizes + [prod(window)]
   bool empty = false;
   mx::Shape out_sizes;
+  std::vector<int> wd, st, wdl;   // window dims, strides, window dilations
+  int slab_dim = -1;              // -1: one piece
+  int64_t slab_rows = 0;
 };
 
 WindowPlan read_window_plan(Cursor& c) {
@@ -139,10 +151,18 @@ WindowPlan read_window_plan(Cursor& c) {
   p.flat = c.shp();
   p.empty = c.flag();
   p.out_sizes = c.shp();
+  p.wd = c.vec();
+  p.st = c.vec();
+  p.wdl = c.vec();
+  p.slab_dim = static_cast<int>(c.next());
+  p.slab_rows = c.next();
   return p;
 }
 
-mx::array extract_windows(const WindowPlan& p, mx::array x,
+// The operand as the windows see it: base-dilated (holes of the init), then
+// padded with the init -- a NEGATIVE width cropping that side first, which
+// mx::pad cannot do.  Not made contiguous: the fold slices it as it is.
+mx::array prepare_windows(const WindowPlan& p, mx::array x,
                           const mx::array& init) {
   for (const WindowPlan::Dil& d : p.dils) {
     // Holes of the init value, the operand written into every b-th slot.
@@ -156,15 +176,337 @@ mx::array extract_windows(const WindowPlan& p, mx::array x,
     x = mx::slice(holes, start, stop);
   }
   if (p.padded) {
-    std::vector<int> ax(p.lo.size());
+    std::vector<int> lo = p.lo, hi = p.hi;
+    bool crop = false;
+    for (size_t i = 0; i < lo.size(); i++)
+      crop = crop || lo[i] < 0 || hi[i] < 0;
+    if (crop) {
+      mx::Shape start(lo.size(), 0), stop = x.shape();
+      bool grow = false;
+      // A crop past the whole axis into the far side's positive pad (size
+      // 10, pad (-12, +5)) leaves that pad longer than the plan's extent
+      // (5 vs 3): harmless, every element along that axis is the init.
+      for (size_t i = 0; i < lo.size(); i++) {
+        start[i] = std::max(0, -lo[i]);
+        stop[i] = std::max(start[i], stop[i] - std::max(0, -hi[i]));
+        lo[i] = std::max(0, lo[i]);
+        hi[i] = std::max(0, hi[i]);
+        grow = grow || lo[i] > 0 || hi[i] > 0;
+      }
+      x = mx::slice(x, start, stop);
+      if (!grow) return x;
+    }
+    std::vector<int> ax(lo.size());
     for (size_t i = 0; i < ax.size(); i++) ax[i] = static_cast<int>(i);
-    x = mx::pad(x, ax, mx::Shape(p.lo.begin(), p.lo.end()),
-                mx::Shape(p.hi.begin(), p.hi.end()),
-                mx::astype(init, x.dtype()), "constant");
+    x = mx::pad(x, ax, mx::Shape(lo.begin(), lo.end()),
+                mx::Shape(hi.begin(), hi.end()), mx::astype(init, x.dtype()),
+                "constant");
   }
-  x = mx::contiguous(x);   // as_strided needs row-contiguous storage
-  return mx::contiguous(
-      mx::reshape(mx::as_strided(x, p.view_shape, p.view_strides, 0), p.flat));
+  return x;
+}
+
+// The windows of output indices [r0, r1) along the slab dimension (all of
+// them when the plan has none), materialized: a view of the contiguous
+// prepared operand at the slab's offset, so every slab shares the plan's
+// strides.
+mx::array window_view(const WindowPlan& p, const mx::array& xc, int64_t r0,
+                      int64_t r1) {
+  if (p.slab_dim < 0)
+    return mx::contiguous(
+        mx::reshape(mx::as_strided(xc, p.view_shape, p.view_strides, 0),
+                    p.flat));
+  const size_t d = static_cast<size_t>(p.slab_dim);
+  mx::Shape shape = p.view_shape, flat = p.flat;
+  shape[d] = flat[d] = static_cast<mx::ShapeElem>(r1 - r0);
+  const int64_t off = r0 * p.view_strides[d];
+  return mx::contiguous(mx::reshape(
+      mx::as_strided(xc, shape, p.view_strides, static_cast<size_t>(off)),
+      flat));
+}
+
+// `per_slab(r0, r1)` once per slab, each of its results joined along the
+// slab dimension; once, over everything, for a plan without slabs.  The
+// slabs are SEQUENTIAL in memory: each one's results are evaluated before
+// the next slab is built, so only one slab's window copy is ever alive
+// (its buffer goes back to MLX's cache for the next).  A slabbed entry is
+// impure at lowering (metal_lowering.cc `WindowIsSlabbed`), so it is never
+// traced; were one ever traced the slabs would still be correct, only all
+// alive at once.
+template <typename F>
+std::vector<mx::array> over_slabs(int dim, int64_t rows, int64_t total,
+                                  bool in_trace, F&& per_slab) {
+  if (dim < 0) return per_slab(0, total);
+  std::vector<std::vector<mx::array>> parts;
+  for (int64_t r0 = 0; r0 < total; r0 += rows) {
+    std::vector<mx::array> part = per_slab(r0, std::min(r0 + rows, total));
+    if (!in_trace) mx::eval(part);
+    parts.push_back(std::move(part));
+  }
+  std::vector<mx::array> outs;
+  for (size_t j = 0; j < parts[0].size(); j++) {
+    std::vector<mx::array> cat;
+    cat.reserve(parts.size());
+    for (const auto& part : parts) cat.push_back(part[j]);
+    outs.push_back(mx::concatenate(cat, dim));
+  }
+  return outs;
+}
+
+// The strided slice of `x` that window offset `off` (per dimension) reads
+// for every output at once: x[off*wdil :: stride], out_sizes long.
+mx::array offset_slice(const mx::array& x, const std::vector<int>& off,
+                       const std::vector<int>& wdl, const std::vector<int>& st,
+                       const mx::Shape& out) {
+  const size_t r = off.size();
+  mx::Shape start(r), stop(r), strides(r);
+  for (size_t i = 0; i < r; i++) {
+    start[i] = off[i] * wdl[i];
+    stop[i] = start[i] + (out[i] - 1) * st[i] + 1;
+    strides[i] = st[i];
+  }
+  return mx::slice(x, start, stop, strides);
+}
+
+// `x` cut to [start, start + len) along `axis`.
+mx::array axis_slice(const mx::array& x, size_t axis, int64_t start,
+                     int64_t len) {
+  mx::Shape a(x.ndim(), 0), b = x.shape();
+  a[axis] = static_cast<mx::ShapeElem>(start);
+  b[axis] = static_cast<mx::ShapeElem>(start + len);
+  return mx::slice(x, a, b);
+}
+
+// One window dimension of a monoid fold by DOUBLING: S_m[j], the fold of m
+// consecutive (dilation-spaced) elements from j, gives S_2m[j] = S_m[j] .
+// S_m[j + m*dl]; the result folds in the S_m of every set bit of w, lowest
+// first, each shifted past what is already covered.  2 log2(w) combines in
+// place of w, at stride 1 along `axis` (the window stride is taken by one
+// slice at the end), never more than three arrays of `acc`'s size alive.
+mx::array doubling_fold(int64_t kind, const mx::array& acc, size_t axis,
+                        int64_t w, int64_t dl, int64_t st, int64_t out) {
+  const int64_t len = static_cast<int64_t>(acc.shape()[axis]);
+  const int64_t keep = len - (w - 1) * dl;   // the stride-1 window starts
+  std::optional<mx::array> r;
+  mx::array s = acc;
+  int64_t m = 1, covered = 0;
+  for (int64_t bits = w;;) {
+    if (bits & 1) {
+      mx::array piece = axis_slice(s, axis, covered * dl, keep);
+      r = r.has_value() ? reduce_combine(kind, *r, piece) : piece;
+      covered += m;
+    }
+    bits >>= 1;
+    if (bits == 0) break;
+    const int64_t sl = static_cast<int64_t>(s.shape()[axis]) - m * dl;
+    s = reduce_combine(kind, axis_slice(s, axis, 0, sl),
+                       axis_slice(s, axis, m * dl, sl));
+    m *= 2;
+  }
+  if (st == 1 && keep == out) return *r;
+  mx::Shape a(acc.ndim(), 0), b = r->shape(), strides(acc.ndim(), 1);
+  b[axis] = static_cast<mx::ShapeElem>((out - 1) * st + 1);
+  strides[axis] = static_cast<mx::ShapeElem>(st);
+  return mx::slice(*r, a, b, strides);
+}
+
+// Mode 5, the fold: a monoid window as a combine over its offsets, never
+// materializing [out x window].  `sequential` combines the offsets in
+// row-major window order from the first -- bit for bit what the
+// materializing arm's MLX row reduce computed (XLA:CPU's own order depends
+// on the shape; notes/pooling-size-cap-2026-11.md), except a complex
+// product's rounding and WHICH zero a float max / min returns when a window
+// holds both -0 and +0 (equal values; tests/test_pooling.py
+// `test_eager_one_piece_signed_zeros`); otherwise one
+// window dimension at a time (separable: sum(wd) combines, not prod(wd)),
+// the dimension that shrinks the most first, a dimension longer than
+// `lin_max` by doubling (`doubling_fold`).  The init is folded in once,
+// last, as the windowed arm folds it.  Every type folds in its own
+// precision, as XLA:CPU's window sum of an f16 / bf16 rounds per step.
+mx::array window_fold(const WindowPlan& p, int64_t kind, bool sequential,
+                      int64_t lin_max, const mx::array& x,
+                      const mx::array& init) {
+  mx::array P = prepare_windows(p, x, init);
+  const size_t r = p.wd.size();
+  mx::array acc = P;
+  if (sequential) {
+    std::vector<int> off(r, 0);
+    std::optional<mx::array> a;
+    int64_t wflat = 1;
+    for (int w : p.wd) wflat *= w;
+    for (int64_t k = 0; k < wflat; k++) {
+      mx::array s = offset_slice(P, off, p.wdl, p.st, p.out_sizes);
+      a = a.has_value() ? reduce_combine(kind, *a, s) : s;
+      for (size_t i = r; i-- > 0;) {   // row-major increment
+        if (++off[i] < p.wd[i]) break;
+        off[i] = 0;
+      }
+    }
+    acc = *a;
+  } else {
+    std::vector<size_t> order(r);
+    for (size_t i = 0; i < r; i++) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+      return static_cast<int64_t>(P.shape()[a]) * p.out_sizes[b] >
+             static_cast<int64_t>(P.shape()[b]) * p.out_sizes[a];
+    });
+    for (size_t i : order) {
+      if (p.wd[i] == 1 && p.st[i] == 1 && acc.shape()[i] == p.out_sizes[i])
+        continue;
+      if (p.wd[i] > lin_max) {
+        acc = doubling_fold(kind, acc, i, p.wd[i], p.wdl[i], p.st[i],
+                            p.out_sizes[i]);
+        continue;
+      }
+      std::vector<int> off(r, 0), wdl(r, 1), st(r, 1);
+      mx::Shape out = acc.shape();
+      out[i] = p.out_sizes[i];
+      wdl[i] = p.wdl[i];
+      st[i] = p.st[i];
+      std::optional<mx::array> a;
+      for (int k = 0; k < p.wd[i]; k++) {
+        off[i] = k;
+        mx::array s = offset_slice(acc, off, wdl, st, out);
+        a = a.has_value() ? reduce_combine(kind, *a, s) : s;
+      }
+      acc = *a;
+    }
+  }
+  return reduce_combine(kind, acc, init);
+}
+
+// What a window position that is not data (padding, a base-dilation gap)
+// holds for a SELECT fold: a key no element ever loses to -- -inf for a
+// maximum, +inf for a minimum (every float key, the emulated grids
+// included, is stored in a type that has them; bool's two extremes), and
+// for an integer key the init, which `MatchSelectGather` proved the order
+// identity.  So a hole never wins against data, which is XLA:CPU's reading
+// (it skips holes) for every window but one whose data ends in a NaN.
+mx::array select_loser(bool is_max, mx::Dtype dt, const mx::array& init) {
+  if (is_bool(dt)) return mx::array(!is_max, dt);
+  if (mx::issubdtype(dt, mx::floating))
+    return mx::array(is_max ? -std::numeric_limits<float>::infinity()
+                            : std::numeric_limits<float>::infinity(),
+                     dt);
+  return mx::astype(init, dt);
+}
+
+// select_and_gather_add as XLA folds jax's reducer: the accumulator pair
+// starts at the inits, and a candidate replaces it wherever
+// `compare(GE|LE, acc_key, key)` does NOT hold -- so the first of equal
+// maxima wins, and a NaN key gives way to the next element.  `sequential`:
+// every offset in row-major window order (exact).  Otherwise one window
+// dimension at a time, the LAST first, from each row's first element, the
+// inits folded last (they come first in XLA's order, and win only where
+// GE / LE holds against the window's winner): the same winner on ordered
+// data, the first maximum in row-major order.  O(operand + result), never
+// [out x window].
+std::pair<mx::array, mx::array> select_gather_fold(
+    const WindowPlan& p, bool is_max, bool sequential, const mx::array& key,
+    const mx::array& val, const mx::array& kinit, const mx::array& vinit) {
+  const mx::array k0 = mx::astype(kinit, key.dtype());
+  const mx::array v0 = mx::astype(vinit, val.dtype());
+  const mx::array K = prepare_windows(p, key, select_loser(is_max, key.dtype(),
+                                                           k0));
+  const mx::array V = prepare_windows(p, val, v0);
+  const size_t r = p.wd.size();
+  auto holds = [&](const mx::array& a, const mx::array& b) {
+    return is_max ? mx::greater_equal(a, b) : mx::less_equal(a, b);
+  };
+  if (sequential) {
+    mx::array bk = k0, bv = v0;
+    std::vector<int> off(r, 0);
+    int64_t wflat = 1;
+    for (int w : p.wd) wflat *= w;
+    for (int64_t k = 0; k < wflat; k++) {
+      mx::array ck = offset_slice(K, off, p.wdl, p.st, p.out_sizes);
+      mx::array cv = offset_slice(V, off, p.wdl, p.st, p.out_sizes);
+      mx::array keep = holds(bk, ck);
+      bk = mx::where(keep, bk, ck);
+      bv = mx::where(keep, bv, cv);
+      for (size_t i = r; i-- > 0;) {   // row-major increment
+        if (++off[i] < p.wd[i]) break;
+        off[i] = 0;
+      }
+    }
+    return {mx::broadcast_to(bk, p.out_sizes), mx::broadcast_to(bv, p.out_sizes)};
+  }
+  mx::array bk = K, bv = V;
+  for (size_t i = r; i-- > 0;) {
+    if (p.wd[i] == 1 && p.st[i] == 1 && bk.shape()[i] == p.out_sizes[i])
+      continue;
+    std::vector<int> off(r, 0), wdl(r, 1), st(r, 1);
+    mx::Shape out = bk.shape();
+    out[i] = p.out_sizes[i];
+    wdl[i] = p.wdl[i];
+    st[i] = p.st[i];
+    std::optional<mx::array> nk, nv;
+    for (int k = 0; k < p.wd[i]; k++) {
+      off[i] = k;
+      mx::array ck = offset_slice(bk, off, wdl, st, out);
+      mx::array cv = offset_slice(bv, off, wdl, st, out);
+      if (!nk.has_value()) {
+        nk = ck;
+        nv = cv;
+      } else {
+        mx::array keep = holds(*nk, ck);
+        nk = mx::where(keep, *nk, ck);
+        nv = mx::where(keep, *nv, cv);
+      }
+    }
+    bk = *nk;
+    bv = *nv;
+  }
+  mx::array init_wins = holds(k0, bk);
+  return {mx::where(init_wins, k0, bk), mx::where(init_wins, v0, bv)};
+}
+
+// The transient bytes one window entry builds, admitted to the memory
+// governor before an EAGER evaluation (a traced one has no arrays yet) when
+// it is large enough to matter: an over-the-line request surfaces as a clean
+// RESOURCE_EXHAUSTED instead of an allocation the machine cannot back.
+void admit_window_transient(bool in_trace, int64_t bytes) {
+  if (!in_trace && bytes >= (int64_t{64} << 20))
+    governor_admit(bytes, MemWhere::kExecute);
+}
+
+int64_t nbytes_of(const mx::Shape& shape, mx::Dtype dt) {
+  int64_t n = static_cast<int64_t>(dt.size());
+  for (auto s : shape) n *= s;
+  return n;
+}
+
+// The shape `prepare_windows` gives `shape`, from the plan alone (no arrays
+// built): each base-dilated axis cut to its kept extent, then each side
+// cropped (negative) or padded (positive).
+mx::Shape prepared_shape(const WindowPlan& p, mx::Shape s) {
+  for (const WindowPlan::Dil& d : p.dils)
+    s[static_cast<size_t>(d.axis)] = d.end;
+  if (p.padded)
+    for (size_t i = 0; i < s.size() && i < p.lo.size(); i++) {
+      const int64_t start = std::max(0, -p.lo[i]);
+      const int64_t stop =
+          std::max<int64_t>(start, s[i] - std::max(0, -p.hi[i]));
+      s[i] = static_cast<mx::ShapeElem>(stop - start + std::max(0, p.lo[i]) +
+                                        std::max(0, p.hi[i]));
+    }
+  return s;
+}
+
+// An EAGER sequential monoid fold dispatches one slice and one combine per
+// window offset (18 kernels for 3x3); the materializing arm's ~4 are cheaper
+// op by op while the window copy is small.  The sequential fold computes the
+// same VALUES as that arm's MLX row reduce, bit for bit apart from the sign
+// of a zero a float max / min picks among -0 and +0
+// (notes/pooling-size-cap-2026-11.md), so op by op a window copy up to this
+// many bytes is materialized in one piece; a compiled graph always folds
+// (MLX fuses the combines there).  The cost walk charges the fold either
+// way (conservative).
+int64_t eager_one_piece_bytes() {
+  static const int64_t v = [] {
+    const char* e = std::getenv("METALJAX_WINDOW_EAGER_ONE_PIECE_BYTES");
+    return e != nullptr && *e != 0 ? std::atoll(e) : int64_t{8} << 20;
+  }();
+  return v;
 }
 
 }  // namespace
@@ -318,41 +660,140 @@ bool Program::step_reduce(const Entry& e,
               mx::astype(in(n + i), in(i).dtype()), plan.out_sizes);
         break;
       }
-      // Modes 0-2 read a window's holes (padding, base-dilation gaps) as
-      // init values, the StableHLO spec's reading; 3 and 4 are the
+      // Modes 0-2 and 5 read a window's holes (padding, base-dilation gaps)
+      // as init values, the StableHLO spec's reading; 3 and 4 are the
       // METALJAX_REDUCE_WINDOW_SKIP_HOLES prototype's monoid and generic
       // arms, which skip them as XLA:CPU does (metal_lowering.cc
       // `kSkipWindowHoles`; never emitted by default).
       const int64_t mode = c.next();
       const int last = static_cast<int>(plan.flat.size()) - 1;
-      if (mode == 3) {
-        int64_t kind = c.next();
-        mx::array w = extract_windows(
-            plan, in(0), monoid_identity(kind, in(0).dtype()));
-        env[e.outs[0]] = reduce_combine(
-            kind, reduce_apply(kind, w, std::vector<int>{last}), in(n));
+      const int64_t total =
+          plan.slab_dim < 0
+              ? 0
+              : plan.out_sizes[static_cast<size_t>(plan.slab_dim)];
+      // The transient, for the memory governor (`admit_window_transient`):
+      // every operand as the windows see it (dilated, padded), the results,
+      // and -- for the materializing modes -- the window copy of ONE slab
+      // (the slabs are evaluated one after the other, `over_slabs`) or of
+      // the whole view.
+      int64_t prep_bytes = 0, out_bytes = 0, win_bytes = 0;
+      for (size_t i = 0; i < n; i++) {
+        prep_bytes += nbytes_of(prepared_shape(plan, in(i).shape()),
+                                in(i).dtype());
+        out_bytes += nbytes_of(plan.out_sizes, in(i).dtype());
+        win_bytes += nbytes_of(plan.flat, in(i).dtype());
+      }
+      if (plan.slab_dim >= 0)
+        win_bytes = win_bytes / std::max<int64_t>(1, total) * plan.slab_rows;
+      if (mode == 5) {
+        // The fold (metal_lowering.cc `DecideWindow`): the accumulators,
+        // and a doubling fold's two partials.
+        const int64_t kind = c.next();
+        const bool sequential = c.next() == 1;
+        const int64_t lin_max = c.next();
+        // (Not a complex product: MLX's prod rounds it differently from the
+        // sequential multiply -- tests/test_pooling.py
+        // `test_eager_one_piece_is_the_fold_bitwise`.  Float max / min stay:
+        // the two differ only in which of -0 / +0 they return, an equal
+        // value -- `test_eager_one_piece_signed_zeros`.)
+        if (!in_trace && sequential && plan.slab_dim < 0 &&
+            win_bytes <= eager_one_piece_bytes() &&
+            !(kind == 1 && mx::issubdtype(in(0).dtype(), mx::complexfloating))) {
+          // Op by op and small: mode 0's materializing arm, one piece
+          // (`eager_one_piece_bytes`).
+          const mx::array xc =
+              mx::contiguous(prepare_windows(plan, in(0), in(n)));
+          env[e.outs[0]] = reduce_combine(
+              kind,
+              reduce_apply(kind, window_view(plan, xc, 0, 0),
+                           std::vector<int>{last}),
+              in(n));
+          break;
+        }
+        admit_window_transient(in_trace, 3 * prep_bytes + 3 * out_bytes);
+        env[e.outs[0]] =
+            window_fold(plan, kind, sequential, lin_max, in(0), in(n));
         break;
       }
-      std::vector<mx::array> wins;
-      wins.reserve(n);
+      // select_and_gather_add (mode 1): the compare picks ONE window element
+      // and every output is read at that position.
+      bool sg_is_max = false;
+      if (mode == 1) {
+        sg_is_max = c.flag();
+        const int64_t fold = c.next();
+        const bool is_max = sg_is_max;
+        if (fold != 0) {
+          // XLA's select loop over the offsets (metal_lowering.cc
+          // `DecideWindow`): the keys' and values' prepared copies, the
+          // accumulators and a mask.
+          admit_window_transient(in_trace, 2 * prep_bytes + 3 * out_bytes);
+          std::pair<mx::array, mx::array> kv = select_gather_fold(
+              plan, is_max, fold == 1, in(0), in(1), in(2), in(3));
+          env[e.outs[0]] = kv.first;
+          env[e.outs[1]] = kv.second;
+          break;
+        }
+      }
+      // A generic body run op by op holds ~8 window-copy-sized temporaries
+      // at once (logaddexp measured: 8.0x the slab past the prepared
+      // operand and the results, notes/pooling-size-cap-2026-11.md); the
+      // monoid reduce and the argmax read the copy once.
+      admit_window_transient(
+          in_trace, prep_bytes + (mode == 2 || mode == 4 ? 8 : 2) * win_bytes +
+                        2 * out_bytes);
+      if (mode == 3) {
+        int64_t kind = c.next();
+        const mx::array xc = mx::contiguous(prepare_windows(
+            plan, in(0), monoid_identity(kind, in(0).dtype())));
+        env[e.outs[0]] = over_slabs(
+            plan.slab_dim, plan.slab_rows, total, in_trace,
+            [&](int64_t r0, int64_t r1) {
+              return std::vector<mx::array>{reduce_combine(
+                  kind,
+                  reduce_apply(kind, window_view(plan, xc, r0, r1),
+                               std::vector<int>{last}),
+                  in(n))};
+            })[0];
+        break;
+      }
+      std::vector<mx::array> prepped;
+      prepped.reserve(n);
+      // as_strided needs row-contiguous storage
       for (size_t i = 0; i < n; i++)
-        wins.push_back(extract_windows(plan, in(i), in(n + i)));
+        prepped.push_back(
+            mx::contiguous(prepare_windows(plan, in(i), in(n + i))));
       if (mode == 0) {
         // Monoid: reduce the flattened window axis, then fold the init.
         int64_t kind = c.next();
-        env[e.outs[0]] = reduce_combine(
-            kind, reduce_apply(kind, wins[0], std::vector<int>{last}),
-            in(n));
+        env[e.outs[0]] = over_slabs(
+            plan.slab_dim, plan.slab_rows, total, in_trace,
+            [&](int64_t r0, int64_t r1) {
+              return std::vector<mx::array>{reduce_combine(
+                  kind,
+                  reduce_apply(kind, window_view(plan, prepped[0], r0, r1),
+                               std::vector<int>{last}),
+                  in(n))};
+            })[0];
       } else if (mode == 1) {
-        // select_and_gather_add: the compare picks ONE window element and
-        // every output is read at that position.
-        bool is_max = c.flag();
-        mx::array arg =
-            is_max ? mx::argmax(wins[0], last) : mx::argmin(wins[0], last);
-        mx::array idx = mx::expand_dims(arg, last);
-        for (size_t i = 0; i < n; i++)
-          env[e.outs[i]] =
-              mx::squeeze(mx::take_along_axis(wins[i], idx, last), last);
+        // The argmax over the materialized windows (fold 0: a select with a
+        // window dimension past the fold's cap, or every fold turned off).
+        const bool is_max = sg_is_max;
+        std::vector<mx::array> outs = over_slabs(
+            plan.slab_dim, plan.slab_rows, total, in_trace,
+            [&](int64_t r0, int64_t r1) {
+              std::vector<mx::array> wins;
+              for (size_t i = 0; i < n; i++)
+                wins.push_back(window_view(plan, prepped[i], r0, r1));
+              mx::array arg = is_max ? mx::argmax(wins[0], last)
+                                     : mx::argmin(wins[0], last);
+              mx::array idx = mx::expand_dims(arg, last);
+              std::vector<mx::array> got;
+              for (size_t i = 0; i < n; i++)
+                got.push_back(mx::squeeze(
+                    mx::take_along_axis(wins[i], idx, last), last));
+              return got;
+            });
+        for (size_t i = 0; i < n; i++) env[e.outs[i]] = outs[i];
       } else {
         size_t bn = static_cast<size_t>(c.next());
         std::vector<int> keep = c.vec();
@@ -366,11 +807,20 @@ bool Program::step_reduce(const Entry& e,
         // same extraction run over an all-true array, its holes false.
         std::optional<mx::array> valid;
         if (mode == 4)
-          valid = extract_windows(plan, mx::ones(in(0).shape(), mx::bool_),
-                                  mx::array(false));
-        std::vector<mx::array> outs = generic_reduce(
-            wins, inits, caps, keep, dims, e.regions[0].get(), in_trace,
-            valid.has_value() ? &*valid : nullptr);
+          valid = mx::contiguous(prepare_windows(
+              plan, mx::ones(in(0).shape(), mx::bool_), mx::array(false)));
+        std::vector<mx::array> outs = over_slabs(
+            plan.slab_dim, plan.slab_rows, total, in_trace,
+            [&](int64_t r0, int64_t r1) {
+              std::vector<mx::array> wins;
+              for (size_t i = 0; i < n; i++)
+                wins.push_back(window_view(plan, prepped[i], r0, r1));
+              std::optional<mx::array> v;
+              if (valid.has_value()) v = window_view(plan, *valid, r0, r1);
+              return generic_reduce(wins, inits, caps, keep, dims,
+                                    e.regions[0].get(), in_trace,
+                                    v.has_value() ? &*v : nullptr);
+            });
         if (outs.size() != e.outs.size())
           throw std::runtime_error("tape: reduce_window result count");
         for (size_t i = 0; i < outs.size(); i++) env[e.outs[i]] = outs[i];
@@ -395,6 +845,12 @@ bool Program::step_reduce(const Entry& e,
       std::vector<int> lo = c.vec(), hi = c.vec();
       const bool is_max = c.flag();
       const int64_t comb = c.next();   // 0 add, 1 or, 2 and
+      // The window strategy (metal_lowering.cc `LowerSelectAndScatter`):
+      // fold the select over the offsets, or materialize for an argmax,
+      // in slabs along `slab_dim` when that is set.
+      const int64_t fold = c.next();
+      const int slab_dim = static_cast<int>(c.next());
+      const int64_t slab_rows = c.next();
       const mx::array& operand = in(0);
       const mx::Dtype dt = operand.dtype();
       bool padded = false;
@@ -418,7 +874,8 @@ bool Program::step_reduce(const Entry& e,
         x = mx::pad(x, ax, mx::Shape(lo.begin(), lo.end()),
                     mx::Shape(hi.begin(), hi.end()), fill, "constant");
       }
-      x = mx::contiguous(x);   // as_strided needs row-contiguous storage
+      // as_strided needs row-contiguous storage (the folds slice x as is)
+      if (fold == 0) x = mx::contiguous(x);
       std::vector<int64_t> elem_strides(static_cast<size_t>(rank));
       int64_t acc = 1;
       for (int64_t i = rank - 1; i >= 0; i--) {
@@ -447,11 +904,117 @@ bool Program::step_reduce(const Entry& e,
         view_strides.push_back(elem_strides[static_cast<size_t>(i)]);
       mx::Shape flat_shape = out_sizes;
       flat_shape.push_back(static_cast<mx::ShapeElem>(wflat));
-      mx::array win = mx::contiguous(mx::reshape(
-          mx::as_strided(x, view_shape, view_strides, 0), flat_shape));
-      const int last = static_cast<int>(win.ndim()) - 1;
-      // First hit wins, which is what XLA's in-order GE/LE select does.
-      mx::array arg = is_max ? mx::argmax(win, last) : mx::argmin(win, last);
+      // Which window element each output's select chose, as a row-major
+      // window index.
+      std::optional<mx::array> arg_opt;
+      bool empty_out = false;
+      for (auto o : out_sizes) empty_out = empty_out || o == 0;
+      if (fold == 2 && !empty_out) {
+        // One window dimension at a time, the LAST first, each folded as
+        // XLA's loop folds the whole window (GE / LE keeps the selection),
+        // carrying the row-major window index of each partial winner: the
+        // last dimension's pass picks the first maximum of every row, each
+        // earlier one the first row whose maximum is the maximum -- the
+        // first maximum in row-major order, the sequential fold's winner on
+        // ordered data (a NaN may select differently: the sequential arm is
+        // exact there, and this one runs only past its window cap).
+        mx::array best = x;
+        mx::array which = mx::array(0, mx::int32);
+        int64_t mult = 1;
+        for (int64_t i = rank; i-- > 0;) {
+          const size_t q = static_cast<size_t>(i);
+          std::vector<int> off(static_cast<size_t>(rank), 0);
+          std::vector<int> ones(static_cast<size_t>(rank), 1);
+          std::vector<int> st1(static_cast<size_t>(rank), 1);
+          st1[q] = strides[q];
+          mx::Shape out = best.shape();
+          out[q] = out_sizes[q];
+          which = mx::broadcast_to(which, best.shape());
+          std::optional<mx::array> b, w;
+          for (int k = 0; k < wd[q]; k++) {
+            off[q] = k;
+            mx::array cv = offset_slice(best, off, ones, st1, out);
+            mx::array cw = offset_slice(which, off, ones, st1, out);
+            if (k > 0)
+              cw = mx::add(cw, mx::array(static_cast<int>(k * mult),
+                                         mx::int32));
+            if (!b.has_value()) {
+              b = cv;
+              w = cw;
+            } else {
+              mx::array keep = is_max ? mx::greater_equal(*b, cv)
+                                      : mx::less_equal(*b, cv);
+              b = mx::where(keep, *b, cv);
+              w = mx::where(keep, *w, cw);
+            }
+          }
+          best = *b;
+          which = *w;
+          mult *= wd[q];
+        }
+        arg_opt = which;
+        admit_window_transient(in_trace, 4 * x.nbytes());
+      } else if (fold == 1 && !empty_out) {
+        // XLA's own loop: the first element is selected, and a candidate
+        // replaces the selection wherever `select(selected, candidate)`
+        // (GE for a max, LE for a min) does NOT hold -- so the first of
+        // equal maxima wins, and a NaN gives way to the next element, as
+        // on XLA:CPU.  O(result) transient, no [out x window] view.
+        std::vector<int> off(static_cast<size_t>(rank), 0);
+        std::vector<int> ones(static_cast<size_t>(rank), 1);
+        std::optional<mx::array> best;
+        mx::array which = mx::array(0, mx::int32);
+        for (int64_t k = 0; k < wflat; k++) {
+          mx::array cand = offset_slice(x, off, ones, strides, out_sizes);
+          if (!best.has_value()) {
+            best = cand;
+          } else {
+            mx::array keep = is_max ? mx::greater_equal(*best, cand)
+                                    : mx::less_equal(*best, cand);
+            best = mx::where(keep, *best, cand);
+            which = mx::where(keep, which,
+                              mx::array(static_cast<int>(k), mx::int32));
+          }
+          for (int64_t i = rank; i-- > 0;) {   // row-major increment
+            const size_t q = static_cast<size_t>(i);
+            if (++off[q] < wd[q]) break;
+            off[q] = 0;
+          }
+        }
+        arg_opt = mx::broadcast_to(which, out_sizes);
+        admit_window_transient(in_trace, 4 * nbytes_of(out_sizes, dt) +
+                                             3 * x.nbytes());
+      } else {
+        const int64_t per_win = nbytes_of(flat_shape, dt);
+        const int64_t total =
+            slab_dim < 0 ? 0 : out_sizes[static_cast<size_t>(slab_dim)];
+        admit_window_transient(
+            in_trace,
+            (slab_dim < 0 ? per_win
+                          : per_win / std::max<int64_t>(1, total) * slab_rows) +
+                3 * x.nbytes());
+        arg_opt = over_slabs(
+            slab_dim, slab_rows, total, in_trace,
+            [&](int64_t r0, int64_t r1) {
+              mx::Shape vs = view_shape, fs = flat_shape;
+              int64_t off = 0;
+              if (slab_dim >= 0) {
+                const size_t d = static_cast<size_t>(slab_dim);
+                vs[d] = fs[d] = static_cast<mx::ShapeElem>(r1 - r0);
+                off = r0 * view_strides[d];
+              }
+              mx::array win = mx::contiguous(mx::reshape(
+                  mx::as_strided(x, vs, view_strides,
+                                 static_cast<size_t>(off)),
+                  fs));
+              const int last = static_cast<int>(win.ndim()) - 1;
+              // First hit wins, which is what XLA's in-order GE/LE select
+              // does.
+              return std::vector<mx::array>{is_max ? mx::argmax(win, last)
+                                                   : mx::argmin(win, last)};
+            })[0];
+      }
+      mx::array arg = *arg_opt;
 
       // The winner's absolute flat position in the padded array.
       mx::array flat = mx::zeros(out_sizes, mx::int64);

@@ -2021,11 +2021,18 @@ def test_monoid_arms_need_a_monoid_body(tapes):
 
 def test_skip_holes_prototype_is_off_by_default(tapes):
     # METALJAX_REDUCE_WINDOW_SKIP_HOLES (a measured prototype) changes only
-    # the MODE of a window with holes -- monoid 0 -> 3 when the init is not
-    # the identity, generic 2 -> 4 -- and nothing without the variable.
+    # the MODE of a window with holes -- the monoid fold (mode 5: kind, 1
+    # for the sequential fold, the separable fold's linear-dimension cap 64)
+    # becomes the prototype's materializing arm
+    # (mode 3: kind) when the init is not the identity, generic 2 -> 4 --
+    # and nothing without the variable.
     plain, skip = tapes
-    for tag, before, after in (("win add 1 pad", 0, 3),
-                               ("win logaddexp pad", 2, 4)):
+    a = _entries(plain, "win add 1 pad", "stablehlo.reduce_window")
+    b = _entries(skip, "win add 1 pad", "stablehlo.reduce_window")
+    assert len(a) == len(b) == 1, (a, b)
+    assert a[0][:-4] == b[0][:-2], (a, b)
+    assert a[0][-4:] == [5, 0, 1, 64] and b[0][-2:] == [3, 0], (a, b)
+    for tag, before, after in (("win logaddexp pad", 2, 4),):
         a = _entries(plain, tag, "stablehlo.reduce_window")
         b = _entries(skip, tag, "stablehlo.reduce_window")
         assert len(a) == len(b) == 1 and len(a[0]) == len(b[0]), (a, b)

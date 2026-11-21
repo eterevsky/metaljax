@@ -1498,16 +1498,57 @@ void ProveComplexTanh(mlir::Operation* op, absl::string_view name) {
   prove_complex_tanh(name == "stablehlo.tan");
 }
 
-// reduce_window's own materialization cap (tape.py `_WINDOW_MAX`); above it
-// the Python handler raises, so the tape declines instead of asking MLX for a
-// view with more elements than the device can hold.
-constexpr int64_t kWindowMax = 200000000;
+// Where the window arms of reduce_window and select_and_scatter MATERIALIZE
+// every window ([out..., window] elements, one strided view copied out) and
+// the copy is past `kWindowOnePieceMax` elements, it is cut into SLABS along
+// one output dimension so that no single slab holds more than a byte budget
+// (`kWindowSlabBytes`, below), and the executor evaluates them one after
+// the other (`DecideWindow` has the rule).  Through 0.12.0's
+// first candidates a window materialization over 2e8 elements declined at
+// compile instead ("reduce_window materialization too large", tape.py's
+// `_WINDOW_MAX`): a ResNet stem 3x3/2 max pool past batch 110, a VGG 2x2/2
+// pool past batch 62, their average-pool gradients ~4x earlier
+// (notes/pooling-size-cap-2026-11.md).  The slab plan: the LARGEST output
+// dimension (the first of equals) is split into runs of `rows` output
+// indices, as many as fit the budget and never fewer than one -- so a slab
+// is bounded by max(budget, one index of that dimension).  `count` == 1 is
+// no slabbing, and the entry then runs exactly the unslabbed arm.
+struct SlabPlan {
+  int64_t dim = -1;
+  int64_t rows = 0;
+  int64_t count = 1;
+};
+
+SlabPlan PlanSlabs(const std::vector<int64_t>& out, int64_t wflat,
+                   int64_t item_bytes, int64_t budget) {
+  SlabPlan s;
+  if (out.empty() || wflat <= 0 || item_bytes <= 0 || budget <= 0) return s;
+  long double total = static_cast<long double>(wflat) * item_bytes;
+  for (int64_t o : out) {
+    if (o <= 0) return s;
+    total *= static_cast<long double>(o);
+  }
+  if (total <= static_cast<long double>(budget)) return s;
+  size_t d = 0;
+  for (size_t i = 1; i < out.size(); i++)
+    if (out[i] > out[d]) d = i;
+  const long double per_row = total / static_cast<long double>(out[d]);
+  const int64_t rows = std::max<int64_t>(
+      1, static_cast<int64_t>(static_cast<long double>(budget) / per_row));
+  if (rows >= out[d]) return s;
+  s.dim = static_cast<int64_t>(d);
+  s.rows = rows;
+  s.count = (out[d] + rows - 1) / rows;
+  return s;
+}
 
 // The static half of ops/reduction.py `_extract_windows`, transliterated from
 // tape.py `_window_plan`: base dilation, then padding, then the strided window
 // view -- every shape of which follows from the attributes, so none of it
 // needs an array.  The attribute order is `read_window_plan`'s in
-// native/ops_reduce.cc, field for field.
+// native/ops_reduce.cc, field for field; after the view come the window's
+// own attributes (rank, window dims, strides, window dilations: what the
+// fold arm slices by) and the slab plan (dim, rows: -1, 0 for none).
 struct WindowPlanOut {
   std::vector<int64_t> attrs;
   std::vector<int64_t> out_sizes;
@@ -1518,7 +1559,8 @@ absl::StatusOr<WindowPlanOut> BuildWindowPlan(
     int64_t rank, const std::vector<int64_t>& src,
     const std::vector<int64_t>& wd, const std::vector<int64_t>& strides,
     const std::vector<int64_t>& bdil, const std::vector<int64_t>& wdil,
-    const std::vector<std::pair<int64_t, int64_t>>& pad) {
+    const std::vector<std::pair<int64_t, int64_t>>& pad,
+    const SlabPlan& slabs) {
   WindowPlanOut out;
   std::vector<int64_t>& attrs = out.attrs;
   std::vector<int64_t> shape = src;
@@ -1534,19 +1576,19 @@ absl::StatusOr<WindowPlanOut> BuildWindowPlan(
     attrs.push_back(b);
     attrs.push_back(static_cast<int64_t>(shape.size()));
     attrs.insert(attrs.end(), shape.begin(), shape.end());
-    shape[ax] = shape[ax] - (b - 1);
+    // An EMPTY dimension stays empty (n written every b-th slot is
+    // (n - 1) * b + 1 long only for n >= 1).
+    shape[ax] = shape[ax] == 0 ? 0 : shape[ax] - (b - 1);
     attrs.push_back(shape[ax]);
   }
 
-  bool any_pad = false, any_neg = false;
-  for (const auto& [lo, hi] : pad) {
-    any_pad = any_pad || lo != 0 || hi != 0;
-    any_neg = any_neg || lo < 0 || hi < 0;
-  }
+  bool any_pad = false;
+  for (const auto& [lo, hi] : pad) any_pad = any_pad || lo != 0 || hi != 0;
   if (any_pad) {
-    // ops/reduction.py raised here: mx::pad has no negative widths, and a
-    // crop-then-window rewrite is not what the Python engine computed.
-    if (any_neg) return Decline("reduce_window negative padding");
+    // A negative width CROPS (the StableHLO spec's reading, and XLA:CPU's):
+    // mx::pad has none, so the executor slices those sides off first and
+    // pads the rest (`prepare_windows`).  Through the 0.12.0 candidates
+    // this declined, as ops/reduction.py raised.
     attrs.push_back(1);
     attrs.push_back(rank);
     for (const auto& p : pad) attrs.push_back(p.first);
@@ -1566,8 +1608,6 @@ absl::StatusOr<WindowPlanOut> BuildWindowPlan(
         std::max<int64_t>(0, FloorDiv(shape[i] - span, strides[i]) + 1));
   }
   out.wflat = Product(wd);
-  if (out.wflat * Product(out.out_sizes) > kWindowMax)
-    return Decline("reduce_window materialization too large");
 
   std::vector<int64_t> elem(rank, 1);
   for (int64_t i = rank - 2; i >= 0; i--) elem[i] = elem[i + 1] * shape[i + 1];
@@ -1590,6 +1630,12 @@ absl::StatusOr<WindowPlanOut> BuildWindowPlan(
   attrs.push_back(empty ? 1 : 0);
   attrs.push_back(static_cast<int64_t>(out.out_sizes.size()));
   attrs.insert(attrs.end(), out.out_sizes.begin(), out.out_sizes.end());
+  for (const std::vector<int64_t>* v : {&wd, &strides, &wdil}) {
+    attrs.push_back(rank);
+    attrs.insert(attrs.end(), v->begin(), v->end());
+  }
+  attrs.push_back(slabs.count > 1 ? slabs.dim : -1);
+  attrs.push_back(slabs.count > 1 ? slabs.rows : 0);
   return out;
 }
 
@@ -2323,6 +2369,308 @@ int64_t EnvInt(const char* name, int64_t fallback) {
 bool EnvOn(const char* name) {
   const char* v = std::getenv(name);
   return v == nullptr || std::string(v) != "0";
+}
+
+// --------------------------------------------------------------------------
+// the window arms' strategy (reduce_window, select_and_scatter)
+// --------------------------------------------------------------------------
+//
+// A window op whose combine is known -- a monoid reduce_window, the max/min
+// select of select_and_scatter, the max/min select of select_and_gather_add
+// (the max-pool JVP) -- FOLDS over the window's offsets: one strided slice of
+// the (dilated, padded) operand per offset, combined elementwise into an
+// accumulator of the result's shape.  Nothing of size [out x window] exists,
+// so the transient is O(operand + result) whatever the batch; inside a
+// compiled graph MLX fuses the slices' combines into one kernel.
+//
+//   SEQUENTIAL (fold 1): up to `seq_max` window elements, every offset in
+//     row-major window order -- for a monoid bit for bit the order the
+//     materializing arm's MLX reduce summed in, for a select XLA's own loop.
+//   SEPARABLE (fold 2): past it, one window dimension at a time (sum of the
+//     window dims combines instead of their product; a different float
+//     summation order).  A monoid takes a dimension of any length: past
+//     `kWindowFoldMax` that dimension folds by DOUBLING (a sliding window of
+//     2m elements is two of m, `window_fold`), O(log w) combines.  A select
+//     takes dimensions up to `kWindowFoldMax`.
+//
+// Everything else -- a generic or variadic body, a select with a window
+// dimension past the cap, the skip-holes prototype -- materializes the
+// windows ([out..., window] elements).  Up to `kWindowOnePieceMax` elements
+// in one piece, traceable, exactly as the 0.12.0 candidates did (which
+// declined past that).  Past it in SLABS of at most `kWindowSlabBytes`
+// along one output dimension (`PlanSlabs`), and such an entry is IMPURE
+// (`WindowIsSlabbed`, read by `BlockIsPure`): it never enters a compiled
+// graph, and the executor evaluates every slab before it builds the next,
+// so the transient really is one slab (plus the prepared operands and the
+// result), and the memory governor is asked for exactly that.  Measured in
+// notes/pooling-size-cap-2026-11.md.
+//
+// METALJAX_WINDOW_FOLD_MAX: the sequential fold's window-size cap, the
+//   select's per-dimension one and the monoid's linear-dimension one (64);
+//   0 turns every fold off, which is the 0.12.0-candidate arm plus
+//   slabbing.
+// METALJAX_WINDOW_SLAB_BYTES: the materializing arm's per-slab byte budget
+//   (64 MiB: op by op a generic body holds ~8 slab-sized temporaries at
+//   once -- measured for logaddexp, notes -- so ~0.5 GB per slab in flight).
+// METALJAX_WINDOW_ONE_PIECE_MAX: the largest materialization (elements, all
+//   operands' windows counted once) that runs in one piece (2e8, the
+//   0.12.0 candidates' decline threshold).  All three exist for tests and
+//   A/B measurement.
+// Every type folds in its own precision: XLA:CPU rounds an f16 / bf16 window
+// sum per step too (a 2x2 sum is bit for bit the sequential f16 / bf16 fold;
+// an f32-accumulated one matched 67 %, notes).
+const int64_t kWindowFoldMax =
+    std::max<int64_t>(0, EnvInt("METALJAX_WINDOW_FOLD_MAX", 64));
+const int64_t kWindowSlabBytes =
+    std::max<int64_t>(1, EnvInt("METALJAX_WINDOW_SLAB_BYTES", 64LL << 20));
+const int64_t kWindowOnePieceMax =
+    std::max<int64_t>(0, EnvInt("METALJAX_WINDOW_ONE_PIECE_MAX", 200000000));
+// METALJAX_WINDOW_SELECT_SEQ_MAX: the window size up to which a select
+//   (select_and_scatter's, select_and_gather_add's) folds SEQUENTIALLY
+//   (XLA's own loop: select_and_scatter's is exact against XLA:CPU on NaN
+//   data, padding included; select_and_gather_add's only without holes --
+//   a window whose data ends in a NaN followed by holes keeps the hole's
+//   pair, tests/test_pooling.py's strict xfails); past it, within
+//   `kWindowFoldMax` per dimension, it folds one dimension at a time (the same
+//   first-of-equal-maxima winner on ordered data).  9 (a 3x3 window): the
+//   two folds cost the same there and the separable one is up to 2.3x
+//   faster past it (a 7x7 stride-1 max-pool gradient: 5.6 -> 2.4 ms; the
+//   notes have the table).
+const int64_t kWindowSelectSeqMax =
+    std::max<int64_t>(0, EnvInt("METALJAX_WINDOW_SELECT_SEQ_MAX", 9));
+
+struct WindowDecision {
+  int64_t fold = 0;   // 0 materialize (maybe slabbed), 1 sequential,
+                      // 2 separable
+  SlabPlan slabs;     // the materializing arm's
+  std::vector<int64_t> out_sizes;
+  int64_t wflat = 0;
+  int64_t extra_cost = 0;   // tape units this entry unrolls to, past itself
+  int64_t body_mult = 1;    // how many times a generic body runs
+};
+
+// The combines a doubling fold of a w-long dimension unrolls to: one
+// doubling per bit of w, and one combine into the result per set bit.
+int64_t DoublingSteps(int64_t w) {
+  int64_t n = 0;
+  for (int64_t v = w; v > 1; v >>= 1) n++;
+  for (int64_t v = w; v > 0; v >>= 1) n += v & 1;
+  return n;
+}
+
+// `fold_unit` / `sep_unit`: the tape ops one window offset costs in the
+// sequential / separable fold (a slice and a combine for a monoid; slices,
+// a compare and selects for a select, plus a slice and an add of the
+// carried index for select_and_scatter's separable one).  `seq_max`: the
+// largest window the sequential fold takes.  `sep_wide`: whether the
+// separable fold takes a dimension past `kWindowFoldMax` (a monoid's, by
+// doubling).  `item_bytes`: what one window element of all the operands
+// materialized together weighs.
+//
+// A window of ONE element (a unit window, a rank-0 one) adds nothing: the
+// lowering returns most of them as the operand itself, and the rest are a
+// slice and a combine.  The cumulative scans never reach here
+// (`WindowOpDecision` answers for them first).
+WindowDecision DecideWindow(
+    const std::vector<int64_t>& src, const std::vector<int64_t>& wd,
+    const std::vector<int64_t>& strides, const std::vector<int64_t>& bdil,
+    const std::vector<int64_t>& wdil,
+    const std::vector<std::pair<int64_t, int64_t>>& pad, int64_t item_bytes,
+    bool foldable, int64_t fold_unit, int64_t sep_unit, int64_t seq_max,
+    bool sep_wide) {
+  WindowDecision d;
+  const size_t rank = src.size();
+  d.wflat = 1;
+  int64_t wmax = 0, sep_cost = 0;
+  for (size_t i = 0; i < rank; i++) {
+    const int64_t dil = std::max<int64_t>(1, bdil[i]);
+    // (n - 1) * b + 1 dilated, and an empty dimension stays empty
+    // (`BuildWindowPlan`).
+    const int64_t shape = std::max<int64_t>(
+        0, (src[i] == 0 ? 0 : (src[i] - 1) * dil + 1) + pad[i].first +
+               pad[i].second);
+    const int64_t span = (wd[i] - 1) * wdil[i] + 1;
+    d.out_sizes.push_back(
+        std::max<int64_t>(0, FloorDiv(shape - span, strides[i]) + 1));
+    d.wflat *= wd[i];
+    wmax = std::max(wmax, wd[i]);
+    if (wd[i] > 1)
+      sep_cost += sep_unit * (wd[i] <= kWindowFoldMax ? wd[i]
+                                                      : 2 * DoublingSteps(wd[i]));
+  }
+  if (foldable && rank > 0 && kWindowFoldMax > 0) {
+    if (d.wflat <= std::min(kWindowFoldMax, seq_max)) {
+      d.fold = 1;
+      d.extra_cost = d.wflat > 1 ? fold_unit * d.wflat : 0;
+      return d;
+    }
+    if (sep_wide || wmax <= kWindowFoldMax) {
+      d.fold = 2;
+      d.extra_cost = sep_cost;
+      return d;
+    }
+  }
+  long double elems = static_cast<long double>(d.wflat);
+  for (int64_t o : d.out_sizes) elems *= static_cast<long double>(o);
+  if (elems > static_cast<long double>(kWindowOnePieceMax))
+    d.slabs = PlanSlabs(d.out_sizes, d.wflat, item_bytes, kWindowSlabBytes);
+  if (d.slabs.count > 1) {
+    d.extra_cost = 3 * d.slabs.count;   // a view, a copy and a join per slab
+    d.body_mult = d.slabs.count;
+  }
+  return d;
+}
+
+int64_t ElementBytes(mlir::Value v) {
+  auto t = mlir::dyn_cast<mlir::ShapedType>(v.getType());
+  if (!t) return 0;
+  std::optional<mx::Dtype> dt = MxDtypeOf(t.getElementType());
+  return dt.has_value() ? static_cast<int64_t>(dt->size()) : 0;
+}
+
+bool IsI1Element(mlir::Value v) {
+  auto t = mlir::dyn_cast<mlir::ShapedType>(v.getType());
+  if (!t) return false;
+  std::optional<std::string> n = TapeElementName(t.getElementType());
+  return n.has_value() && *n == "i1";
+}
+
+std::optional<bool> MatchSelectGather(mlir::stablehlo::ReduceWindowOp rw);
+
+// jax's cumulative reductions (cumsum / cumprod / cummax / cummin, every
+// platform's `cumred_reduce_window_impl`): a single-operand reduce_window
+// whose body IS an add / multiply / max / min (`CumKind`), one axis of full
+// width padded on one side by width - 1, everything else trivial.
+// `LowerReduceWindow` lowers it as ONE scan entry, and `WindowOpDecision`
+// charges it nothing past that entry.  `reverse`: padded on the high side.
+struct CumWindow {
+  int64_t kind = 0;
+  int64_t axis = 0;
+  bool reverse = false;
+};
+
+std::optional<CumWindow> MatchCumulativeWindow(
+    mlir::Operation* op, const std::vector<int64_t>& src,
+    const std::vector<int64_t>& wd, const std::vector<int64_t>& strides,
+    const std::vector<int64_t>& bdil, const std::vector<int64_t>& wdil,
+    const std::vector<std::pair<int64_t, int64_t>>& pad) {
+  auto rw = mlir::dyn_cast<mlir::stablehlo::ReduceWindowOp>(op);
+  if (!rw || op->getNumOperands() != 2 ||
+      rw.getBody().getBlocks().size() != 1)
+    return std::nullopt;
+  mlir::Operation* monoid = BinaryBodyOp(rw.getBody().front());
+  if (monoid == nullptr) return std::nullopt;
+  std::optional<int64_t> cum = CumKind(View(monoid->getName().getStringRef()),
+                                       IsI1Element(op->getOperand(0)));
+  if (!cum.has_value()) return std::nullopt;
+  const size_t rank = src.size();
+  for (size_t i = 0; i < rank; i++)
+    if (strides[i] != 1 || bdil[i] != 1 || wdil[i] != 1) return std::nullopt;
+  std::vector<size_t> big;
+  for (size_t i = 0; i < rank; i++)
+    if (wd[i] > 1) big.push_back(i);
+  if (big.size() != 1) return std::nullopt;
+  const size_t ax = big[0];
+  for (size_t i = 0; i < rank; i++) {
+    if (i == ax) continue;
+    if (wd[i] != 1 || pad[i].first != 0 || pad[i].second != 0)
+      return std::nullopt;
+  }
+  const int64_t size = src[ax];
+  if (wd[ax] != size) return std::nullopt;
+  CumWindow c;
+  c.kind = *cum;
+  c.axis = static_cast<int64_t>(ax);
+  if (pad[ax].first == size - 1 && pad[ax].second == 0) return c;
+  if (pad[ax].first == 0 && pad[ax].second == size - 1) {
+    c.reverse = true;
+    return c;
+  }
+  return std::nullopt;
+}
+
+// The decision for a stablehlo.reduce_window or select_and_scatter, read off
+// the op alone -- what `LowerReduceWindow` / `LowerSelectAndScatter` emit and
+// what `BlockCost` charges, from one function so the two cannot disagree.
+// nullopt for an op whose attributes do not parse (it declines at lowering).
+// A cumulative scan (`MatchCumulativeWindow`) is one scan entry and gets the
+// empty decision: no fold, no slabs, nothing charged past the entry.
+std::optional<WindowDecision> WindowOpDecision(mlir::Operation* op) {
+  const bool sas =
+      op->getName().getStringRef() == "stablehlo.select_and_scatter";
+  if (!sas && op->getName().getStringRef() != "stablehlo.reduce_window")
+    return std::nullopt;
+  auto t = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(0).getType());
+  if (!t || !t.hasStaticShape()) return std::nullopt;
+  std::vector<int64_t> src(t.getShape().begin(), t.getShape().end());
+  const size_t rank = src.size();
+  const std::vector<int64_t> ones(rank, 1);
+  std::vector<int64_t> wd = OptI64List(op, "window_dimensions", ones);
+  std::vector<int64_t> strides = OptI64List(op, "window_strides", ones);
+  std::vector<int64_t> bdil =
+      sas ? ones : OptI64List(op, "base_dilations", ones);
+  std::vector<int64_t> wdil =
+      sas ? ones : OptI64List(op, "window_dilations", ones);
+  std::vector<std::pair<int64_t, int64_t>> pad(rank, {0, 0});
+  if (auto pa = op->getAttrOfType<mlir::DenseIntElementsAttr>("padding")) {
+    std::vector<int64_t> flat;
+    for (const llvm::APInt& v : pa.getValues<llvm::APInt>())
+      flat.push_back(v.getSExtValue());
+    if (flat.size() != 2 * rank) return std::nullopt;
+    for (size_t i = 0; i < rank; i++) pad[i] = {flat[2 * i], flat[2 * i + 1]};
+  }
+  if (wd.size() != rank || strides.size() != rank || bdil.size() != rank ||
+      wdil.size() != rank)
+    return std::nullopt;
+  // The spec wants every window dimension positive (jax checks it too); a
+  // zero-element window would leave the folds nothing to start from.
+  for (size_t i = 0; i < rank; i++)
+    if (wd[i] < 1 || strides[i] < 1 || bdil[i] < 1 || wdil[i] < 1)
+      return std::nullopt;
+  if (sas)
+    return DecideWindow(src, wd, strides, bdil, wdil, pad,
+                        ElementBytes(op->getOperand(0)), true, 4, 6,
+                        kWindowSelectSeqMax, /*sep_wide=*/false);
+  if (MatchCumulativeWindow(op, src, wd, strides, bdil, wdil, pad)) {
+    WindowDecision d;
+    d.wflat = Product(wd);
+    return d;
+  }
+  const size_t n = op->getNumOperands() / 2;
+  int64_t item = 0;
+  for (size_t i = 0; i < n; i++) item += ElementBytes(op->getOperand(i));
+  auto rw = mlir::dyn_cast<mlir::stablehlo::ReduceWindowOp>(op);
+  if (n == 2 && rw && MatchSelectGather(rw).has_value()) {
+    // select_and_gather_add: per offset two slices, a compare and two
+    // selects, sequential or separable as select_and_scatter's select.
+    return DecideWindow(src, wd, strides, bdil, wdil, pad, item, true, 5, 5,
+                        kWindowSelectSeqMax, /*sep_wide=*/false);
+  }
+  bool foldable = false;
+  if (n == 1 && rw && rw.getBody().getBlocks().size() == 1) {
+    if (mlir::Operation* m = BinaryBodyOp(rw.getBody().front())) {
+      std::optional<int64_t> kind = ReduceKind(
+          m->getName().getStringRef().str(), IsI1Element(op->getOperand(0)));
+      bool holes = false;
+      for (size_t i = 0; i < rank; i++)
+        holes = holes || pad[i].first > 0 || pad[i].second > 0 || bdil[i] > 1;
+      // The METALJAX_REDUCE_WINDOW_SKIP_HOLES prototype's monoid arm (mode
+      // 3) keeps its materialization.
+      foldable = kind.has_value() &&
+                 !(kSkipWindowHoles && holes &&
+                   !IsIdentityInit(op->getOperand(1), *kind));
+    }
+  }
+  return DecideWindow(src, wd, strides, bdil, wdil, pad, item, foldable, 2, 2,
+                      kWindowFoldMax, /*sep_wide=*/true);
+}
+
+// Whether a window op materializes in slabs -- and so must run eagerly, slab
+// after evaluated slab (`DecideWindow`): `BlockIsPure` keeps every block
+// holding one out of the compiled paths.
+bool WindowIsSlabbed(mlir::Operation* op) {
+  std::optional<WindowDecision> d = WindowOpDecision(op);
+  return d.has_value() && d->fold == 0 && d->slabs.count > 1;
 }
 
 // --------------------------------------------------------------------------
@@ -3277,6 +3625,21 @@ int64_t BlockCost(LowerContext& ctx, mlir::Block& block) {
         cost += trip * BlockCost(ctx, o.getRegion(1).front());
     } else if (n == "stablehlo.scatter") {
       cost += ScatterCost(ctx, &o);
+    } else if (n == "stablehlo.reduce_window" ||
+               n == "stablehlo.select_and_scatter") {
+      // What the window arm unrolls to (`WindowOpDecision`): a fold's slices
+      // and combines, or one view-copy-join per slab and the body once per
+      // slab.  Nothing past the op itself and its body for what the lowering
+      // turns into one entry before any window arm: a cumulative scan
+      // (cumsum and friends, `MatchCumulativeWindow`) and a one-element
+      // window (unit or rank 0) -- the 0.12.0 candidates' cost, exactly.
+      std::optional<WindowDecision> wdec = WindowOpDecision(&o);
+      int64_t body = 0;
+      for (mlir::Region& r : o.getRegions())
+        for (mlir::Block& b : r.getBlocks()) body += BlockCost(ctx, b);
+      cost += body;
+      if (wdec.has_value())
+        cost += wdec->extra_cost + (wdec->body_mult - 1) * body;
     } else if (n == "func.call" || n == "stablehlo.composite") {
       auto sym = o.getAttrOfType<mlir::FlatSymbolRefAttr>(
           n == "func.call" ? "callee" : "decomposition");
@@ -3710,7 +4073,12 @@ bool BlockIsPure(LowerContext& ctx, mlir::Block& block) {
     // and every custom call whose target computes on the host.
     if (n == "stablehlo.while" || n == "stablehlo.if" || n == "stablehlo.case" ||
         n == "stablehlo.triangular_solve" || n == "stablehlo.cholesky" ||
-        IsHostOp(&o)) {
+        IsHostOp(&o) ||
+        // a window materialization past the one-piece cap runs slab by
+        // evaluated slab, which no trace can (`DecideWindow`)
+        ((n == "stablehlo.reduce_window" ||
+          n == "stablehlo.select_and_scatter") &&
+         WindowIsSlabbed(&o))) {
       if (n == "stablehlo.while" && WhileTraceable(ctx, &o))
         continue;      // statically-counted small loop: unrollable
       pure = false;
@@ -6313,6 +6681,17 @@ absl::StatusOr<std::vector<int64_t>> Lowering::LowerSelectAndScatter(
   push(&attrs, hi);
   attrs.push_back(is_max ? 1 : 0);
   attrs.push_back(comb);
+  // The window strategy (`WindowOpDecision`): 1 / 2 the select folded over
+  // the window's offsets sequentially / one dimension at a time, 0 the
+  // windows materialized for an argmax -- in slabs
+  // along `dim` of `rows` output indices when they would exceed the budget
+  // (-1, 0: in one piece).
+  std::optional<WindowDecision> dec = WindowOpDecision(op);
+  if (!dec.has_value())
+    return Decline("select_and_scatter in an unexpected form");
+  attrs.push_back(dec->fold);
+  attrs.push_back(dec->slabs.count > 1 ? dec->slabs.dim : -1);
+  attrs.push_back(dec->slabs.count > 1 ? dec->slabs.rows : 0);
   return attrs;
 }
 
@@ -8567,45 +8946,24 @@ absl::Status Lowering::LowerReduceWindow(mlir::Operation* op) {
   // Pre-existing silent wrongness in MLX's scan kernel, pinned as strict
   // xfails in tests/test_reduction.py and fixed in the fork (item 'cumnan'),
   // not here: a plugin-side fix is per-element work on the scan.
-  if (monoid != nullptr) {
-    std::optional<int64_t> cum =
-        CumKind(View(monoid->getName().getStringRef()),
-                IsBoolElement(op->getOperand(0)));
-    bool trivial = true;
-    for (int64_t s : strides) trivial = trivial && s == 1;
-    for (int64_t d : bdil) trivial = trivial && d == 1;
-    for (int64_t d : wdil) trivial = trivial && d == 1;
-    if (cum.has_value() && trivial) {
-      std::vector<int64_t> big;
-      for (int64_t i = 0; i < rank; i++)
-        if (wd[static_cast<size_t>(i)] > 1) big.push_back(i);
-      if (big.size() == 1) {
-        const size_t ax = static_cast<size_t>(big[0]);
-        const int64_t size = src[ax];
-        bool others = true;
-        for (int64_t i = 0; i < rank; i++) {
-          if (static_cast<size_t>(i) == ax) continue;
-          others = others && wd[static_cast<size_t>(i)] == 1 &&
-                   pad[static_cast<size_t>(i)].first == 0 &&
-                   pad[static_cast<size_t>(i)].second == 0;
-        }
-        if (others && wd[ax] == size) {
-          const int64_t fold = IsIdentityInit(op->getOperand(1), *cum) ? 0 : 1;
-          if (pad[ax].first == size - 1 && pad[ax].second == 0)
-            return emit({0, *cum, big[0], 0, fold}, {}, {}, false);
-          if (pad[ax].first == 0 && pad[ax].second == size - 1)
-            return emit({0, *cum, big[0], 1, fold}, {}, {}, false);
-        }
-      }
-    }
+  // (`MatchCumulativeWindow`, which `WindowOpDecision` reads too: the cost
+  // walk charges this entry as the one scan it is.)
+  if (std::optional<CumWindow> cw =
+          MatchCumulativeWindow(op, src, wd, strides, bdil, wdil, pad)) {
+    const int64_t fold = IsIdentityInit(op->getOperand(1), cw->kind) ? 0 : 1;
+    return emit({0, cw->kind, cw->axis, cw->reverse ? 1 : 0, fold}, {}, {},
+                false);
   }
 
   for (size_t i = 1; i < n; i++) {
     ASSIGN_OR_RETURN(std::vector<int64_t> other, Dims(op->getOperand(i)));
     if (other != src) return Decline("reduce_window inputs of different shapes");
   }
+  std::optional<WindowDecision> dec = WindowOpDecision(op);
+  if (!dec.has_value()) return Decline("reduce_window in an unexpected form");
   ASSIGN_OR_RETURN(WindowPlanOut plan,
-                   BuildWindowPlan(rank, src, wd, strides, bdil, wdil, pad));
+                   BuildWindowPlan(rank, src, wd, strides, bdil, wdil, pad,
+                                   dec->slabs));
   std::vector<int64_t> attrs{1, static_cast<int64_t>(n)};
   attrs.insert(attrs.end(), plan.attrs.begin(), plan.attrs.end());
   // Whether a window can cover a HOLE -- a padded position or a base-dilation
@@ -8625,9 +8983,13 @@ absl::Status Lowering::LowerReduceWindow(mlir::Operation* op) {
     // strict compare, swapped selects, a winning init -- is the generic fold
     // below, which lowers the body (TOTALORDER through `LowerCompare`'s keys).
     if (std::optional<bool> is_max = MatchSelectGather(rw)) {
+      // [1, is_max, fold]: fold 1 / 2 is XLA's select loop over the window
+      // offsets, sequential / one dimension at a time (`DecideWindow`); 0
+      // the argmax over the materialized windows.
       attrs.push_back(1);
       attrs.push_back(*is_max ? 1 : 0);
-      return emit(std::move(attrs), {}, {}, false);
+      attrs.push_back(dec->fold);
+      return emit(std::move(attrs), {}, {}, false, dec->extra_cost);
     }
   } else if (monoid != nullptr) {
     std::optional<int64_t> kind =
@@ -8648,9 +9010,19 @@ absl::Status Lowering::LowerReduceWindow(mlir::Operation* op) {
       // the holes padded with the monoid's identity, the init folded once).
       const bool skip = kSkipWindowHoles && holes &&
                         !IsIdentityInit(op->getOperand(1), *kind);
+      if (dec->fold != 0 && !skip) {
+        // Mode 5, the fold (`DecideWindow`): [kind, 1 sequential | 2
+        // separable, the longest window dimension the separable fold walks
+        // offset by offset -- a longer one folds by doubling].
+        attrs.push_back(5);
+        attrs.push_back(*kind);
+        attrs.push_back(dec->fold);
+        attrs.push_back(kWindowFoldMax);
+        return emit(std::move(attrs), {}, {}, false, dec->extra_cost);
+      }
       attrs.push_back(skip ? 3 : 0);
       attrs.push_back(*kind);
-      return emit(std::move(attrs), {}, {}, false);
+      return emit(std::move(attrs), {}, {}, false, dec->extra_cost);
     }
   }
 
@@ -8670,7 +9042,7 @@ absl::Status Lowering::LowerReduceWindow(mlir::Operation* op) {
   ins.insert(ins.end(), gb.caps.begin(), gb.caps.end());
   std::vector<DumpNode> dumps;
   if (kDumpTape) dumps.push_back(std::move(gb.dump));
-  const int64_t body_tape = gb.tape_cost;
+  const int64_t body_tape = gb.tape_cost * dec->body_mult + dec->extra_cost;
   return emit(std::move(attrs), {std::move(gb.program)}, std::move(dumps),
               true, body_tape);
 }
@@ -10860,6 +11232,11 @@ absl::Status Lowering::LowerOpImpl(mlir::Operation* op) {
   }
   Emit(opcode, std::move(ins), outs, std::move(attrs), std::nullopt,
        ResultBytes(op), {}, {}, {}, RegridOf(op, name));
+  if (name == "stablehlo.select_and_scatter") {
+    // T2: what the window arm unrolls to, as `BlockCost` charges it.
+    std::optional<WindowDecision> dec = WindowOpDecision(op);
+    if (dec.has_value()) entries_.back().trace_cost = dec->extra_cost;
+  }
   return absl::OkStatus();
 }
 

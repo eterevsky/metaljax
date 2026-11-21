@@ -2494,6 +2494,17 @@ def _cases():
                  v, -np.inf, jax.lax.max, (2,), (2,), "VALID"),
              (x,), (t,))),
          [_rand((8,), 81), _rand((8,), 82)], *EXACT),
+        # A negative window padding CROPS (the spec's reading and XLA:CPU's);
+        # mx::pad has none, so the executor slices first and pads the rest.
+        # Declined through the 0.12.0 candidates.
+        ("reduce_window with negative padding",
+         lambda x: jax.lax.reduce_window(
+             x, 0.0, jax.lax.add, (2,), (1,), [(-1, 0)]),
+         [np.arange(6, dtype=np.float32)], *EXACT),
+        ("reduce_window with negative padding on both sides of a max",
+         lambda x: jax.lax.reduce_window(
+             x, -np.inf, jax.lax.max, (3, 2), (2, 1), [(-1, 2), (1, -2)]),
+         [_rand((7, 6), 79)], *EXACT),
         ("reduce_window in a scan body",
          lambda xs: jax.lax.scan(
              lambda c, r: (c + jax.lax.reduce_window(
@@ -7869,14 +7880,6 @@ def _declines():
         ("sort with a non-scalar key chain", _SORT_NONSCALAR,
          [np.array([[3.0, 1.0, 2.0]], np.float32)],
          "sort: comparator op"),
-        # mx::pad has no negative widths, and the Python handler raises on one
-        # too -- so a cropping window declines on both engines rather than
-        # being rewritten into a slice the reference never computed.
-        ("reduce_window with negative padding",
-         lambda x: jax.lax.reduce_window(
-             x, 0.0, jax.lax.add, (2,), (1,), [(-1, 0)]),
-         [np.arange(6, dtype=np.float32)],
-         "reduce_window negative padding"),
         # A complex scatter multiply without a uniqueness promise runs one
         # update at a time, which is exact -- but only up to the cap the
         # sequential arm carries.  Above it the op declines by name rather

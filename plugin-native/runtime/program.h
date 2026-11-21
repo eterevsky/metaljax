@@ -957,7 +957,12 @@ inline bool is_identity_perm(const std::vector<int>& p) {
 //                       captures are the trailing `ins`, after the three
 //                       scatter operands.
 //   kSelectAndScatter   [rank, window dims..., strides..., pad lo/hi pairs...,
-//                        is_max, comb]   comb: 0 add 1 or 2 and
+//                        is_max, comb, fold, slab dim, slab rows]
+//                       comb: 0 add 1 or 2 and; fold: 1 / 2 = the select
+//                       folded over the window offsets sequentially / one
+//                       dimension at a time, 0 = an argmax over the
+//                       materialized windows, in slabs along `slab dim`
+//                       (-1: one piece; metal_lowering.cc `DecideWindow`)
 //                       (the select is a compare, the scatter an add/or/and:
 //                        both bodies are read structurally at lowering, as
 //                        ops/reduction.py read them)
