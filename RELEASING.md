@@ -33,8 +33,9 @@ cd /Users/oleg/metaljax
 .venv/bin/python -m pytest tests/
 ```
 
-All green, no skips you did not expect. Baseline: **484 tests** (483
-passed + 1 xfail, the `stablehlo.dot` decline). Everything runs through
+All green, no skips you did not expect. Baseline: **6,034 tests** at
+the MLX v0.32.4 update (5,900 passed + 134 xfailed, 4e01ed2); the case
+list grows, so compare failed and xfailed ids, not totals. Everything runs through
 the plugin, so pin the binary under test with `METALJAX_PLUGIN_PATH` when
 it matters.
 
@@ -328,7 +329,8 @@ result is written to `wheels-vendored/native/verify-wheel.json`. It also
 asserts that no Stage-1 module reappeared; `hatch_build.py` refuses to build
 if `metaljax.__version__` and the pyproject version disagree (they drifted
 once), or if a prebuilt plugin is named without its runtime. Expect **12
-files** (7 + 5 dist-info) and ~65 MB compressed: the loader,
+files** (7 + 5 dist-info) and ~89 MB compressed (the 0.12.0a1 estimate;
+0.11.9's wheel was 68 MB; PyPI's default per-file limit is 100 MB): the loader,
 `metaljax/__init__.py`, the plugin, and the vendored MLX runtime
 (`libmlx_metaljax`, `libjaccl_metaljax`, `mlx.metallib`, `VENDOR_STAMP`). The tag must be the one
 `hatch_build.py` declares; verify-wheel also checks the dist-info: `entry_points.txt` exactly

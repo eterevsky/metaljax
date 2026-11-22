@@ -810,7 +810,8 @@ def _req_key(req):
 
 def wheel_tag(root=ROOT):
     """The tag hatch_build.py declares (build_data["tag"] = "..."), or None
-    -- read, never hard-coded: it is about to move to macosx_26_0_arm64."""
+    -- read, never hard-coded: it moved from macosx_14_0_arm64 to
+    macosx_26_0_arm64 at 0.12.0a1."""
     try:
         text = (Path(root) / "hatch_build.py").read_text()
     except OSError:

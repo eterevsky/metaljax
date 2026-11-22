@@ -1780,18 +1780,20 @@ def test_r5_11_verify_wheel_checks_the_dist_info(tmp_path):
         d.mkdir()
         probs = dist_problems(_wheel(d, **kw))
         assert any(kind in p for p in probs), (kind, probs)
-    # the tag follows hatch_build.py, it is not hard-coded
+    # the tag follows hatch_build.py, it is not hard-coded (the alt root
+    # declares a tag the real hatch_build.py never will; macosx_26_0 was
+    # used here until it became the real tag at 0.12.0a1)
     alt = tmp_path / "altroot"
     alt.mkdir()
     shutil.copy(ROOT / "pyproject.toml", alt)
     (alt / "hatch_build.py").write_text(
-        'build_data["tag"] = "py3-none-macosx_26_0_arm64"\n')
+        'build_data["tag"] = "py3-none-macosx_98_0_arm64"\n')
     import zipfile
     w = _wheel(good)
     zf = zipfile.ZipFile(w)
     di = {n.split("/", 1)[1]: n for n in zf.namelist() if ".dist-info/" in n}
     probs, _ = PI.dist_info_problems(w, zf, di, root=alt)
-    assert any("macosx_26_0_arm64" in p for p in probs), probs
+    assert any("macosx_98_0_arm64" in p for p in probs), probs
 
 
 TEXMO_STUB_DRIVER = r'''

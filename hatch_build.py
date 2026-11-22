@@ -11,7 +11,14 @@ and in one that has the public `mlx` the two libraries coexist instead of
 colliding.
 
 The plugin embeds no CPython, so one wheel tagged
-py3-none-macosx_14_0_arm64 serves every supported interpreter.
+py3-none-macosx_26_0_arm64 serves every supported interpreter.  The macOS
+part follows what the shipped binaries declare: the vendored MLX v0.32.4
+build declares a minimum of macOS 26.5.2, and the plugin declares the
+version of the SDK it is built with (no --macos_minimum_os is set; 27.2
+with Xcode 27.2), so the README says
+"macOS 26.5 or newer"; a macOS 11+ tag can only name X_0.  Through 0.11.9
+the tag said macosx_14_0, which let pip install the wheel on macOS 14/15,
+where loading it was never tested.
 
 Release rule 1 (every number in a release table comes from the release
 binary) is why a PREBUILT dylib may be named via METALJAX_NATIVE_DYLIB
@@ -63,7 +70,7 @@ class CustomBuildHook(BuildHookInterface):
         build_data.setdefault("force_include", {}).update(
             self._vendored_mlx(libdir))
         build_data["pure_python"] = False
-        build_data["tag"] = "py3-none-macosx_14_0_arm64"
+        build_data["tag"] = "py3-none-macosx_26_0_arm64"
 
     # -- version consistency ----------------------------------------------
 

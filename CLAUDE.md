@@ -2,7 +2,7 @@
 
 ## Goal
 Build a JAX backend that runs on Apple-silicon GPUs via Metal, on this machine
-(M5 Max, macOS 26.5, Xcode 26.6). North star: **everything the `~/texmo`
+(M5 Max; macOS 26.6.2, Xcode 27.2 as of 2026-11). North star: **everything the `~/texmo`
 project runs on CPU must run on Metal, preferably faster** (texmo trains many
 small language models: dense/GRU-style layers, norms, softmax/CE loss, Adam,
 `lax.scan`, RNG). Milestone zero: `a = jnp.array([1, 2, 3]); print(2 * a)`
@@ -60,15 +60,34 @@ executes on the Metal device through plain `jax.numpy`.
 - All changes live in `/Users/oleg/metaljax`. **Never modify `metaljax/jax/`**
   or `metaljax/llvm-project/` — read-only reference clones (gitignored).
   JAX clone HEAD ≈ 2026-07-23 (jax 0.11.0 era). The pinned release is
-  jax 0.11.2 (`jax-v0.11.2/`, since 2026-09-22; `notes/jax-0.11.2-pin.md`);
-  `jax-v0.11.0/` is kept as history.
+  jax 0.12.0.1 (`jax-v0.12.0.1/`, since 2026-10-28; `notes/jax-0.12-pin.md`);
+  `jax-v0.11.2/` and `jax-v0.11.0/` are kept as history. The pinned trees
+  and the `xla*/` checkouts are read-only too.
 - Git: repo remote is git@github.com:eterevsky/metaljax.git. **Commit locally;
   never push** — Oleg pushes himself. No PRs.
 - Releases: build + smoke-test wheels locally, but **never upload to
-  TestPyPI (or anywhere) without Oleg's explicit approval** — he decides
-  version numbers based on what's being published. Plan: iterate on
-  0.4.x; when the gap list is closed to his satisfaction, jump straight
-  to 0.11.0 (tracking the jax pin; 0.5–0.10 intentionally skipped).
+  TestPyPI or PyPI without Oleg's explicit approval of that upload**.
+  Since 2026-11-21 the uploads themselves are delegated to the main agent
+  (Oleg: "I'm going to delegate prod PyPI to you as well. [...] But please
+  publish only after my explicit go-ahead and don't delegate it to
+  subagents."): each upload needs its own go-ahead naming the version, a
+  TestPyPI approval never covers PyPI, and no subagent uploads or reads
+  the tokens. An upload names ONE file — the wheel
+  `scripts/build_native_wheel.sh` moved into its `--out` after
+  verify-wheel passed, its sha256 and gate identity checked right before
+  (RELEASING.md step 6); never a glob, never `dist/`. `git push` and tags
+  stay Oleg's.
+- **Version tracks jax** (Oleg, 2026-10-28): metaljax 0.x.y is built and
+  tested against jax 0.x.y and depends on that jax line only (0.12.0:
+  `jax>=0.12.0,<0.12.1`). (History: 0.4.x jumped straight to 0.11.0 to
+  start tracking the pin.)
+- **Alphas during pin moves** (Oleg, 2026-11-21: "we should release alpha
+  version with partial implementation. Track the number of passing tests
+  and the performance. This would make the process less opaque."): a pin
+  move ships 0.x.0a1, a2, ... along the way. Each alpha adds a row to
+  `PROGRESS.md` (jax suite counts, tests/, texmo, a small model panel) and
+  says what is missing; it is partially checked, and only the release gets
+  the full gate.
 - **The no-panic contract** (Oleg, 2026-08-17, after panic #9): metaljax
   must NEVER cause a kernel panic. The OS does not keep us in check, so
   the library does: preferred = degrade performance under memory
@@ -92,6 +111,16 @@ executes on the Metal device through plain `jax.numpy`.
   REGRESSION, not PASS. Releasing over one requires (a) Oleg's explicit
   confirmation, (b) the regression stated in the gate report itself.
   Both rules go verbatim into every RC/release agent brief.
+- **Gates measure a frozen bundle and are judged against committed
+  references**: every gate step runs the plugin of one frozen bundle
+  (`scripts/release/plugin_identity.py freeze`: plugin + MLX runtime +
+  metallib, one identity), and the wheel is built from that bundle. The
+  jax whitelist and baseline (`notes/data/pinned-<pin>-*`), the texmo
+  anchors and the models.md baseline column are pinned by content to HEAD:
+  change them in a reviewed commit before the gate. `run_gates.sh`'s
+  verdict is its `overall=` and its exit code (0 PASS/WARN, 1 REGRESSION,
+  3 INCOMPLETE, 4 REGRESSION-ACCEPTED, 2 harness error), never
+  `failed_steps`.
 - **Wheel-only distribution** (0.11.6): the plugin needs bazel + the pinned
   XLA workspace + the vendored MLX, none of which an sdist can build at
   install time.
@@ -101,7 +130,7 @@ executes on the Metal device through plain `jax.numpy`.
   which imported the pip `mlx`; the vendoring battery's row-1 A/B is the
   worked example.)
 - Python via **uv**: venv at `metaljax/.venv` (CPython 3.14.4), installed:
-  `jax 0.11.2`, `jaxlib 0.11.2`, numpy, pytest (no `mlx` — the plugin ships
+  `jax 0.12.0.1`, `jaxlib 0.12.0.1`, numpy, pytest (no `mlx` — the plugin ships
   its own). Run things with `.venv/bin/python`.
 - Correctness bar: every implemented op/feature gets a pytest comparing Metal
   results against the CPU backend (tolerances appropriate for f32).
@@ -132,6 +161,11 @@ executes on the Metal device through plain `jax.numpy`.
 - `tests/` — pytest suite (Metal vs CPU, through PJRT).
 - `notes/` — investigation notes worth keeping (many describe the retired
   Stage 1; they stay as history).
+- `scripts/release/` — the release gate (frozen-bundle identity, the jax
+  suite / texmo / model steps, the summary) and its self-test
+  (`gatetools_test.py`); `RELEASING.md` is the procedure.
+- `PROGRESS.md` — one row per alpha and release: jax suite counts, tests/,
+  texmo and model-panel performance, what is still missing.
 
 ## Roadmap / status
 1. ✅ Decisions above; env set up (uv venv, jax 0.11.0, mlx 0.32.0).
@@ -518,24 +552,33 @@ executes on the Metal device through plain `jax.numpy`.
    Also in 0.11.6: bf16 msl fast paths (the 25× topconfs cliff → 0.99
    geomean vs fp32; `notes/topconfs16k-sweep-2026-08-22.md`) and the
    16-bit scatter-add fix.
+24. **jax 0.12 move → metaljax 0.12.0 (in progress; alphas first).** Pin
+   jax/jaxlib 0.12.0.1 (XLA d8679698, PJRT C API 0.116, VHLO 1.22;
+   `notes/jax-0.12-pin.md`); the gap to stock jax 0.12.0.1 measured and
+   closed item by item (`notes/gap-vs-jax-0.12.0.1-2026-11-11.md`); the
+   vendored MLX rebased to v0.32.4 (31 fix branches, `notes/patches/`);
+   the release gate rebuilt around one frozen bundle
+   (`scripts/release/`). 0.12.0a1 is the first build of the line;
+   `PROGRESS.md` tracks each alpha.
 
 ## Environment note
 - venv is **Python 3.14.4** (texmo needs PEP-649 lazy annotations; jaxlib
-  0.11.2 / mlx 0.32 ship cp314 wheels). The plugin's XLA is jax
-  0.11.2's commit (91888df6, checkout `xla-91888df6/`, WORKSPACE mode;
-  `xla/` keeps 0.11.0's 131bf41 for older commits): PJRT C API 0.115,
-  VHLO 1.20. jaxlib 0.11.0 (maxtext venv) still negotiates it down.
-  The maxtext benchmark venv stays on jax 0.11.0 until a flax release
-  supports 0.11.2 (flax <= 0.12.9 imports the renamed hijax.HiPrimitive). torch (CPU wheel) installed only so
+  0.12.0.1 ships cp314 wheels). The plugin's XLA is jax 0.12.0.1's commit
+  (d8679698, checkout `xla-d8679698/`, WORKSPACE mode, Bazel 8.7.0;
+  `xla-91888df6/` is 0.11.2's and `xla/` keeps 0.11.0's 131bf41, for
+  older commits): PJRT C API 0.116, VHLO 1.22. The benchmark venvs
+  (`venvs/bench`, `venvs/gemma`, `maxtext/venv012`; CPython 3.13.5) are on
+  jax 0.12.0.1; `maxtext/venv` (0.11.0) and `venvs/jax0112` (0.11.2) stay
+  as comparison arms. torch (CPU wheel) installed only so
   texmo modules import; the JAX path never calls it.
 - Consumers depend on metaljax via a path dependency (uv sources, editable
   or not). The wheel carries the plugin dylib + the vendored MLX runtime
   under `metaljax/lib/`; a dev checkout copies
   `plugin-native/bazel-bin/metal/libmetal_pjrt_native.dylib` there (the
   loader also falls back to bazel-bin), and `METALJAX_PLUGIN_PATH`
-  overrides both — measurements pin a frozen binary that way. jax is a
-  declared dependency (>=0.11,<0.12 — the PJRT header pin); **mlx is NOT**
-  (0.11.6: the wheel ships its own).
+  overrides both — measurements pin a frozen binary that way. jax and
+  jaxlib are declared dependencies (>=0.12.0,<0.12.1 — the PJRT header
+  pin); **mlx is NOT** (0.11.6: the wheel ships its own).
 
 ## Implementation notes (hard-won)
 - Select the backend with `JAX_PLATFORMS=metal` (or `metal,cpu` to keep CPU

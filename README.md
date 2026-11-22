@@ -17,18 +17,251 @@ hood a native plugin lowers the compiled StableHLO programs onto
 via Metal. The wheel carries its own patched MLX runtime, so nothing else
 needs installing.
 
-**Status**: beta. Twenty real models — LLM decode (dense, MoE,
-quantized), a vision encoder, diffusion, LoRA and full-parameter training
-— run end-to-end through unmodified JAX code, and are re-measured on the
-binary of every release (the table under *Benchmarks*, the ledgers
-[`models.md`](models.md) and [`STATUS.md`](STATUS.md)). Training steps beat
+**Status**: beta; **0.12.0a1 is an alpha pre-release** of the jax 0.12
+line (see *What's new in 0.12.0a1*). Twenty real models — LLM decode
+(dense, MoE, quantized), a vision encoder, diffusion, LoRA and
+full-parameter training — ran end-to-end through unmodified JAX code at
+0.11.9, and are re-measured on the binary of every final release (the table under
+*Benchmarks*, the ledgers [`models.md`](models.md) and
+[`STATUS.md`](STATUS.md); test counts and performance per release and per
+alpha in [`PROGRESS.md`](PROGRESS.md)). At 0.11.9, training steps beat
 PyTorch's MPS backend on both training rows; decode trails the
 Metal-native inference stacks (mlx-lm, llama.cpp) by 1.1–1.9×. Every
-release is gated by the pinned JAX test suite (jax 0.11.2, 99.53 % passing), a
-whole-model correctness sweep against the CPU backend (106/106), and the
-model battery. Coverage gaps remain — unsupported constructs are declined
-at compile time, naming the op. If a Metal backend ever lands upstream in
-the JAX ecosystem, this package will be deprecated in its favor.
+final release is gated by the pinned JAX test suite, a whole-model
+correctness sweep against the CPU backend, and the model battery (0.11.9,
+on jax 0.11.2: 99.53 % of the suite passing, 106/106); an alpha is checked
+with a subset of that gate, listed below. Coverage gaps remain —
+unsupported constructs are declined at compile time, naming the op. If a
+Metal backend ever lands upstream in the JAX ecosystem, this package will
+be deprecated in its favor.
+
+## What's new in 0.12.0a1
+
+The first build for jax 0.12: it requires jax/jaxlib 0.12.0.x (tested
+against 0.12.0.1) and no longer supports jax 0.11. It is an **alpha**,
+published so the progress of the 0.12 line is visible, and checked with
+only part of the release gate (see *Not checked* below); 0.12.0 gets the
+full gate. The test counts and performance of each alpha, next to every
+earlier release, are in [`PROGRESS.md`](PROGRESS.md).
+
+**macOS 26.5 or newer.** The wheel is now tagged `macosx_26_0_arm64`, so
+pip installs it only on macOS 26 and later. Its binaries declare macOS
+26.5 or later (the bundled MLX 26.5.2), and the jax 0.12 line has been
+run only on macOS 26.6.2. The `macosx_14_0` tag the wheels carried
+through 0.11.9 was wrong since 0.11.5: the plugins of 0.11.5, 0.11.6 and
+0.11.9 already declare macOS 26.5 or later.
+
+**jax 0.12**
+
+- **The plugin is built against jax 0.12.0.1's own XLA** (PJRT C API
+  0.116, StableHLO/VHLO 1.22).
+- **MoE decode through `lax.ragged_dot` keeps its fast path.** jax 0.12
+  spells the group starts differently and the recognizer missed it: model
+  row 10 (DeepSeek-V2-Lite, in the table under *Benchmarks*) fell to a
+  dense chain at ~1948 ms/token. Both
+  spellings match now.
+- **Explicit-axis meshes** (the default of jax 0.12's `jax.make_mesh`) no
+  longer push argmax/argmin, sort, scatter, pooling selects and the
+  generated scan kernels off their fast paths (argmax had become
+  2.4–3.5× slower).
+- **New jax 0.12 surface that works:** the layout API (`Format`/`Layout`,
+  `device_put` into a Format, compile-option layouts; any dense
+  permutation layout, tiled layouts decline by name); `jnp.int1` /
+  `jnp.uint1` buffers (as on XLA:CPU, a program argument of these types
+  holds at most one element); `bitcast_convert` of every f8/f6/f4 type,
+  bit-exact including NaN payloads (and f8 host transfers ~25× faster);
+  `jax.nn.scaled_dot_general` with mxfp8/mxfp4.
+- **Host callbacks run through jax's own lowering rules**
+  (`pure_callback`, `io_callback`, `jax.debug.*`, checkify), with jax's own
+  messages. They need the CPU backend listed (`JAX_PLATFORMS=metal,cpu`):
+  with metal alone they raise jax's own "failed to find a local CPU
+  device" error, as on any accelerator (checkify's runtime errors work
+  either way). A callback now gets owned, read-only copies of its
+  arguments: one that kept its argument used to read recycled memory
+  (`debug.callback(saved.append, x)` over 3 calls gave `[7, 7, 7]`).
+
+**The vendored MLX moves to v0.32.4** (our fork, 31 fix branches; the
+series and its notes are in `notes/patches/`):
+
+- **Fixed: two fused kernels sharing one name ("MLX bug #8").** MLX named
+  a fused kernel by a hash of its constants' texts written back to back
+  with no separator (and of its input wiring, likewise), so two different
+  fused graphs could get the same name and the second ran
+  the first one's kernel and constants: silent wrong values (a
+  scatter-add could drop elements; two of jax's sparse tests failed on
+  it). Stock MLX has the bug too (`notes/mlx-fusion-bug8-2026-11.md`).
+- **Also fixed with it:** `cummax` / `cummin` dropping NaN; misaligned and
+  non-contiguous views (a widening bitcast of a byte slice at a misaligned
+  offset read the wrong address); FFT out-of-bounds writes that corrupted
+  other FFTs in the program, and FFTs of 2^20–2^24 points (INTERNAL or
+  wrong values; above 2^24 a clean error); sorts of rows longer than
+  ~2.09M elements; 32-bit index overflow past 2^31 elements; convolutions
+  with more than 32,767 output channels or filters wider than 32,768
+  taps; complex divide and power at extreme magnitudes; f16 int4
+  quantized matmuls returning NaN where CPU gives 0; complex `0 ** 0.0`
+  (was 0). Details: `notes/gap-vs-jax-0.12.0.1-2026-11-11.md` §3 and
+  `notes/mlx-vendoring-plan.md` §7.
+
+**Correctness fixes in the plugin**
+
+- **Complex64 `tan` / `tanh`**: both components within 3 ULP of the
+  correctly rounded value (XLA:CPU 4–5); the small component used to be off
+  by up to 8.7e8 ULP, and exactly 0 from |Im z| (tan) or |Re z| (tanh)
+  ≈ 8.6. The complex exp inside `sinh` / `cosh` no longer overflows to inf
+  for |Re z| in (88.7, 89.4).
+- **Generated scan kernels match XLA:CPU bit for bit** (silent wrong
+  values before; NaN sign/payload and the zero a max/min tie returns
+  follow the plugin's non-kernel path, the documented exceptions): integer and/or/xor/not ran as logical ops (a u32
+  xor-carry scan answered `[1, 1, 1, 1]`), signed wrapping, max/min NaN
+  propagation, bf16/f16 rounding of dots and accumulators, and view and
+  index cases that read the wrong rows. Integer `x / 0`, `x % 0` and
+  `INT_MIN / -1` match XLA:CPU inside and outside the kernels.
+- **Outputs own their storage**, as on XLA:CPU: an output could share
+  memory with a live argument (`jit(reshape)(x)` returned x's pointer), two
+  outputs could overlap, and `device_put(..., may_alias=False)` returned the
+  same storage. Donation deletes only the donors XLA:CPU consumes (one
+  known exception: a donor that `np.asarray` has read is deleted, where CPU
+  keeps it).
+- **A failed evaluation no longer corrupts the next one** (its command
+  buffer stayed open; a later cache clear could free buffers it used, and
+  outputs came back at relative error 1.0).
+- **Threads**: a thread entering the plugin for the first time while
+  another evaluated could segfault or fail with INTERNAL "There is no
+  Stream(gpu, N) in current thread".
+- **Errors**: `compiled.as_text()` on a program holding a float6 constant
+  killed the process (in XLA's exporter; XLA:CPU too) and now returns None;
+  Metal's buffer cap met by a compile or an argument conversion, and MLX
+  allocation failures that survive the recovery steps, are
+  `RESOURCE_EXHAUSTED` (were INTERNAL).
+
+**Faster, or newly compiling**
+
+- **Pooling without a size cap.** `lax.reduce_window` (max / average
+  pooling and their gradients) refused to compile once output × window
+  elements passed 2e8 — a ResNet stem 3×3/2 max pool on 112×112×64 past
+  batch 110. Such programs now compile (tested to batch 8192) and match
+  XLA:CPU. Below the old cap, compiled and warm: stem max-pool JVP 96.0 →
+  2.75 ms, its gradient 97.9 → 7.4 ms, a small CNN training step 11.5 →
+  4.3 ms. Negative window padding works.
+- **`jnp.linalg.solve` / `inv` 4–35× faster**: every LU except a 1×1 f32 / c64
+  matrix runs on the host (Accelerate), at n = 100 9.5 → 0.34 ms, at n = 1000 104 → 3.0 ms, and
+  solve / inv / slogdet inside `jax.shard_map` no longer raise TypeError. A
+  single small solve stays 8–180× slower than XLA:CPU (the GPU round trip).
+- **`jnp.argmax` / `argmin`** take 0.58–0.95× of their time before the MLX
+  update: MLX's arg reductions now apply XLA's NaN rule themselves (the
+  first NaN wins), so the plugin's extra pass over the data is gone.
+- **Host → device transfers** of dense or row-contiguous arrays are
+  memcpys: a 4 MB f32 `device_put` 2328 → 137 µs, the gemma-4-12B bf16
+  checkpoint load 41.4 → 18.6 s. The memory governor now reads the
+  machine's page counts live, so a fast load no longer runs hundreds of
+  megabytes past its limits (processes sharing one ceiling can still pass
+  it by one allowance each, about 0.2 GB for two).
+
+**Known costs in this alpha.** Unless a bullet says "not measured", each
+cost was measured against the build before its change:
+
+- signed integer `//` and `%`: 1.30–1.38× in a chain (MLX's
+  `floor_divide` now floors; the plugin restores XLA's truncation); fused
+  integer divide / remainder index math 1.16–1.37× (the `x / 0` rules);
+- cold start: when its kernels are not in the OS Metal shader cache (for
+  instance the first run after installing or upgrading), a process pays
+  more than on the previous MLX — the first training
+  step of texmo (the language-model training suite under *Training and
+  recurrent workloads*) 3.1 s against 0.5–0.6 s, three jax test files
+  17–50 s against 5–15 s; equal once warm. A compiled pooling program's
+  first call pays up to +0.2–0.55 s the same way;
+- max-pool gradients / JVPs with a window dimension past 64: 1.03–1.19×
+  (on the new MLX the window copy also replaces NaNs, to keep 0.11.9's
+  rule that a NaN never wins the pick); peak memory unchanged;
+- pooling: float sums over windows of more than 64 elements add in a
+  different order (f32 within 3.5e-7 of XLA:CPU, 1.1e-6 on 31×31; 16-bit
+  sums and products differ from 0.11.9's bits within the f16 tolerance); a
+  max-pool gradient past 2e8 window elements with a window dimension over
+  64 runs op by op in slabs, outside the compiled graph; past
+  the old size cap, the memory governor does not count a compiled pooling
+  fold's temporary (about 1.5× its inputs), and two such shapes run slower
+  than XLA:CPU (a VGG 2×2/2 forward 1.9×, a global 7×7 average-pool
+  gradient 7.8×);
+- complex `tanh` inside a compiled loop body or fused chain: 1.3–4× (the
+  new kernel does not fuse; 4× at 1e7 elements per step), and on its own
+  1.0–1.2× up to 1e6 elements, 1.03–1.88× at 1e7; complex `sinh` /
+  `cosh` 1.19× at 1e7 elements; complex `tan` got 3–5× faster;
+- host callbacks: about twice the per-call overhead (16.5 → 32 µs; XLA:CPU
+  17), and large operands pay one copy, as on XLA:CPU (16 MiB: 20 → 326 µs;
+  CPU 318);
+- copies the no-alias contract requires, as XLA:CPU makes them: a view of
+  a live argument returned as an output (texmo's eager chunk feed: ~210 µs
+  per 16 MB feed, +8 to +30 % of the feed); `device_put` into
+  `pinned_host`, or with `may_alias=False`, copies (~200 GB/s warm). A
+  view of an argument whose donation jax found unusable is now a copy, as
+  on XLA:CPU (more memory for that pattern). Not measured: the first
+  donation of a `device_put` buffer copies once;
+- bf16 recurrent scan kernels: +1.5–2.5 % on about half of the bf16
+  recurrent rows of texmo's sweeps (the exact accumulation); a few unusual
+  scan-body spellings that ran wrong inside a generated kernel now run
+  correctly outside it, 1.4–23× slower (none in texmo's loops);
+- in a multi-threaded process, other threads' executes and transfers wait
+  while a program compiles (not measured);
+- host linear algebra: `eigh` of many small matrices 1.004–1.014× (the
+  shared host path); a host linalg call inside a loop body costs one round
+  trip (~0.4 ms) per step; the triangular solve's new direct BLAS path rounds
+  differently from XLA:CPU for some flag combinations (8 of 64 complex64
+  cases, worst 2.6e-7 relative);
+- a failing execute +74 µs (+13.6 %: its command buffer is now committed
+  and waited for); donated identities (LoRA-shaped) up to ~1.3 %; a
+  3,000-piece `unravel_pytree` +1.9 % (median);
+- after a reduce that now folds away as on XLA:CPU (for instance one whose
+  result has as many elements as its operand), `max(0, ·)`,
+  `clip(·, 0, 1)` and `y * (y > 0)` can differ from XLA:CPU at a signed
+  zero where 0.11.9 matched it (23 of 20,236 test programs compared bit
+  for bit with XLA:CPU; the fold's own output matches XLA:CPU);
+- artifacts exported with this version that use `lu_solve` do not run on
+  an older plugin.
+
+**Not checked in this alpha, and not in it yet**
+
+- Checked before upload: this repository's `tests/`, the plugin's two
+  contract suites (`execute_test.py`, `ingest_test.py`), the pinned jax
+  0.12.0.1 test suite, texmo's whole-model correctness sweep (106
+  configurations) and its 223-configuration performance sweep, and five
+  rows of the model table (2, 4, 11, 16, 18) next to the 0.11.9 plugin in
+  the same session. **Not run** for the alpha: the other model rows, the
+  big-memory model rows that check for a clean out-of-memory error
+  instead of a machine crash, the `jax.export` harness sweep, and the
+  model-sized Metal command-buffer canaries (an 8B-model canary and an
+  overlap battery on model row 11; `tests/` keeps its smaller
+  command-buffer checks).
+- The list of expected jax-suite failures this alpha is judged against is
+  a draft, built from development runs rather than from a release binary.
+- Not in this alpha: a fix for `RESOURCE_EXHAUSTED` near the memory limit
+  caused by freed blocks the system allocator keeps cached; and clean
+  errors for a Metal refusal during a host transfer or on a thread's first
+  use of the plugin (the buffer-count cap, a refused command queue): today
+  these surface as a RuntimeError with MLX's own text instead of
+  `RESOURCE_EXHAUSTED`, and a refused transfer leaks its staging block.
+- Deferred past 0.12.0, judged minor. The upstream jax tests known to
+  touch them fail as expected or skip on Metal: the user XLA transform
+  fails 4 `xla_transform_test` ids, on the expected-failure list; the
+  duplicate-index set fails one `state_test` case once `hypothesis` is
+  installed (the gate's venv lacks it, so the file is listed as a
+  collection error, as on CPU); the compilation cache, QR with pivoting
+  and `spsolve` tests skip on Metal (the compilation-cache tests also end
+  in teardown errors, which are on the expected-failure list). The items:
+  `x.at[idx].set(v)` with duplicate indices picks a different winner from
+  call to call (XLA:CPU: the last); the persistent compilation cache
+  (`jax_compilation_cache_dir`) silently does nothing; no lowering for QR
+  with column pivoting or `sparse.linalg.spsolve`; `dynamic_slice` /
+  `dynamic_update_slice` with a uint32 start ≥ 2^31 use row 0 (CPU: the
+  last row); `jax.scipy.linalg.sqrtm` ~1000× slower than CPU; registering
+  a user XLA transform (HLO pass) raises; under jit, `(x + 1) > x` on a
+  signed integer at its maximum folds to True;
+  `x * mask.astype(jnp.float32)` gives NaN where the mask hides an inf/NaN
+  (XLA:CPU's simplifier turns it into a select, so CPU gives 0 under jit;
+  write `jnp.where(mask, x, 0)`); max-pool gradients / JVPs over windows
+  that hold a NaN do not always equal XLA:CPU's (and one case moved since
+  0.11.9: with a window dimension past 64, the JVP of a window holding
+  only NaN and -inf that starts with a -inf is 0, where 0.11.9 and XLA:CPU
+  return a tangent of the window).
 
 ## What's new in 0.11.9
 
@@ -116,13 +349,18 @@ the JAX ecosystem, this package will be deprecated in its favor.
 ## Install
 
 ```bash
-pip install metaljax
+pip install metaljax==0.12.0a1
 ```
 
-Requirements: Apple-silicon Mac, macOS 14+, Python 3.12+, jax 0.11.x
-(installed automatically). No `mlx` install is needed — the wheel bundles
-its own — and if you do have the public `mlx`, the two coexist. Then
-select the backend per program:
+A plain `pip install metaljax` still installs 0.11.9, the latest final
+release, which requires jax 0.11.x. To go back to 0.11.9, run
+`pip install "metaljax==0.11.9"`; its `jax<0.12` requirement moves jax,
+and with it jaxlib, back to 0.11.x.
+
+Requirements: Apple-silicon Mac, macOS 26.5 or newer, Python 3.12+, jax
+0.12.0.x (installed automatically). No `mlx` install is needed — the
+wheel bundles its own — and if you do have the public `mlx`, the two
+coexist. Then select the backend per program:
 
 ```bash
 JAX_PLATFORMS=metal python -c "import jax; print(jax.devices())"
@@ -153,9 +391,9 @@ libmlx_metaljax.dylib         ── our vendored, privately install-named
 ```
 
 - The plugin is self-contained: LLVM/MLIR/StableHLO/absl are linked in and
-  private, and exactly two symbols are exported (`GetPjrtApi` and a
-  callback bridge), so it coexists with TensorFlow-class carriers in one
-  process.
+  private, and exactly three symbols are exported (`GetPjrtApi`, a
+  callback bridge and a garbage-collector hook), so it coexists with
+  TensorFlow-class carriers in one process.
 - Registration happens through the `jax_plugins` namespace package
   (`src/jax_plugins/metal/`), at **priority −1**: CPU stays the default
   backend unless you opt in via `JAX_PLATFORMS`. That module also bridges
@@ -173,12 +411,11 @@ libmlx_metaljax.dylib         ── our vendored, privately install-named
 
 ## Requirements
 
-- Apple-silicon Mac (developed on an M5 Max, macOS 26.5, Xcode 26.6 —
-  any arm64 Mac with a recent Xcode/CLT should work).
+- Apple-silicon Mac (developed on an M5 Max, macOS 26.6.2, Xcode 27.2 —
+  any arm64 Mac on macOS 26.5 or newer with a recent Xcode should work).
 - [uv](https://docs.astral.sh/uv/) (only for creating the venv).
-- Python **3.14** and jax/jaxlib **0.11.x** (tested against 0.11.2, the
-  pinned release, whose XLA commit the plugin is built against; jaxlib 0.11.0
-  still works — it negotiates the newer plugin down).
+- Python **3.14** and jax/jaxlib **0.12.0.x** (tested against 0.12.0.1,
+  the pinned release, whose XLA commit the plugin is built against).
 
 ## Developing from source
 
@@ -214,7 +451,9 @@ compares against the JAX CPU backend:
 .venv/bin/python -m pytest tests/ -q
 ```
 
-Current suite: 512 tests (+1 xfail) across elementwise/transcendental ops,
+Current suite: about 6,000 tests (6,034 at the MLX v0.32.4 update; the
+counts per release and alpha are in [`PROGRESS.md`](PROGRESS.md)) across
+elementwise/transcendental ops,
 shapes and broadcasting, `dot_general`/einsum, reductions and cumulative
 ops, control flow (`while`/`cond`/`scan`), gather/scatter, sorting,
 convolutions, linalg, complex, RNG, sub-byte and bf16/f16 dtypes, the
@@ -227,6 +466,7 @@ jax-CPU expression by expression and on whole models:
 
 ```bash
 .venv/bin/python plugin-native/execute_test.py     # vs jax-CPU
+.venv/bin/python plugin-native/ingest_test.py      # host->device transfer path
 .venv/bin/python plugin-native/texmo_gate.py       # whole-model training
 cd plugin-native && bazel test //...               # C++ unit tests
 ```
@@ -242,10 +482,15 @@ print(g, g.device)"
 
 ## Coverage and known gaps
 
-Running the test suite of the exact jax release we pin (v0.11.2) executes
-28,814 tests with **99.53 % passing** — 28,679 passed / 135 failed (plus
-6,120 skipped), measured 2026-09-23 on the release binary. Against the
-previous release's set (on jax 0.11.0) nothing regressed: the 11 added ids
+On the 0.11.9 release (jax 0.11.2, the pin of the 0.11 line), the test
+suite of the pinned jax release executed 28,814 tests with **99.53 %
+passing** — 28,679 passed / 135 failed (plus 6,120 skipped as the runner
+of the time counted them; `PROGRESS.md` recounts 6,905 from pytest's own
+lines), measured
+2026-09-27 on the release binary. The 0.12 line runs the suite of jax
+0.12.0.1; its results per alpha are in [`PROGRESS.md`](PROGRESS.md), and
+the rest of this paragraph describes the 0.11.2 run. Against the jax
+0.11.0 set of 0.11.7 and earlier (129 ids) nothing regressed: the 11 added ids
 are 9 complex-plane accuracy tests that jax-CPU fails identically, one f64
 test and one TPU-only layout test, and the two genuine new failures jax
 0.11.2 exposed were fixed (`notes/jax-0.11.2-pin.md`). It concentrates in
@@ -263,7 +508,11 @@ individually examined and classified with evidence
   element type f64`) rather than run silently in f32. That includes
   creating an f64 array with `jnp.array` and passing one through a
   jitted function unchanged; there is no downcast switch. Keep
-  `jax_enable_x64` off. Same policy for complex128.
+  `jax_enable_x64` off. Same policy for complex128. (`jax.device_put` of
+  an f64 NumPy array is accepted: with x64 off jax converts it to f32
+  itself, as on every backend; under x64 the Metal array is labelled
+  float64 but holds f32 values — 1e300 reads back as inf — and no program
+  can consume it.)
 - **One physical device.** `pmap`/`shard_map`/collectives **work on a
   single device** (replica groups of size 1); actual multi-device
   sharding has no hardware to run on.
@@ -303,7 +552,7 @@ parity campaign and approved as-is; each carries evidence in
   platform allowlist (`buffer_callback.py` hard-codes cpu/cuda/rocm/oneapi)
   and hands the callback XLA-runtime buffer objects a plugin cannot make —
   not reachable from a plugin. (`emit_python_callback`, jax's other
-  allowlisted entry point, is answered for metal by the loader since 0.12.0,
+  allowlisted entry point, is answered for metal by the loader since 0.12.0a1,
   so `pure_callback`/`io_callback`/`debug.*`/checkify run jax's own
   lowering rules and hand the callback what CPU does: CPU `jax.Array`s,
   an empty mesh, jax's result checks. That needs the CPU backend listed,
@@ -340,10 +589,9 @@ out-of-bounds-dropping, arbitrary elementwise bodies); general
 (`select_and_scatter`, `select_and_gather_add`); complex64 end-to-end
 (arithmetic, FFT, linalg); linear algebra via LAPACK semantics on the
 host (QR, eigh, eig, SVD, LU, Cholesky, triangular_solve, Schur,
-Hessenberg — CPU-bound in every backend, free on unified memory) —
-**including bfloat16/float16 inputs, which jax's CPU backend itself
-rejects** (computed in f32, results in the requested dtype);
-single-device `pmap`/`shard_map` with the full collective set;
+Hessenberg — CPU-bound in every backend, free on unified memory; since
+jax 0.11.2, jax refuses bfloat16/float16 inputs to these at trace time on
+every backend); single-device `pmap`/`shard_map` with the full collective set;
 `rng_bit_generator` (Philox and ThreeFry, **bit-exact vs CPU**, so the
 `rbg`/`unsafe_rbg` PRNG implementations work); int4/uint4 and all
 float8 dtypes (emulated: exact values in wider storage, grid-quantized
@@ -359,11 +607,13 @@ nothing silently falls back to CPU or returns wrong dtypes.
 
 ## Using metaljax from another project
 
-Add `metaljax` to your dependencies (it declares `jax` itself):
+Add `metaljax` to your dependencies (it declares `jax` itself; for this
+alpha, `"metaljax==0.12.0a1"`, since a bare `"metaljax"` resolves to
+0.11.9):
 
 ```toml
 [project]
-dependencies = ["metaljax"]
+dependencies = ["metaljax==0.12.0a1"]
 ```
 
 and set `JAX_PLATFORMS=metal,cpu` (or
@@ -420,6 +670,7 @@ category in [`notes/env-flags.md`](notes/env-flags.md).
 CLAUDE.md                  project decisions/status (kept current)
 models.md                  the 21-row model ledger (per-release columns)
 STATUS.md                  current model cells + cross-framework comparators
+PROGRESS.md                test counts + performance per release and alpha
 pyproject.toml             python package + jax_plugins entry point
 plugin-native/             THE ENGINE (bazel workspace)
   metal/                   the PJRT plugin: xla::PjRtClient, StableHLO
@@ -447,8 +698,11 @@ scripts/                   benchmark, gate & release drivers
 
 Twenty models through unmodified JAX code, all measured 2026-09-27/28 on
 the 0.11.9 release binary (`frozen-0119main-c8577cab`, jax 0.11.2), one GPU process at a
-time with a cool-down between rows, timed through `np.asarray`
-(`jax.block_until_ready` is a no-op on this backend). **goal** is the best
+time with a cool-down between rows. **Not re-measured for 0.12.0a1**: an
+alpha runs only rows 2, 4, 11, 16 and 18, next to the 0.11.9 plugin in the
+same session; rows 2 and 18 are tracked in [`PROGRESS.md`](PROGRESS.md).
+Every cell was timed through `np.asarray` (`jax.block_until_ready` is a
+no-op on this backend). **goal** is the best
 non-metaljax cell for that row at the **same precision and workload** —
 same checkpoint, prompt window, generated token count, batch, resolution
 and encoder set; custom kernels are fair game, different quantization is
@@ -498,15 +752,17 @@ leaves free (`STATUS.md` fn 21).
 
 Correctness for these rows is gated the same night: greedy token streams
 are compared against the jax-CPU backend, and every divergence is
-accounted for (at this gate: one certified-benign 1-bf16-ULP logit tie on
+accounted for (at the 0.11.9 gate: one certified-benign 1-bf16-ULP logit tie on
 gemma4-E2B, the accepted accumulation-order class; all other
 CPU-comparable rows agree exactly over 64 tokens).
 
 ### Training and recurrent workloads
 
-The acceptance workload is a 106-config language-model training suite
+The acceptance workload, texmo, is a 106-config language-model training suite
 (dense, GRU/LSTM-family and linear-RNN cells, from tens of weights to
-several million) plus a 223-config performance sweep. At this release:
+several million) plus a 223-config performance sweep. At the 0.11.9
+release (jax 0.11.2; each alpha's results are in
+[`PROGRESS.md`](PROGRESS.md)):
 **106/106 correct** — one jitted training chunk per config executed on
 both backends from identical inputs, every output leaf compared against
 jax-CPU at a 1-ULP sensitivity-scaled tolerance — and the perf sweep is
@@ -588,9 +844,9 @@ Performance and operational, not correctness:
   the governor refuses cleanly (`RESOURCE_EXHAUSTED`) rather than wedging
   the machine, which is the contract, but the run does not start.
 - **A big quantized model pays a one-time pack wave.** Row 20
-  (Qwen3-235B-A22B 3-bit) spends ~58 minutes packing quantized weights at
-  a ~103 GB peak before steady decode at 43.3 ms/token. It is once per
-  process, not per step.
+  (Qwen3-235B-A22B 3-bit), last run at 0.11.8, spent ~58 minutes packing
+  quantized weights at a ~103 GB peak before steady decode (45.2 ms/token
+  at the 0.11.8 gate). The pack is once per process, not per step.
 - **keras-hub's Gemma4 int4/int8 quantization is broken upstream** (still
   present as of 2026-09-19): the decoder block's "HOTFIX" multiplies by
   unscaled codes, producing a numerically broken model on *every*
