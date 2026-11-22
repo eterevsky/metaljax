@@ -576,8 +576,8 @@ in slabs 1.11x / 1.08x (1.55x / 1.52x); folds forced off, stem_max
 bimodal per process with a slow mode at 1.42x (4 of 7 processes in the final
 review's battery, `select/review2/perf/table-r2.txt`; unexplained, and
 slower than the closed form); the fold cells 1.00x.  On NaN data the
-max-pool JVP differs from BEFORE on windows holding only NaN, -inf and
-padding whose first element is a real -inf: tangent 0 where BEFORE returned
+max-pool JVP differs from BEFORE on windows holding a NaN and otherwise
+only -inf and padding, whose first element is a real -inf: tangent 0 where BEFORE returned
 that element's -- a regression under a constant tangent (XLA:CPU returns the
 tangent there too), inside the deferred NaN-in-window exactness.  The remaining cost is the NaN replacement writing the window copy
 (notes/pooling-size-cap-2026-11.md, last section).

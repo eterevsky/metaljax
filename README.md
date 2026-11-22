@@ -170,9 +170,11 @@ cost was measured against the build before its change:
   recurrent workloads*) 3.1 s against 0.5–0.6 s, three jax test files
   17–50 s against 5–15 s; equal once warm. A compiled pooling program's
   first call pays up to +0.2–0.55 s the same way;
-- max-pool gradients / JVPs with a window dimension past 64: 1.03–1.19×
+- max-pool gradients / JVPs with a window dimension past 64: 1.03–1.11×
   (on the new MLX the window copy also replaces NaNs, to keep 0.11.9's
-  rule that a NaN never wins the pick); peak memory unchanged;
+  rule that a NaN never wins the pick); a global 112×112 pool varies
+  between processes on every build and read 1.07–1.19× in one battery,
+  0.72–0.74× in another; peak memory unchanged;
 - pooling: float sums over windows of more than 64 elements add in a
   different order (f32 within 3.5e-7 of XLA:CPU, 1.1e-6 on 31×31; 16-bit
   sums and products differ from 0.11.9's bits within the f16 tolerance); a
@@ -237,8 +239,9 @@ cost was measured against the build before its change:
   caused by freed blocks the system allocator keeps cached; and clean
   errors for a Metal refusal during a host transfer or on a thread's first
   use of the plugin (the buffer-count cap, a refused command queue): today
-  these surface as a RuntimeError with MLX's own text instead of
-  `RESOURCE_EXHAUSTED`, and a refused transfer leaks its staging block.
+  these surface as a bare RuntimeError or ValueError with MLX's own text
+  (a compile on a fresh thread: INTERNAL) instead of `RESOURCE_EXHAUSTED`,
+  and a refused transfer leaks its staging block.
 - Deferred past 0.12.0, judged minor. The upstream jax tests known to
   touch them fail as expected or skip on Metal: the user XLA transform
   fails 4 `xla_transform_test` ids, on the expected-failure list; the
@@ -258,10 +261,11 @@ cost was measured against the build before its change:
   `x * mask.astype(jnp.float32)` gives NaN where the mask hides an inf/NaN
   (XLA:CPU's simplifier turns it into a select, so CPU gives 0 under jit;
   write `jnp.where(mask, x, 0)`); max-pool gradients / JVPs over windows
-  that hold a NaN do not always equal XLA:CPU's (and one case moved since
-  0.11.9: with a window dimension past 64, the JVP of a window holding
-  only NaN and -inf that starts with a -inf is 0, where 0.11.9 and XLA:CPU
-  return a tangent of the window).
+  that hold a NaN do not always equal XLA:CPU's (since 0.11.9 they moved
+  closer to it overall; one case moved away: with a window dimension past
+  64, the JVP of a window that starts with a -inf, holds a NaN and holds
+  nothing above -inf is 0, where 0.11.9 and XLA:CPU return a tangent of
+  the window).
 
 ## What's new in 0.11.9
 

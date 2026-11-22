@@ -43,9 +43,9 @@ namespace {
 // (notes/pooling-size-cap-2026-11.md, last section).
 //
 // `view` is the unmaterialized [out..., window...] strided view, and the
-// NaN replacement IS the copy.  In a compiled trace the isnan and the
-// select can fuse into the copy's one pass over the window; op by op an
-// isnan mask is written first.  These arms measured 1.025-1.19x of the
+// NaN replacement IS the copy.  In a compiled trace MLX's elementwise
+// fusion should merge the isnan and the select into one pass over the
+// window (expected, not checked); op by op an isnan mask is written first.  These arms measured 1.025-1.19x of the
 // v0.32.0 build's, one forced-off cell 1.42x in a slow mode (the pooling
 // note); the strided select kernel in place of MLX's copy kernel is the
 // suspected cost, not confirmed.
@@ -858,8 +858,9 @@ bool Program::step_reduce(const Entry& e,
         // `window_first` reads.  So a window whose pick is a NaN keeps it
         // (GE / LE against a NaN is false, as in XLA's loop): the v0.32.0
         // build's pair, and XLA:CPU's where that NaN is the window's only
-        // data element.  A pick that is a real -inf (or a hole) gives way
-        // to the inits -- also when NaNs follow it in the window, where the
+        // data element.  A pick that is a hole gives way to the inits, as
+        // on the v0.32.0 build (whose holes held the inits), and so does a
+        // real -inf -- also when NaNs follow it in the window, where the
         // v0.32.0 build returned that -inf's pair and XLA's loop a later
         // element's: under a constant tangent both of those return the
         // tangent and this arm the inits' 0.  Telling that window from an

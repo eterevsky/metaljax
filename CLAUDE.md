@@ -47,7 +47,7 @@ executes on the Metal device through plain `jax.numpy`.
   built from OUR FORK at the latest tagged release (currently v0.32.4,
   branch vendor/0.32.4, rebased from v0.32.0 for metaljax 0.12.0; the
   series and its PR notes are `notes/patches/`). Fix branches in the
-  fork (fix-<tag>/<name>), one per fix,
+  fork (fix-<version>/<name>, e.g. fix-0.32.4/compiled-constant-names), one per fix,
   sent upstream as patches/PRs, and incorporated into our build
   REGARDLESS of upstream acceptance. This unties: direct fixes for the
   MLX bug tally (command-buffer corruption, fusion #8, ...) instead of
@@ -67,7 +67,8 @@ executes on the Metal device through plain `jax.numpy`.
   never push** — Oleg pushes himself. No PRs.
 - Releases: build + smoke-test wheels locally, but **never upload to
   TestPyPI or PyPI without Oleg's explicit approval of that upload**.
-  Since 2026-11-21 the uploads themselves are delegated to the main agent
+  TestPyPI uploads were already run by the main agent (0.11.8, 0.11.9);
+  since 2026-11-21 PyPI uploads are delegated to it too
   (Oleg: "I'm going to delegate prod PyPI to you as well. [...] But please
   publish only after my explicit go-ahead and don't delegate it to
   subagents."): each upload needs its own go-ahead naming the version, a
@@ -130,8 +131,8 @@ executes on the Metal device through plain `jax.numpy`.
   which imported the pip `mlx`; the vendoring battery's row-1 A/B is the
   worked example.)
 - Python via **uv**: venv at `metaljax/.venv` (CPython 3.14.4), installed:
-  `jax 0.12.0.1`, `jaxlib 0.12.0.1`, numpy, pytest (no `mlx` — the plugin ships
-  its own). Run things with `.venv/bin/python`.
+  `jax 0.12.0.1`, `jaxlib 0.12.0.1`, numpy, pytest (the plugin ships its own MLX; a pip
+  `mlx` 0.32.0 is also installed in this venv, and the plugin never loads it). Run things with `.venv/bin/python`.
 - Correctness bar: every implemented op/feature gets a pytest comparing Metal
   results against the CPU backend (tolerances appropriate for f32).
 - **Perf-costing correctness fixes need Oleg's sign-off first.** Where
@@ -567,7 +568,8 @@ executes on the Metal device through plain `jax.numpy`.
   (d8679698, checkout `xla-d8679698/`, WORKSPACE mode, Bazel 8.7.0;
   `xla-91888df6/` is 0.11.2's and `xla/` keeps 0.11.0's 131bf41, for
   older commits): PJRT C API 0.116, VHLO 1.22. The benchmark venvs
-  (`venvs/bench`, `venvs/gemma`, `maxtext/venv012`; CPython 3.13.5) are on
+  (under `~/.cache/metaljax-bench/`: `venvs/bench`, `venvs/gemma`,
+  `maxtext/venv012`; CPython 3.13.5) are on
   jax 0.12.0.1; `maxtext/venv` (0.11.0) and `venvs/jax0112` (0.11.2) stay
   as comparison arms. torch (CPU wheel) installed only so
   texmo modules import; the JAX path never calls it.
@@ -587,7 +589,7 @@ executes on the Metal device through plain `jax.numpy`.
   (namespace pkg + entry point); env override `METALJAX_PLUGIN_PATH`.
 - PJRT programs arrive as **StableHLO portable artifacts** (VHLO bytecode);
   XLA's C-API wrapper does the upgrade + deserialization before the plugin
-  sees the module. The MLIR context must know **sdy** (+ mpmd) — jax 0.11
+  sees the module. The MLIR context must know **sdy** (+ mpmd) — jax 0.11+
   emits sdy attrs and `sdy.sharding_constraint` ops even single-device
   (identity for us).
 - **M5 GPU (applegpu_g17s) f32 GEMM/attention through the neural

@@ -691,7 +691,10 @@ minimum) -- the replacement is the copy itself, read from the strided view
   after it takes it back) -- so BEFORE equals XLA:CPU there wherever the
   first and last data elements carry the same tangent, and the arm does not:
   a REGRESSION from BEFORE under a constant tangent (`jvp` with
-  `ones_like(x)`), on every window of this class.  The two-element case:
+  `ones_like(x)`), on every window of this class that holds a NaN (an all
+  -inf window without one is the ordered-data fix above: the inits' pair,
+  as on XLA:CPU).  The released 0.11.9 plugin returns 1 there as well
+  (`jax0120/alpha/ones-0119.log`).  The two-element case:
   x = [-inf, NaN], window 2 with the folds off (or a 65-wide window under
   the default knobs holding a real -inf and then NaN), tangent all ones:
   the arm returns 0; BEFORE, the closed form, XLA:CPU and this build's own
@@ -726,10 +729,10 @@ minimum) -- the replacement is the copy itself, read from the strided view
   (3x3/2 SAME over 2x15x16x4: 37-66 of 512 tangents per data kind; a 66x2
   window with explicit padding: 144-203 of 580), on every arm and BEFORE
   alike -- found here, not investigated beyond one lead: on a 65x2 window
-  XLA:CPU returns the first tie in column-major window order (the size-2
-  axis outer) where the plugin and its folds go row-major (the final
-  review, `select/review2/tools/tiecells.py`: 2,888 tangents, the same on
-  every arm).
+  XLA:CPU returned the first tie in column-major window order (the size-2
+  axis outer) in every cell the final review inspected, where the plugin
+  and its folds go row-major (`select/review2/tools/tiecells.py`; 2,888
+  differing tangents in `review2/logs/sana.txt`, the same on every arm).
 
 NaN-in-window exactness of the selects is DEFERRED past 0.12.0, as for the
 folds (which are not XLA-exact past 9 window elements either): on a window
@@ -752,8 +755,10 @@ knobs; `probe-s3-vs-s2.txt`), compared three ways in `cmp3-s3.txt`.
 Tried and withdrawn: for one port round (arm R7, 2026-11-21) `select_arg`
 computed XLA's loop in closed form (the first maximum after the window's
 last NaN, plus the gather arm's any-NaN), exact on NaN data but costly on
-these arms under the default knobs -- JVP up to 2x, gradient up to 1.53x,
-peak footprint 2.4-3.2x on the one-piece path
+these arms under the default knobs -- JVP up to 2x, gradient up to 1.45x
+in one piece and 1.53x in slabs (that cell forced into slabs with
+`METALJAX_WINDOW_ONE_PIECE_MAX=0`), peak footprint 2.4-3.2x on the
+one-piece path
 (`revendor/review1-regression/perf/wide-table.txt`,
 `revendor/review2-regression/perf/selmem-table.txt`).  A small generated
 kernel running XLA's loop per window would be the cheap exact form, if
@@ -789,14 +794,17 @@ the slow mode is slower than the closed form (1.98-2.04 ms in every
 process).  The battery above drew the fast mode in all 7 timed processes
 (two of its warm-up processes show the slow one, 2.24 ms); the final
 review's battery (`select/review2/perf/table-r2.txt`, `perf-r2.jsonl`, the
-same protocol) drew the slow mode in 4 of 7 and reads 1.42x [0.99-1.43].
-BEFORE shows a slow process in 2 of 28 (1.94 ms) and the closed form in
-none, so the mode belongs to this arm; unexplained.  Every other
-materializing cell reproduced within noise in the review's battery (w128
+same protocol) drew the slow mode in 4 of 7 (2 fast, and one at 1.92 ms
+in the rep where BEFORE read 1.94, the 0.99 of the range) and reads 1.42x
+[0.99-1.43].  BEFORE shows a slow process in 2 of 28 (1.94 and 1.96 ms)
+and the closed form in none, so the mode belongs to this arm; unexplained.  Every other
+materializing cell except the global 112x112 ones reproduced within noise in the review's battery (w128
 1.05x / 1.02x, 65-wide one piece 1.06x / 1.04x, slabs 1.11x / 1.085x,
-stem_max 1.04x / 1.035x, glob7 JVP 1.16x).  The global 112x112 cells are
-bimodal per process on every arm, BEFORE included: the review read 0.72x /
-0.74x where the battery above read 1.19x / 1.07x, so their medians over 7
+stem_max 1.04x / 1.035x, glob7 JVP 1.16x).  The global 112x112 cells swing
+per process: the gradient is bimodal on every arm, BEFORE included (about
+1.4-2.0 ms or 2.1-2.8 ms), and so is BEFORE's JVP (0.53-0.65 or 0.83-1.00
+ms; most of its slow processes fell in the review's battery): the review
+read 0.72x / 0.74x where the battery above read 1.19x / 1.07x, so their medians over 7
 reps are not reliable either way.
 
 What is left is the NaN replacement: the window copy is written by an
