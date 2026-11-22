@@ -43,11 +43,13 @@ bit the compiled fold, with one known exception: where a float max / min
 window holds both -0 and +0 the two may return different zeros (equal
 values; a strict xfail pins the bit difference, and the values must agree).
 
-Then: NaN and tie semantics of the selects against XLA:CPU, shapes past
-the old cap, peak memory of the formerly slabbed paths (each in a child
-process: growth must stay well under the window copy those paths used to
-build), and the cost walk's view of cumulative scans (a cumsum is one scan
-entry, whatever its length).
+Then: NaN and tie semantics of the selects against XLA:CPU (and, on the
+materializing select arms, against a numpy model of their own rule), shapes
+past the old cap, peak memory of the formerly slabbed paths and of the
+materializing selects (each in a child process: growth must stay well under
+the window copy those paths used to build, or a small multiple of the copy
+the selects do build), and the cost walk's view of cumulative scans (a
+cumsum is one scan entry, whatever its length).
 
 Runtime ~1 min on an M5 Max; peak RSS ~1 GB for the matrix and its child
 processes, ~4.8 GB for the past-the-cap group (one 0.4-0.8 GB batch, its
@@ -540,8 +542,9 @@ def test_past_the_old_cap(name, f, shape):
 # the same winner on ordered data, but a NaN may select differently.  Three
 # strict xfails below pin these differences (the separable VJP select, the
 # separable JVP fold, a JVP window whose data ends in a NaN followed by
-# padding).  The cotangent is all ones, so the max-pool VJP COUNTS how many
-# windows picked each input: an exact comparison.
+# padding); the materializing arms (further below) have their own.  The
+# cotangent is all ones, so the max-pool VJP COUNTS how many windows picked
+# each input: an exact comparison.
 
 def _nan_data(shape, seed, frac=0.1):
     r = np.random.default_rng(seed)
@@ -550,17 +553,20 @@ def _nan_data(shape, seed, frac=0.1):
     return x
 
 
-def _maxpool_vjp_counts(wd, st, pad):
+def _maxpool_vjp_counts(wd, st, pad, is_max=True):
+    init, op = (-jnp.inf, lax.max) if is_max else (jnp.inf, lax.min)
+
     def f(x):
         y, pull = jax.vjp(lambda v: lax.reduce_window(
-            v, -jnp.inf, lax.max, wd, st, pad), x)
+            v, init, op, wd, st, pad), x)
         return pull(jnp.ones_like(y))[0]
     return f
 
 
-def _maxpool_jvp(wd, st, pad):
+def _maxpool_jvp(wd, st, pad, is_max=True, bd=None, wdl=None):
+    init, op = (-jnp.inf, lax.max) if is_max else (jnp.inf, lax.min)
     return lambda x, t: jax.jvp(lambda v: lax.reduce_window(
-        v, -jnp.inf, lax.max, wd, st, pad), (x,), (t,))
+        v, init, op, wd, st, pad, bd, wdl), (x,), (t,))
 
 
 def _exact(f, args):
@@ -646,69 +652,318 @@ def test_maxpool_jvp_nan_then_padding_differs():
 
 
 # The MATERIALIZING arms of both selects (a window dimension past
-# METALJAX_WINDOW_FOLD_MAX, or every fold off) run XLA's loop in closed form
-# (ops_reduce.cc `select_arg`): the first maximum after the window's last
-# NaN.  Through 2026-11 they were a plain argmax, exact on ordered data but
-# not with a NaN inside a window -- on the v0.32.0 build too (the exactness
-# tests above forced onto them: 894 and 1005 of 7680 VJP counts wrong, the
-# JVP case wrong as well; a 65-wide window under the default knobs).  The
-# separable folds' strict xfails above are not about these arms.
+# METALJAX_WINDOW_FOLD_MAX, or every fold off) are MLX's argmax / argmin over
+# the window copy, every NaN read as the select's losing extreme
+# (ops_reduce.cc `select_keys` / `select_arg`): the first maximum, and a NaN
+# never wins -- the v0.32.0 build's rule.  select_and_gather_add's arm also
+# reads holes as `select_loser` and lets the inits keep the selection where
+# GE / LE holds against the winner's raw key, as its fold does (an all -inf
+# window of a max pool returns the inits' pair, as on XLA:CPU; the v0.32.0
+# build returned the window's first element).  On ordered data both arms are
+# XLA:CPU's selection.  With a NaN inside a window XLA's loop differs (a NaN
+# takes the selection, the element after it takes it back): the exactness
+# tests above forced onto these arms fail, on the v0.32.0 build too (894 and
+# 1005 of 7680 VJP counts, the JVP case as well), and so does a 65-wide
+# window under the default knobs.  NaN-in-window exactness of the selects is
+# deferred past 0.12.0 (the separable folds' strict xfails above are the
+# same deferral); a closed form of XLA's loop was tried on these arms and
+# withdrawn for its cost (notes/pooling-size-cap-2026-11.md, last section).
 
-_CHILD_SELECTS = r'''
+_NAN_DEFERRED = ("NaN-in-window select exactness is deferred past 0.12.0; "
+                 "the materializing arm keeps 'a NaN never wins'")
+
+_CHILD_SELECT = r'''
 import sys
 sys.path.insert(0, ".")
 import test_pooling as T
-bad = 0
-for name, run in [("vjp_nan_SAME", lambda: T.test_maxpool_vjp_nan_is_xla_exact("SAME")),
-                  ("vjp_nan_VALID", lambda: T.test_maxpool_vjp_nan_is_xla_exact("VALID")),
-                  ("vjp_ties", T.test_maxpool_vjp_ties_are_xla_exact),
-                  ("jvp_ties", lambda: T.test_maxpool_jvp_is_xla_exact("ties")),
-                  ("jvp_nan", lambda: T.test_maxpool_jvp_is_xla_exact("nan"))]:
-    try:
-        run()
-    except Exception as e:
-        bad += 1
-        print("MISMATCH", name, f"{type(e).__name__}: {str(e)[:300]}", flush=True)
-print("BAD", bad)
+run = {"vjp_nan_SAME": lambda: T.test_maxpool_vjp_nan_is_xla_exact("SAME"),
+       "vjp_nan_VALID": lambda: T.test_maxpool_vjp_nan_is_xla_exact("VALID"),
+       "vjp_ties": T.test_maxpool_vjp_ties_are_xla_exact,
+       "jvp_ties": lambda: T.test_maxpool_jvp_is_xla_exact("ties"),
+       "jvp_nan": lambda: T.test_maxpool_jvp_is_xla_exact("nan"),
+       "ordered": T._ordered_selects}[sys.argv[1]]
+try:
+    run()
+    print("RESULT OK")
+except AssertionError as e:
+    print("RESULT DIFFER", str(e)[:300])
 '''
 
 
-def test_selects_on_the_materializing_arm_are_xla_exact():
+def _forced_select(name):
+    """One select test in a child with every fold off (the materializing
+    arms).  A value difference is an AssertionError; anything else (a crash,
+    a decline) is a RuntimeError, so a strict xfail cannot absorb it."""
     env = dict(os.environ, METALJAX_WINDOW_FOLD_MAX="0")
-    r = subprocess.run([sys.executable, "-c", _CHILD_SELECTS], env=env,
+    r = subprocess.run([sys.executable, "-c", _CHILD_SELECT, name], env=env,
                        capture_output=True, text=True, timeout=600,
                        cwd=os.path.dirname(os.path.abspath(__file__)))
-    assert r.returncode == 0, (r.stdout[-3000:], r.stderr[-3000:])
-    assert r.stdout.strip().endswith("BAD 0"), r.stdout[-6000:]
+    last = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else ""
+    if r.returncode != 0 or not last.startswith("RESULT"):
+        raise RuntimeError((r.stdout[-3000:], r.stderr[-3000:]))
+    assert last == "RESULT OK", last
+
+
+def _ordered_selects():
+    # Ordered data beyond the ties above: whole windows of -inf (the gather's
+    # inits keep the selection), signed zeros, a min pool, explicit padding,
+    # base and window dilation (the JVP; jax has no max-pool VJP with
+    # dilation).
+    # Odd spatial sizes.  On some shapes with one-sided SAME padding (e.g.
+    # 3x3/2 over (2, 15, 16, 4)) XLA:CPU's JVP does not return the first of
+    # tied maxima, and every arm differs from it alike, the folds included
+    # (found while testing these arms; not investigated).
+    r = np.random.default_rng(35)
+    shape = (2, 11, 13, 3)
+    x = r.integers(0, 3, shape).astype(np.float32)
+    x[r.random(shape) < 0.3] = -np.inf
+    x[:, :4, :4] = -np.inf
+    z = r.choice(np.array([-0.0, 0.0, -1.0], np.float32), shape)
+    t = r.standard_normal(shape).astype(np.float32)
+    pad = ((0, 0), (1, 2), (2, 0), (0, 0))
+    for v in (x, z):
+        _exact(_maxpool_vjp_counts(*_W33, "SAME"), (v,))
+        _exact(_maxpool_vjp_counts((1, 3, 3, 1), (1, 1, 1, 1), pad), (v,))
+        _exact(_maxpool_jvp(*_W33, "SAME"), (v, t))
+        _exact(_maxpool_jvp((1, 3, 3, 1), (1, 1, 1, 1), pad), (v, t))
+    s1 = (1, 1, 1, 1)
+    _exact(_maxpool_jvp((1, 3, 3, 1), s1, ((0, 0), (1, 1), (1, 1), (0, 0)),
+                        bd=(1, 2, 2, 1)), (x, t))
+    _exact(_maxpool_jvp((1, 3, 3, 1), s1, "SAME", wdl=(1, 2, 2, 1)), (x, t))
+    m = -x                   # a min pool on the mirrored data: +inf windows
+    _exact(_maxpool_vjp_counts(*_W33, "SAME", is_max=False), (m,))
+    _exact(_maxpool_jvp(*_W33, "SAME", is_max=False), (m, t))
+
+
+@pytest.mark.parametrize("name", ["vjp_ties", "jvp_ties", "ordered"])
+def test_materializing_selects_on_ordered_data_are_xla_exact(name):
+    _forced_select(name)
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_NAN_DEFERRED)
+@pytest.mark.parametrize("name", ["vjp_nan_SAME", "vjp_nan_VALID", "jvp_nan"])
+def test_materializing_selects_nan_in_window(name):
+    _forced_select(name)
 
 
 _W65 = ((1, 65, 1), (1, 7, 1))
 
 
+def _w65_ordered(seed):
+    # Ties, -inf and a whole -inf stretch longer than a window.
+    r = np.random.default_rng(seed)
+    x = (r.integers(0, 4, (3, 400, 4)) / 2).astype(np.float32)
+    x[r.random(x.shape) < 0.2] = -np.inf
+    x[0, :70] = -np.inf
+    return x
+
+
 @pytest.mark.parametrize("pad", ["SAME", "VALID"])
-def test_wide_window_maxpool_vjp_nan_is_xla_exact(pad):
+def test_wide_window_maxpool_vjp_is_xla_exact(pad):
     # A 65-wide window does not fold: the materializing select, default knobs.
+    _exact(_maxpool_vjp_counts(*_W65, pad), (_w65_ordered(32),))
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_NAN_DEFERRED)
+@pytest.mark.parametrize("pad", ["SAME", "VALID"])
+def test_wide_window_maxpool_vjp_nan(pad):
     x = _nan_data((3, 400, 4), 31)
     x[0, :70] = -np.inf
     _exact(_maxpool_vjp_counts(*_W65, pad), (x,))
-    x = (np.random.default_rng(32).integers(0, 3, (3, 400, 4))).astype(
-        np.float32)
-    _exact(_maxpool_vjp_counts(*_W65, pad), (x,))
 
 
-@pytest.mark.parametrize("data", ["ties", "nan"])
-def test_wide_window_maxpool_jvp_is_xla_exact(data):
-    # VALID: without holes (the gather's hole difference is the strict xfail
-    # above, and the materializing arm reads holes the fold's way).
+@pytest.mark.parametrize("pad", ["SAME", "VALID"])
+def test_wide_window_maxpool_jvp_is_xla_exact(pad):
+    r = np.random.default_rng(33)
+    t = r.standard_normal((3, 400, 4)).astype(np.float32)
+    _exact(_maxpool_jvp(*_W65, pad), (_w65_ordered(36), t))
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_NAN_DEFERRED)
+def test_wide_window_maxpool_jvp_nan():
     r = np.random.default_rng(33)
     shape = (3, 400, 4)
-    if data == "ties":
-        x = (r.integers(0, 4, shape) / 2).astype(np.float32)
-        x[0, :70] = -np.inf
-    else:
-        x = _nan_data(shape, 34)
+    x = _nan_data(shape, 34)
     t = r.standard_normal(shape).astype(np.float32)
     _exact(_maxpool_jvp(*_W65, "VALID"), (x, t))
+
+
+# What the scatter arm DOES on NaN data, pinned against a numpy model of its
+# rule: every window's first maximum with NaN read as the losing extreme (a
+# window holding nothing above it -- NaN and -inf only -- picks its first
+# element, padding included, whose count is then dropped).  That is the
+# v0.32.0 build's argmax, bit for bit.  A 65-wide window under the default
+# knobs, and a 3x3 one forced onto the arm (and in slabs).
+
+def _first_max_counts(x, wd, st, pad, is_max):
+    """Max- (min-) pool VJP counts of a rank-3 (N, L, C) operand over a 1-D
+    window, the select being numpy's first arg-max of the NaN-mapped
+    window."""
+    lose = -np.inf if is_max else np.inf
+    n, length, c = x.shape
+    lo, hi = lax.padtype_to_pads((length,), (wd,), (st,), pad)[0] \
+        if isinstance(pad, str) else pad
+    xp = np.full((n, lo + length + hi, c), lose, np.float32)
+    xp[:, lo:lo + length] = np.where(np.isnan(x), lose, x)
+    counts = np.zeros_like(xp)
+    for o in range((xp.shape[1] - wd) // st + 1):
+        w = xp[:, o * st:o * st + wd]
+        k = np.argmax(w, axis=1) if is_max else np.argmin(w, axis=1)
+        np.add.at(counts, (np.arange(n)[:, None], o * st + k,
+                           np.arange(c)[None, :]), 1)
+    return counts[:, lo:lo + length]
+
+
+def _scatter_nan_data(seed, shape):
+    x = _nan_data(shape, seed, 0.2)
+    x[0, :80] = np.nan                         # NaN-only windows
+    x[1, :90] = np.where(np.arange(90)[:, None] % 3 == 0, -np.inf, np.nan)
+    return x
+
+
+_CHILD_SCATTER = r'''
+import sys, json
+sys.path.insert(0, ".")
+import numpy as np
+import test_pooling as T
+from helpers import metal_device
+bad = []
+for wd, st, pad in [(3, 2, "SAME"), (3, 1, "VALID"), (5, 2, (2, 1))]:
+    for is_max in (True, False):
+        bad += T._scatter_vs_model(wd, st, pad, is_max, 41 + wd, (3, 120, 4))
+print("RESULT", json.dumps(bad))
+'''
+
+
+def _scatter_vs_model(wd, st, pad, is_max, seed, shape):
+    x = _scatter_nan_data(seed, shape)
+    if not is_max:
+        x = -x               # NaN stays, -inf becomes the min's losing +inf
+    pads = pad if isinstance(pad, str) else ((0, 0), pad, (0, 0))
+    got = _run(_maxpool_vjp_counts((1, wd, 1), (1, st, 1), pads, is_max),
+               (x,), metal_device())[0]
+    want = _first_max_counts(x, wd, st, pad, is_max)
+    if np.array_equal(got, want):
+        return []
+    return [f"{wd}/{st}/{pad}/{'max' if is_max else 'min'}: "
+            f"{int((got != want).sum())} of {got.size} counts differ"]
+
+
+@pytest.mark.parametrize("is_max", [True, False], ids=["max", "min"])
+@pytest.mark.parametrize("pad", ["SAME", "VALID"])
+def test_wide_window_scatter_on_nan_data_is_the_first_max(pad, is_max):
+    bad = _scatter_vs_model(65, 7, pad, is_max, 37, (3, 400, 4))
+    assert not bad, bad
+
+
+@pytest.mark.parametrize("env", [{}, _SLABS], ids=["one-piece", "slabs"])
+def test_forced_scatter_on_nan_data_is_the_first_max(env):
+    r = subprocess.run([sys.executable, "-c", _CHILD_SCATTER],
+                       env=dict(os.environ, METALJAX_WINDOW_FOLD_MAX="0", **env),
+                       capture_output=True, text=True, timeout=600,
+                       cwd=os.path.dirname(os.path.abspath(__file__)))
+    assert r.returncode == 0, (r.stdout[-3000:], r.stderr[-3000:])
+    last = r.stdout.strip().splitlines()[-1]
+    assert last == "RESULT []", last
+
+
+# What the GATHER arm (the JVP) does on NaN data, pinned the same way: the
+# pick is the scatter arm's (the first maximum, a NaN never winning, holes
+# read as the losing extreme), then the inits' pair (tangent 0) takes over
+# wherever the PICKED element's raw key is the losing extreme itself (GE / LE
+# holds): an all -inf window, or a NaN / -inf-only window whose first
+# position is a -inf or a hole.  A picked NaN keeps the selection (GE / LE
+# against a NaN is false), as on the v0.32.0 build -- and as on XLA:CPU
+# where the NaN is the window's only data element and sits in its first
+# position, padding after it (the review's repro: [1, 2, NaN], window 65,
+# padding (0, 64) -- the third window), which is checked against XLA:CPU
+# directly.  Behind LEADING padding the pick is a hole and the inits' pair
+# wins, as on the v0.32.0 build; XLA:CPU skips holes and takes the NaN.
+
+def _first_max_tangents(x, t, wd, st, pad, is_max):
+    """The gather arm's tangents of a rank-3 (N, L, C) operand over a 1-D
+    window, and the mask of windows whose only data element is a NaN in the
+    window's first position (holes after it)."""
+    lose = -np.inf if is_max else np.inf
+    n, length, c = x.shape
+    lo, hi = lax.padtype_to_pads((length,), (wd,), (st,), pad)[0] \
+        if isinstance(pad, str) else pad
+    xp = np.full((n, lo + length + hi, c), lose, np.float32)
+    xp[:, lo:lo + length] = x
+    tp = np.zeros_like(xp)
+    tp[:, lo:lo + length] = t
+    data = np.zeros(xp.shape[1], bool)
+    data[lo:lo + length] = True
+    outs, lone = [], []
+    for o in range((xp.shape[1] - wd) // st + 1):
+        w = xp[:, o * st:o * st + wd]
+        m = np.where(np.isnan(w), lose, w)
+        k = (np.argmax(m, axis=1) if is_max else np.argmin(m, axis=1))[:, None]
+        raw = np.take_along_axis(w, k, 1)[:, 0]
+        got = np.take_along_axis(tp[:, o * st:o * st + wd], k, 1)[:, 0]
+        outs.append(np.where(raw == lose, np.float32(0), got))
+        d = data[o * st:o * st + wd]
+        lone.append(d[0] & (d.sum() == 1) & np.isnan(w[:, 0]))
+    return np.stack(outs, 1), np.stack(lone, 1)
+
+
+def _gather_vs_model(wd, st, pad, is_max, seed, shape):
+    x = _scatter_nan_data(seed, shape)
+    x[2, 0] = x[2, -1] = np.nan     # one-element NaN windows (padding after)
+    x[2, 1] = -np.inf
+    if not is_max:
+        x = -x
+    t = np.random.default_rng(seed + 1).standard_normal(shape).astype(
+        np.float32)
+    pads = pad if isinstance(pad, str) else ((0, 0), pad, (0, 0))
+    f = _maxpool_jvp((1, wd, 1), (1, st, 1), pads, is_max)
+    got = _run(f, (x, t), metal_device())[1]
+    cpu = _run(f, (x, t), jax.devices("cpu")[0])[1]
+    want, lone = _first_max_tangents(x, t, wd, st, pad, is_max)
+    tag = f"{wd}/{st}/{pad}/{'max' if is_max else 'min'}"
+    bad = []
+    if not np.array_equal(got, want):
+        bad.append(f"{tag}: {int((got != want).sum())} of {got.size} "
+                   f"tangents differ from the model")
+    if isinstance(pad, tuple):
+        if not lone.any():
+            bad.append(f"{tag}: no one-element NaN window")
+        elif not np.array_equal(got[lone], cpu[lone]):
+            bad.append(f"{tag}: {int((got[lone] != cpu[lone]).sum())} of "
+                       f"{int(lone.sum())} one-element NaN windows differ "
+                       f"from XLA:CPU")
+    return bad
+
+
+_CHILD_GATHER = r'''
+import sys, json
+sys.path.insert(0, ".")
+import test_pooling as T
+bad = []
+for wd, st, pad in [(3, 2, "SAME"), (3, 1, (2, 2)), (5, 7, (0, 4))]:
+    for is_max in (True, False):
+        bad += T._gather_vs_model(wd, st, pad, is_max, 51 + wd, (3, 120, 4))
+print("RESULT", json.dumps(bad))
+'''
+
+
+@pytest.mark.parametrize("is_max", [True, False], ids=["max", "min"])
+@pytest.mark.parametrize("pad", ["SAME", (63, 64), (0, 64)],
+                         ids=["SAME", "pad63-64", "pad0-64"])
+def test_wide_window_gather_on_nan_data_is_the_first_max(pad, is_max):
+    bad = _gather_vs_model(65, 7, pad, is_max, 47, (3, 400, 4))
+    assert not bad, bad
+
+
+@pytest.mark.parametrize("env", [{}, _SLABS], ids=["one-piece", "slabs"])
+def test_forced_gather_on_nan_data_is_the_first_max(env):
+    r = subprocess.run([sys.executable, "-c", _CHILD_GATHER],
+                       env=dict(os.environ, METALJAX_WINDOW_FOLD_MAX="0", **env),
+                       capture_output=True, text=True, timeout=600,
+                       cwd=os.path.dirname(os.path.abspath(__file__)))
+    assert r.returncode == 0, (r.stdout[-3000:], r.stderr[-3000:])
+    last = r.stdout.strip().splitlines()[-1]
+    assert last == "RESULT []", last
 
 
 # ---------------------------------------------------------------------------
@@ -751,6 +1006,16 @@ elif case == "logaddexp-slabs": # a generic body, slabbed (forced small)
     f = lambda x: lax.reduce_window(x, -jnp.inf, jnp.logaddexp,
                                     (1, 3, 3, 1), (1, 1, 1, 1), "SAME")
     out = shape
+elif case.startswith("select-"):  # a 65-wide max pool: the materializing
+    w65 = lambda x: lax.reduce_window(x, -jnp.inf, lax.max, (1, 65, 1),
+                                      (1, 1, 1), "VALID")
+    shape, out = (4, 4096, 64), (4, 4032, 64)
+    if case == "select-grad":     # select_and_scatter
+        nin, wflat = 1, 65
+        f = jax.grad(lambda x: jnp.sum(w65(x) ** 2))
+    else:                         # select_and_gather_add (keys and tangents)
+        nin, wflat = 2, 65
+        f = lambda x, t: jax.jvp(w65, (x,), (t,))[1]
 g = jax.jit(f)
 r = np.random.default_rng(0)
 small = [r.standard_normal((2,) + shape[1:], dtype=np.float32)
@@ -785,6 +1050,27 @@ def test_peak_memory_stays_below_the_window_copy(case, env, limit):
     assert m["growth"] < limit * m["copy"], (
         f"grew {m['growth'] / 2**20:.0f} MB, the window copy is "
         f"{m['copy'] / 2**20:.0f} MB (limit {limit})")
+
+
+# The materializing selects (a window dimension past 64, one piece) hold the
+# window copy and little else: an argmax over the NaN-mapped copy.  Measured
+# growth over the copy (3 runs each, ~/.cache/metaljax-bench/logs/jax0120/
+# select/logs/mem-*.log): 1.14x for the gradient, 1.02x for the JVP, as on
+# the v0.32.0 build (1.14x / 1.02x); the closed form of XLA's loop tried on
+# these arms (2026-11-21) held 3.67x / 2.42x.
+@pytest.mark.parametrize("case,limit", [("select-grad", 1.5),
+                                        ("select-jvp", 1.5)],
+                         ids=["select-grad", "select-jvp"])
+def test_peak_memory_of_the_materializing_select(case, limit, monkeypatch):
+    # The default window knobs: the forward max pool folds.  With every fold
+    # off (METALJAX_WINDOW_FOLD_MAX=0) it materializes a window copy of its
+    # own as well, and the gradient grows 2.05x the copy here against 1.05x
+    # on the v0.32.0 build (3.58x on the closed form; mem-fold0-*.log): the
+    # NaN-mapped copy is not the forward's plain copy, which the old argmax
+    # apparently shared.
+    for k in [k for k in os.environ if k.startswith("METALJAX_WINDOW_")]:
+        monkeypatch.delenv(k)
+    test_peak_memory_stays_below_the_window_copy(case, {}, limit)
 
 
 # ---------------------------------------------------------------------------

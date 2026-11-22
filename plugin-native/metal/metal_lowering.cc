@@ -8357,10 +8357,10 @@ absl::Status Lowering::LowerConstant(mlir::Operation* op) {
 //     finite value on a float grid without infinities, the type's minimum
 //     (maximum) on integers -- and index 0; the reduced axis is non-empty
 //     (an empty one returns the inits, which the generic reduce does);
-//   * nothing reads the VALUE result.  `kArgReduce`'s value is the max (min)
-//     with NaNs canonicalized, where XLA's fold keeps the LATER of two tied
-//     zeros (`select(gt(op, acc), op, acc)` takes acc on a tie) and the first
-//     NaN's sign and payload.  jax drops the value (`_compute_argminmax`
+//   * nothing reads the VALUE result.  `kArgReduce`'s value is MLX's max
+//     (min) of the row, not XLA's fold value, which keeps the LATER of two
+//     tied zeros (`select(gt(op, acc), op, acc)` takes acc on a tie) and the
+//     first NaN's sign and payload.  jax drops the value (`_compute_argminmax`
 //     returns `res[1]`), pinning it at most with a `sdy.sharding_constraint`
 //     under an explicit mesh.
 //

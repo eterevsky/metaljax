@@ -557,7 +557,9 @@ everywhere it applies) and `logs/selcost-table.txt`
   (standing decision); pinned by `test_eager_one_piece_signed_zeros`.
 * The max-pool select's NaN cases (design item 3): the separable selects and
   the JVP's NaN-followed-by-holes window -- closer to XLA:CPU than BEFORE,
-  not exact; three strict xfails.
+  not exact; three strict xfails.  The materializing select arms (a window
+  dimension past 64, or the folds off) keep "a NaN never wins" (last
+  section); six more strict xfails.
 * f8 / f4 window sums (up to 64 elements: the sequential fold, identical
   to BEFORE's results in review 3's `sem4.py`) and 16-bit sums of 31x31
   windows (separable, so not BEFORE's bits) differ from XLA:CPU's rounding
@@ -638,7 +640,7 @@ output dimension): a single huge window per output (e.g. a 1-D window over
 pooling select reaches the materializing arm at all past a window
 dimension of 64 for the selects, never for the monoids.
 
-## On the v0.32.4 MLX: the materializing selects made XLA-exact (2026-11-21)
+## On the v0.32.4 MLX: the materializing selects keep "a NaN never wins" (2026-11-22)
 
 Found while porting this change onto the rebased MLX (the port stage on main
 2213e9a; logs `~/.cache/metaljax-bench/logs/jax0120/revendor/`).  The folds
@@ -650,54 +652,164 @@ casts changed in those kernels; `test_eager_one_piece_is_the_fold_bitwise`
 and the strict xfails hold as they were).
 
 The MATERIALIZING arms of the two selects (fold 0: a select with a window
-dimension past 64, or every fold turned off) were an argmax / argmin over
-the window copy.  Through MLX v0.32.2 a NaN never won those; v0.32.3 (#4291)
-made the first NaN win, and the port mapped NaN to the losing extreme to keep
-the old rule.  Neither rule is XLA's loop: XLA selects the first element and
-replaces the selection wherever GE (LE) does not hold, so a NaN takes the
-selection and the element after it takes it back.  Forced onto these arms
-(`METALJAX_WINDOW_FOLD_MAX=0`), this file's NaN-exactness tests FAILED on
-BEFORE (merge16, the v0.32.0 build) and on the first rebased arm alike: the
-3x3/2 VJP counts 1005 / 894 of 7680 wrong (SAME / VALID), the 3x3/2 VALID
-JVP 598 of 1792 tangents.  A 65-wide window reaches these arms under the
-default knobs: BEFORE 500 / 460 of 4800 VJP counts wrong (SAME / VALID),
-489 of 576 JVP tangents on NaN data, and on ordered data 4 of 576 where a
-window is all -inf (the
-init pair comes first in XLA's loop and keeps the selection on a tie; the
-argmax returned the window's first element instead).
+dimension past 64, or every fold turned off) are an argmax / argmin over the
+window copy.  Through MLX v0.32.2 a NaN never won those; v0.32.3 (#4291)
+made the first NaN win.  The arms keep the old rule (`ops_reduce.cc`
+`select_keys`, `select_arg`): the window copy is written with every NaN
+replaced by the select's losing extreme (-inf for a maximum, +inf for a
+minimum) -- the replacement is the copy itself, read from the strided view
+-- and the plain argmax runs on it.  So:
 
-Now (`ops_reduce.cc` `select_arg`): the winner is the first maximum of the
-elements after the window's last NaN, or that NaN when it ends the window --
-XLA's loop in closed form; select_and_gather_add's arm also pads its keys
-with `select_loser` (as the fold does) and lets the inits keep the selection
-where GE / LE holds and the window holds no NaN.  New tests
-(`test_selects_on_the_materializing_arm_are_xla_exact`,
-`test_wide_window_maxpool_{vjp_nan,jvp}_is_xla_exact`): all fail on BEFORE,
-pass on R7.  Under `METALJAX_WINDOW_FOLD_MAX=0` the two "separable differs"
-strict xfails XPASS (there is no separable fold then; the tests are written
-for the default knobs, where they still xfail).  The JVP's
-NaN-followed-by-holes difference stays: the materializing arm reads holes
-the fold's way.  Cost, on these arms only (a window dimension past 64, or the
-folds forced off): per window element an isnan, two selects, a compare, an
-equality and an and, plus two reductions (the last NaN's position, the best
-after it) ahead of the argmax.  Measured with the arms forced
-(`METALJAX_WINDOW_FOLD_MAX=0`), 5 paired reps, medians of R7 / BEFORE ms
-and of the per-rep ratios: stem_max (3x3/2, 32x112x112x64) grad 102.97 /
-98.59, 1.04x, jvp 1.04x; glob7_max (7x7 over 64x7x7x2048) grad 2.06 / 1.65,
-1.24x, jvp 1.79 / 1.26, 1.43x (`revendor/perf/materializing.jsonl`).  The folds, which every jax
-pooling select up to a 64-wide window takes, are untouched.  Under the
-DEFAULT knobs the arms run for every select with a window dimension past
-64, and there the cost is larger (review 1 of the rebase,
-`revendor/review1-regression/perf/wide.jsonl`, `wide-table.txt`; 5 paired
-reps, min ratio with the median ratio in brackets): a global 112x112 max
-pool as a `reduce_window` over 8x112x112x64, JVP 1.99x (1.95x; 0.48 ->
-0.96 ms), gradient 1.26x (1.28x), with NaNs in the data 1.28x; a 1-D window
-128 stride 64 over 32x4096x128, JVP 1.67x (1.73x; 3.50 -> 5.87 ms),
-gradient 1.35x (1.32x).  Letting the fold take those windows
-(`METALJAX_WINDOW_FOLD_MAX=256`) makes both arms equal (w128 JVP 2.33 /
-2.35 ms), so the difference is the arm's closed form: three reductions and
-the gather arm's any-NaN over the materialized windows where BEFORE ran one
-argmax.  A small generated kernel running XLA's sequential loop per window
-(one thread per window, the way msl.cc's `mj_seqfold_` runs a sequential
-sum) would be the cheaper exact form; it is a follow-up, not part of the
-rebase.
+* select_and_scatter (the max-pool gradient) is the v0.32.0 build's, bit for
+  bit, NaN data included: the probe below, 64 VJP cases on each of three knob
+  sets (default; `METALJAX_WINDOW_FOLD_MAX=0`; the same in 64-byte slabs),
+  0 cells differ from BEFORE.  A window holding nothing above the losing
+  extreme (only NaN and -inf for a maximum) selects its first element.
+  Pinned against a numpy model of the rule
+  (`test_wide_window_scatter_on_nan_data_is_the_first_max`,
+  `test_forced_scatter_on_nan_data_is_the_first_max`; both fail on the
+  closed form below).
+* select_and_gather_add (the max-pool JVP) picks the same element and keeps
+  the port's two ORDERED-data fixes: holes hold `select_loser` (as in the
+  fold) and the inits compete, keeping the selection where GE / LE holds
+  against the winner's RAW key (they come first in XLA's loop): an all -inf
+  window of a max pool returns the inits' pair, as on XLA:CPU, where BEFORE
+  returned the window's first element (my probe, folds off: 852 of 51972
+  ordered-data tangents differ from BEFORE, each one where BEFORE differed
+  from XLA:CPU and the arm equals it; `..._ordered_data_are_xla_exact
+  [ordered]` and `test_wide_window_maxpool_jvp_is_xla_exact` fail on
+  BEFORE).  A picked NaN keeps the selection (GE / LE against a NaN is
+  false): BEFORE's pair, and XLA:CPU's where that NaN is the window's only
+  data element in its first position, padding after it.  The raw key costs
+  one output-sized read: the pick can be a NaN only when the NaN-mapped
+  winner is the losing extreme, every mapped key then ties and the argmax
+  returns position 0, so the raw key is the window's first position
+  (`window_first`).  On NaN data the arm differs from BEFORE only on windows
+  holding nothing but NaN, -inf and holes whose first position is a real
+  -inf: the inits' pair here, that -inf's pair on BEFORE, and on XLA:CPU the
+  window's LAST data element's (the NaN takes the selection and every element
+  after it takes it back) -- so BEFORE equals XLA:CPU there wherever the
+  first and last data elements carry the same tangent, and the arm does not:
+  a REGRESSION from BEFORE under a constant tangent (`jvp` with
+  `ones_like(x)`), on every window of this class.  The two-element case:
+  x = [-inf, NaN], window 2 with the folds off (or a 65-wide window under
+  the default knobs holding a real -inf and then NaN), tangent all ones:
+  the arm returns 0; BEFORE, the closed form, XLA:CPU and this build's own
+  fold return 1 (`select/review2/logs/ones.log`).  It stays inside the NaN
+  deferral: telling such a window from an all -inf one takes a pass over
+  the window (the any-NaN the closed form paid for).  Measured, every
+  NaN-data tangent that differs from BEFORE, split (fixed: BEFORE differed
+  from XLA:CPU and the arm equals it / both differ / regressed): my probe,
+  folds off, 287 of 17324 (17 / 270 / 0); the review's probe
+  (`select/review1/tools/rprobe.py`), folds off 940 of 50280 (871 / 69 / 0,
+  the same in slabs), 65-130-wide windows under the DEFAULT knobs 111 of
+  51840 (0 / 111 / 0); `select/logs/cmp3-s3.txt`, `rvana-s3.txt`.  The
+  final review's probe (`select/review2/tools/sprobe.py`, random tangents,
+  f32 / f16 / bf16; `review2/logs/classify.txt`): 183 / 3,253 / 3 on small
+  windows forced onto the arm, 36 / 1,554 / 1 on 65-130-wide ones under the
+  default knobs -- the 4 regressed cells are bf16 tangents that rounding
+  made equal between the first and last data elements.  Pinned
+  by `test_wide_window_gather_on_nan_data_is_the_first_max` and
+  `test_forced_gather_on_nan_data_is_the_first_max` (a numpy model of the
+  rule, plus XLA:CPU on the one-element NaN windows), which fail on BEFORE
+  (the -inf windows), on the closed form, and on the round-1 form of this
+  arm, which compared the inits against the NaN-MAPPED key and so handed a
+  picked NaN to the inits -- a regression from BEFORE that a review caught
+  (`[1, 2, NaN]`, window 65, padding (0, 64): BEFORE and XLA:CPU give the
+  third window the NaN's tangent, that form 0; `select/review1/`).
+* On data without NaN both arms equal the default-knob folds cell for cell
+  (forced and slabbed, every probe case: ties, -inf, signed zeros, SAME /
+  VALID / explicit padding, base and window dilation, max and min; the 65-
+  and 66-wide windows against `METALJAX_WINDOW_FOLD_MAX=256`'s folds), and
+  so XLA:CPU wherever the folds do.  Where they do not: on some padded
+  shapes XLA:CPU's JVP does not return the first of tied maxima
+  (3x3/2 SAME over 2x15x16x4: 37-66 of 512 tangents per data kind; a 66x2
+  window with explicit padding: 144-203 of 580), on every arm and BEFORE
+  alike -- found here, not investigated beyond one lead: on a 65x2 window
+  XLA:CPU returns the first tie in column-major window order (the size-2
+  axis outer) where the plugin and its folds go row-major (the final
+  review, `select/review2/tools/tiecells.py`: 2,888 tangents, the same on
+  every arm).
+
+NaN-in-window exactness of the selects is DEFERRED past 0.12.0, as for the
+folds (which are not XLA-exact past 9 window elements either): on a window
+holding a NaN, XLA's loop lets the NaN take the selection and the element
+after it take it back.  Six strict xfails pin the arms' difference
+(`test_materializing_selects_nan_in_window[vjp_nan_SAME|vjp_nan_VALID|
+jvp_nan]`, folds off; `test_wide_window_maxpool_vjp_nan[SAME|VALID]`,
+`test_wide_window_maxpool_jvp_nan`, default knobs), each raising only the
+comparison's AssertionError.
+
+The probe: `select/tools/probe_sel.py` (152 cases, every output of Metal and
+XLA:CPU saved bit for bit), `cmp_sel.py`, `ana1.py`; results
+`select/logs/probe-summary-s1.txt`, `ana1-s1.txt`, `ana-fold256.txt`
+(under `~/.cache/metaljax-bench/logs/jax0120/`), run on arm s1; arm s2
+reproduces every output bit for bit (`probe-s2-vs-s1.txt`), and the final
+arm s3 differs from s2 only in the gather arm's NaN-data tangents with the
+folds off (14 of 240 outputs per forced knob set, none under the default
+knobs; `probe-s3-vs-s2.txt`), compared three ways in `cmp3-s3.txt`.
+
+Tried and withdrawn: for one port round (arm R7, 2026-11-21) `select_arg`
+computed XLA's loop in closed form (the first maximum after the window's
+last NaN, plus the gather arm's any-NaN), exact on NaN data but costly on
+these arms under the default knobs -- JVP up to 2x, gradient up to 1.53x,
+peak footprint 2.4-3.2x on the one-piece path
+(`revendor/review1-regression/perf/wide-table.txt`,
+`revendor/review2-regression/perf/selmem-table.txt`).  A small generated
+kernel running XLA's loop per window would be the cheap exact form, if
+NaN-in-window exactness is ever wanted.
+
+Cost now, against BEFORE (merge16, the v0.32.0 build) and against the closed
+form (merge17), 7 paired reps, each arm warmed by its own discarded process,
+order randomized, medians of the per-rep ratios to BEFORE
+(`select/perf/perf-s3.jsonl`, `table-s3.txt`; arm
+`frozen-j012-select-s3-2efd079f`):
+
+| cell | now | closed form |
+|---|---:|---:|
+| global 112x112 max pool over 8x112x112x64: JVP / gradient | 1.19x / 1.07x | 1.64x / 1.28x |
+| 1-D window 128 stride 64 over 32x4096x128: JVP / gradient | 1.05x / 1.025x | 1.65x / 1.35x |
+| 65-wide stride 1 over 8x4096x64, one piece: JVP / gradient | 1.06x / 1.04x | 1.47x / 1.43x |
+| the same in slabs: JVP / gradient | 1.11x / 1.08x | 1.55x / 1.52x |
+| folds off (`METALJAX_WINDOW_FOLD_MAX=0`): stem_max JVP / gradient | 1.04x / 1.03x | 1.055x / 1.04x |
+| folds off: glob7_max JVP / gradient | 1.15x / 1.17x, or 1.42x in a slow mode (below) | 1.45x / 1.27x |
+| folds (control): stem_max gradient, cnn_step | 1.004x / 0.997x | 1.004x / 0.997x |
+
+Peak footprint growth (the 65-wide cells): one piece 592 / 1048 MB for the
+gradient / JVP against BEFORE's 592 / 1040 (closed form 1888 / 2474), in
+slabs 175-191 (bimodal over the reps, as on s2) / 22 against 223 / 54.
+The gather arm's raw-key read (`window_first`, output-sized) came with s3;
+s2's own battery put the JVP cells between 0.003 above and 0.03 below
+s3's (gmax112 1.16x, slabs 1.09x, glob7 1.16x; `table-s2.txt`), not paired
+against s3, so that difference is not resolved from noise.
+
+The glob7_max gradient with the folds off is BIMODAL per process on this
+arm: about 1.82 ms or about 2.23 ms, 1.17x or 1.42x of BEFORE's 1.56 -- and
+the slow mode is slower than the closed form (1.98-2.04 ms in every
+process).  The battery above drew the fast mode in all 7 timed processes
+(two of its warm-up processes show the slow one, 2.24 ms); the final
+review's battery (`select/review2/perf/table-r2.txt`, `perf-r2.jsonl`, the
+same protocol) drew the slow mode in 4 of 7 and reads 1.42x [0.99-1.43].
+BEFORE shows a slow process in 2 of 28 (1.94 ms) and the closed form in
+none, so the mode belongs to this arm; unexplained.  Every other
+materializing cell reproduced within noise in the review's battery (w128
+1.05x / 1.02x, 65-wide one piece 1.06x / 1.04x, slabs 1.11x / 1.085x,
+stem_max 1.04x / 1.035x, glob7 JVP 1.16x).  The global 112x112 cells are
+bimodal per process on every arm, BEFORE included: the review read 0.72x /
+0.74x where the battery above read 1.19x / 1.07x, so their medians over 7
+reps are not reliable either way.
+
+What is left is the NaN replacement: the window copy is written by an
+isnan-and-select over the strided view instead of MLX's copy kernel (op by
+op, the isnan mask first, an extra window-sized write).  The cost is largest
+where the select is most of the program (glob7, one output per window:
+1.15-1.17x, the gradient's slow mode 1.42x); why the fused select over the
+strided view runs slower than
+the copy kernel was not isolated.  Mapping the NaNs on the operand instead,
+before the window copy, measured no better (1.04-1.25x, w128 JVP 1.13x;
+`select/perf/table-x3.txt`).  With every fold off the forward max pool of
+a gradient materializes too, and its plain window copy is no longer the
+same array as the select's NaN-mapped one: a 65-wide gradient grows 2.05x
+the copy against BEFORE's 1.05x (`select/logs/mem-fold0-*.log`, measured
+on s2, whose gradient path s3 keeps; default knobs fold the forward and are
+unaffected).

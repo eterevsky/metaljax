@@ -466,10 +466,15 @@ What the four merged changes needed on the new MLX:
   textual conflict was its materializing select arms against the port's
   NaN mapping for #4291 (argmax now propagates NaN).  Checking those arms
   against XLA:CPU showed that NEITHER the old argmax rule nor the port's
-  mapping is XLA's loop on a window holding a NaN -- a pre-existing bug,
-  wrong on the v0.32.0 build too -- so `select_arg` now computes XLA's
-  sequential select in closed form (notes/pooling-size-cap-2026-11.md, last
-  section; three new tests, which fail on BEFORE).
+  mapping is XLA's loop on a window holding a NaN -- wrong on the v0.32.0
+  build too.  The port first computed XLA's loop in closed form there (arm
+  R7); that was withdrawn for its cost (below) in the select round
+  (2026-11-22): the arms keep "a NaN never wins" -- NaN mapped to the losing
+  extreme, then the argmax; select_and_scatter bit-identical to BEFORE --
+  plus the gather arm's two ordered-data fixes (holes as `select_loser`, the
+  inits compete against the winner's raw key, so a picked NaN stays picked
+  as on BEFORE), and NaN-in-window exactness is deferred past 0.12.0 under
+  six strict xfails (notes/pooling-size-cap-2026-11.md, last section).
 * **Host LU** (27a8ea6): `host_lapack.cc`'s result buffer moved to the
   v0.32.4 allocator API (`allocator::malloc` returns the owning
   `allocator::Data`, which the array takes over), as the port had already
@@ -552,30 +557,30 @@ to 15 (`revendor/perf/paired.jsonl`, `remeasure.jsonl`, the table
 | complex tanh alone 1e6 / 32-step loop 1e6 | 3 / 9 | 0.979 / 0.971 | 1.010 / 0.978 | |
 
 Not in the battery (the cells above all take the folds): the materializing
-select arms' closed-form `select_arg`, the price of being XLA-exact on
-windows that hold a NaN (notes/pooling-size-cap-2026-11.md, last section).
-Under the DEFAULT knobs every max-pool gradient / JVP with a window
-dimension past 64 takes these arms -- a global max pool written as a
-`reduce_window`, a 1-D pool of width 128 -- and there it costs up to 2x
-(review 1's measurement, `revendor/review1-regression/perf/wide.jsonl`,
-`wide-table.txt`: 5 paired reps, shuffled, a warm-up process per pair; min
-ratio, median ratio in brackets): global 112x112 max pool over
-8x112x112x64, JVP 1.99x (1.95x; 0.48 -> 0.96 ms), gradient 1.26x (1.28x),
-the same with NaNs in the data 1.28x; 1-D window 128 stride 64 over
-32x4096x128, JVP 1.67x (1.73x; 3.50 -> 5.87 ms), gradient 1.35x (1.32x).
-The whole difference is the arm: with the fold allowed for these windows
-(`METALJAX_WINDOW_FOLD_MAX=256`) the two arms are equal (w128 JVP 2.33 vs
-2.35 ms, gmax112 JVP 2.03 vs 2.06), with the default 64 R7 is 1.66x / 2.0x
-(`perf/foldattr.out`).  With the arms forced (`METALJAX_WINDOW_FOLD_MAX=0`)
-on windows the folds normally take: stem_max grad / jvp 1.04x, glob7_max
-grad 1.24x, jvp 1.43x (`revendor/perf/materializing.jsonl`; review 1
-reproduced glob7 grad at 1.27x).  Where the extra time goes: per window
-element an isnan, two selects, a compare, an equality and an and, and three
-reductions (the last NaN, the best after it, the argmax) plus the gather
-arm's any-NaN, each over the materialized windows, against BEFORE's one
-argmax.  A cheaper exact form would be a small generated kernel running
-XLA's loop itself, one thread per window (the way msl.cc's `mj_seqfold_`
-runs a sequential sum); not done in this stage.
+select arms.  On R7 they computed XLA's loop in closed form, and under the
+DEFAULT knobs every max-pool gradient / JVP with a window dimension past 64
+takes them -- a global max pool written as a `reduce_window`, a 1-D pool of
+width 128 -- where review 1 measured up to 2x (`revendor/review1-regression/
+perf/wide-table.txt`: global 112x112 JVP 1.99x, gradient 1.26x; w128 JVP
+1.67x, gradient 1.35x) and review 2 up to 1.53x on gradients plus 2.4-3.2x
+the peak footprint (below).  Withdrawn in the select round (2026-11-22,
+`~/.cache/metaljax-bench/logs/jax0120/select/`): the arms keep "a NaN never
+wins" (NaN mapped to the losing extreme, then the argmax).  Measured there
+on `frozen-j012-select-s3-2efd079f` against BEFORE and merge17 (the closed
+form), 7 paired reps, each arm warmed by its own process
+(`select/perf/table-s3.txt`): global 112x112 JVP 1.19x (closed form 1.64x),
+gradient 1.07x (1.28x); w128 JVP 1.05x (1.65x), gradient 1.025x (1.35x);
+65-wide stride 1, one piece, JVP / gradient 1.06x / 1.04x (1.47x / 1.43x),
+in slabs 1.11x / 1.08x (1.55x / 1.52x); folds forced off, stem_max
+1.03-1.04x (1.04-1.055x), glob7_max 1.15-1.17x (1.27-1.45x), its gradient
+bimodal per process with a slow mode at 1.42x (4 of 7 processes in the final
+review's battery, `select/review2/perf/table-r2.txt`; unexplained, and
+slower than the closed form); the fold cells 1.00x.  On NaN data the
+max-pool JVP differs from BEFORE on windows holding only NaN, -inf and
+padding whose first element is a real -inf: tangent 0 where BEFORE returned
+that element's -- a regression under a constant tangent (XLA:CPU returns the
+tangent there too), inside the deferred NaN-in-window exactness.  The remaining cost is the NaN replacement writing the window copy
+(notes/pooling-size-cap-2026-11.md, last section).
 
 Cold start.  A process whose kernels are not in the OS Metal shader cache
 (`$(getconf DARWIN_USER_CACHE_DIR)com.apple.metal`) pays to build them, and
@@ -644,27 +649,40 @@ the battery above had no cell for, and corrected three of its readings:
 * `jnp.argmax` / `argmin` are 1.03-1.06x of BEFORE on row reductions (f32
   4096x4096 axis -1: 1.05x min / 1.06x median over 8 reps, R7 slower in 12
   of 13 samples; argmin 1.04x; bf16 1.04x; a 1024x1000 classifier row
-  1.04-1.05x; axis 0 1.01-1.02x; `perf/re-table.txt`).  The plugin's
-  arg-reduce path is unchanged, so this is MLX's arg-reduce kernel with its
-  #4291 NaN check: upstream-caused.  Not tried: whether the plugin's own
-  first-NaN override in kArgReduce is now redundant and could pay it back.
-* The closed-form `select_arg` costs MEMORY as well as time.  A 65-wide
+  1.04-1.05x; axis 0 1.01-1.02x; `perf/re-table.txt`): MLX's arg-reduce
+  kernel with its #4291 NaN check, upstream-caused.  The plugin's own
+  first-NaN override in kArgReduce (an isnan, an any and a second argmax
+  over the input, written for v0.32.0's NaN-skipping argmax) turned out
+  redundant on v0.32.4 and was removed in the select round: a probe of
+  1539 argmax / argmin / (values, indices)-reduce cases (f32 / f16 / bf16; NaN first / last / random /
+  all, -NaN, ties, -0 / +0, +-inf; keepdims, flat, size-1, empty-batch,
+  non-last and multi-threadgroup axes) is bit-identical to merge17's and
+  its indices to XLA:CPU's (`select/logs/cmp-arg-M17-argx.txt`), and
+  tests/ and the pinned lax_numpy_reducers_test, lax_numpy_test and
+  lax_test keep their ids.  Against BEFORE now (7 reps,
+  `select/perf/table-s3.txt`): argmax_col 0.58x, argmax_row 0.77x
+  (0.55-0.94), argmin_row 0.75x (0.55-0.94), argmax_bf16 0.95x, argmax_cls
+  0.94x (0.85-1.16); merge17 0.85-1.05x on the same cells in that battery
+  (medians; the s2 battery had 0.59-0.99x against 0.96-1.06x).
+* The closed-form `select_arg` cost MEMORY as well as time.  A 65-wide
   stride-1 window over 8x4096x64 f32 (134M window elements, a 537 MB copy;
   `tools/selmem.py`, `perf/selmem-table.txt`): one piece, gradient 1888 MB
   of footprint growth against 592 MB (3.2x) and 30.1 ms against 20.9
   (1.45x), JVP 2474 MB against 1040 (2.4x) and 1.49x; in slabs
-  (`METALJAX_WINDOW_ONE_PIECE_MAX=0`) the memory is no larger than BEFORE's
-  and the time is 1.53x for both.  So the gradient range above (1.26-1.35x)
-  understates it: up to 1.53x, the JVP up to 2x, and on the one-piece path
-  (up to 2e8 window elements) the window-sized temporaries add roughly
-  2-3 GB at the cap, which the governor's admission does not count.
+  (`METALJAX_WINDOW_ONE_PIECE_MAX=0`) no more memory than BEFORE and 1.53x
+  for both.  Withdrawn with the closed form: the select round's arm grows
+  592 / 1048 MB there (gradient / JVP; BEFORE 592 / 1040; arms s2 and s3), and
+  tests/test_pooling.py `test_peak_memory_of_the_materializing_select` pins
+  it.
 * `intdiv_chain`: 1.30-1.37x in review 2 (13 paired reps, every per-rep
   median 1.26 or more), the port stage's 1.33-1.38x; the 1.17-1.20x in the
   table is too low.  `threefry_loop` (0.95-0.97x above) and `scatter_add`
   (1.02-1.05x above) did not reproduce in either direction (1.01-1.02x and
   0.80-0.98x over 5 reps): noise, not effects.
 
-Left as found: `notes/patches/upstream-behaviour-changes.md`'s #4291 row
-still describes the port's first plugin fix (NaN mapped to the losing
-extreme); the plugin has moved on to the closed-form select above.  The
-file is kept byte-identical to the series directory it is copied from.
+`notes/patches/upstream-behaviour-changes.md`'s #4291 row was brought up
+to date in the select round (the select arms' NaN mapping, the withdrawn
+closed form, the kArgReduce override's removal and the argmax timings),
+edited identically in its series-directory copy
+(`~/.cache/metaljax-bench/logs/jax0120/mlxrebase/patches/`), which it is
+kept byte-identical to.

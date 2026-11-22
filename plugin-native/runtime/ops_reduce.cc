@@ -2,11 +2,11 @@
 // src/metaljax/ops/reduction.py, deleted 0.11.6, ef5774d).
 //
 // Four shapes of the same op. A monoid reduce goes straight to MLX; the
-// (values, indices) pair jax lowers argmax/argmin to carries XLA's NaN rule,
-// which is why it is not just an argmax call; a body neither table
-// recognizes runs pairwise over whole arrays through `generic_reduce`; and
-// reduce_window is the cumulative peephole or one strided view of every
-// window fed to any of the three.
+// (values, indices) pair jax lowers argmax/argmin to is MLX's arg
+// reduction, whose NaN rule (the first NaN wins) is XLA's since v0.32.3; a
+// body neither table recognizes runs pairwise over whole arrays through
+// `generic_reduce`; and reduce_window is the cumulative peephole or one
+// strided view of every window fed to any of the three.
 
 #include "program.h"
 
@@ -22,55 +22,48 @@ namespace {
 
 // The window SELECT of select_and_gather_add / select_and_scatter over a
 // MATERIALIZED window (the arms that run when a select does not fold: a
-// window dimension past METALJAX_WINDOW_FOLD_MAX, or every fold turned off),
-// as XLA's own loop picks it -- the sequential fold's rule
-// (`select_gather_fold`, the select_and_scatter fold): the first element is
-// selected, and a candidate replaces the selection wherever GE (LE for a
-// minimum) does NOT hold.  On ordered data that is the first maximum, MLX's
-// argmax.  A NaN breaks GE both ways: a NaN candidate replaces the
-// selection, and the element after it replaces the NaN unconditionally.  So
-// the winner is the first maximum of the elements AFTER the window's last
-// NaN, or that NaN itself when it is the window's last element.
+// window dimension past METALJAX_WINDOW_FOLD_MAX, or every fold turned off):
+// MLX's argmax / argmin over the window copy.  On ordered data that is the
+// folds' winner, the first maximum (minimum): XLA's loop keeps the selection
+// wherever GE (LE) holds, and -0 / +0 compare equal, so the first of tied
+// elements wins on both.
 //
-// Through 2026-11 this was a plain argmax (through MLX v0.32.2 a NaN never
-// won it; #4291 in v0.32.3 made it win), which agreed with XLA:CPU on data
-// whose NaNs sit only in padding but not with a NaN inside a window:
-// tests/test_pooling.py's NaN-exactness tests forced onto these arms
-// (METALJAX_WINDOW_FOLD_MAX=0) failed on the v0.32.0 build too (894 / 1005
-// of 7680 VJP counts, the JVP case), and so did a 65-wide window under the
-// default knobs.  Floats only (no NaN otherwise: plain arg reduction).
-// Returns the winner's window index (uint32).
-mx::array select_arg(const mx::array& w, int axis, bool is_max) {
-  if (!is_float(w.dtype()))
-    return is_max ? mx::argmax(w, axis) : mx::argmin(w, axis);
-  const int nd = static_cast<int>(w.ndim());
-  const int ax = axis < 0 ? axis + nd : axis;
-  const int width = w.shape(ax);
-  mx::Shape ishape(static_cast<size_t>(nd), 1);
-  ishape[static_cast<size_t>(ax)] = width;
-  const mx::array pos =
-      mx::reshape(mx::arange(static_cast<double>(width), mx::int32), ishape);
-  const mx::array nan = mx::isnan(w);
-  // The last NaN's position, -1 where the window holds none.
-  const mx::array last_nan = mx::max(
-      mx::where(nan, pos, mx::array(-1, mx::int32)), ax, /*keepdims=*/true);
-  const mx::array after = mx::greater(pos, last_nan);
+// A NaN NEVER WINS: `select_keys` copies a float window with every NaN
+// replaced by the select's losing extreme (-inf for a maximum, +inf for a
+// minimum).  That is the rule the v0.32.0 build's arg reductions had (they
+// skipped NaN), kept on an MLX whose arg reductions pick the first NaN
+// (#4291, v0.32.3): the selection is that build's, bit for bit.  A window
+// holding nothing above the losing extreme (only NaN and -inf for a
+// maximum) selects its FIRST element, whatever it holds.  XLA's loop
+// differs on windows holding a NaN (a NaN takes the selection, the element
+// after it takes it back): NaN-in-window exactness of the pooling selects is
+// deferred past 0.12.0, as it is for the separable folds (tests/
+// test_pooling.py's strict xfails).  A closed form of XLA's loop ran here
+// for one port round (2026-11-21) and was withdrawn for its cost
+// (notes/pooling-size-cap-2026-11.md, last section).
+//
+// `view` is the unmaterialized [out..., window...] strided view, and the
+// NaN replacement IS the copy.  In a compiled trace the isnan and the
+// select can fuse into the copy's one pass over the window; op by op an
+// isnan mask is written first.  These arms measured 1.025-1.19x of the
+// v0.32.0 build's, one forced-off cell 1.42x in a slow mode (the pooling
+// note); the strided select kernel in place of MLX's copy kernel is the
+// suspected cost, not confirmed.
+// Returns the copy, reshaped to `flat`.
+mx::array select_keys(const mx::array& view, const mx::Shape& flat,
+                      bool is_max) {
+  if (!is_float(view.dtype()))
+    return mx::contiguous(mx::reshape(view, flat));
   const mx::array lose(is_max ? -std::numeric_limits<float>::infinity()
                               : std::numeric_limits<float>::infinity(),
-                       w.dtype());
-  const mx::array rest = mx::where(after, w, lose);
-  const mx::array best = is_max ? mx::max(rest, ax, /*keepdims=*/true)
-                                : mx::min(rest, ax, /*keepdims=*/true);
-  // The first position after the last NaN that holds the best value (equal
-  // compares -0 and +0 alike, as GE / LE do).
-  const mx::array hit =
-      mx::astype(mx::logical_and(after, mx::equal(w, best)), mx::uint8);
-  const mx::array first = mx::argmax(hit, ax);
-  const mx::array ends_nan = mx::equal(
-      mx::squeeze(last_nan, ax), mx::array(width - 1, mx::int32));
-  return mx::where(ends_nan, mx::array(static_cast<uint32_t>(width - 1),
-                                       first.dtype()),
-                   first);
+                       view.dtype());
+  return mx::contiguous(
+      mx::reshape(mx::where(mx::isnan(view), lose, view), flat));
+}
+
+// The winner's window index (uint32) in `select_keys`' copy.
+mx::array select_arg(const mx::array& keys, int axis, bool is_max) {
+  return is_max ? mx::argmax(keys, axis) : mx::argmin(keys, axis);
 }
 
 // Reduce monoids, resolved at lowering time from the body op and the input
@@ -262,19 +255,36 @@ mx::array prepare_windows(const WindowPlan& p, mx::array x,
 // them when the plan has none), materialized: a view of the contiguous
 // prepared operand at the slab's offset, so every slab shares the plan's
 // strides.
+// `window_strided` is the view before the copy, with the copy's shape in
+// `flat` (the select's keys are copied by `select_keys`).
+mx::array window_strided(const WindowPlan& p, const mx::array& xc, int64_t r0,
+                         int64_t r1, mx::Shape* flat) {
+  *flat = p.flat;
+  if (p.slab_dim < 0)
+    return mx::as_strided(xc, p.view_shape, p.view_strides, 0);
+  const size_t d = static_cast<size_t>(p.slab_dim);
+  mx::Shape shape = p.view_shape;
+  shape[d] = (*flat)[d] = static_cast<mx::ShapeElem>(r1 - r0);
+  const int64_t off = r0 * p.view_strides[d];
+  return mx::as_strided(xc, shape, p.view_strides, static_cast<size_t>(off));
+}
+
 mx::array window_view(const WindowPlan& p, const mx::array& xc, int64_t r0,
                       int64_t r1) {
-  if (p.slab_dim < 0)
-    return mx::contiguous(
-        mx::reshape(mx::as_strided(xc, p.view_shape, p.view_strides, 0),
-                    p.flat));
-  const size_t d = static_cast<size_t>(p.slab_dim);
-  mx::Shape shape = p.view_shape, flat = p.flat;
-  shape[d] = flat[d] = static_cast<mx::ShapeElem>(r1 - r0);
-  const int64_t off = r0 * p.view_strides[d];
-  return mx::contiguous(mx::reshape(
-      mx::as_strided(xc, shape, p.view_strides, static_cast<size_t>(off)),
-      flat));
+  mx::Shape flat;
+  const mx::array v = window_strided(p, xc, r0, r1, &flat);
+  return mx::contiguous(mx::reshape(v, flat));
+}
+
+// Every window's FIRST position (window offset 0 in every window
+// dimension) of a `window_strided` view: an output-sized read, shaped
+// `flat` without its window axis.
+mx::array window_first(const mx::array& view, const mx::Shape& flat) {
+  const size_t nout = flat.size() - 1;
+  mx::Shape stop = view.shape();
+  for (size_t i = nout; i < stop.size(); i++) stop[i] = 1;
+  const mx::array s = mx::slice(view, mx::Shape(stop.size(), 0), stop);
+  return mx::reshape(s, mx::Shape(flat.begin(), flat.begin() + nout));
 }
 
 // `per_slab(r0, r1)` once per slab, each of its results joined along the
@@ -610,8 +620,7 @@ bool Program::step_reduce(const Entry& e,
     case kArgReduce: {
       // ops/reduction.py _reduce, the (values, indices) form jax lowers
       // argmax/argmin to. Ties resolve to the lowest index, which is
-      // MLX's first-occurrence answer; the NaN rules are XLA's, not
-      // MLX's, and are the reason this is not just an argmax call.
+      // MLX's first-occurrence answer.
       const mx::array& x = in(0);
       const mx::array& ids = in(1);
       bool is_max = at[0] != 0;
@@ -628,22 +637,16 @@ bool Program::step_reduce(const Entry& e,
         env[e.outs[1]] = mx::zeros(out, ids.dtype());
         break;
       }
+      // XLA/numpy: a NaN wins argmax AND argmin, and the FIRST one's index
+      // is the answer -- MLX's own since #4291 (v0.32.3; arg_reduce.metal
+      // lets a NaN replace a number and the lower index win between NaNs).
+      // Through v0.32.2 MLX skipped NaNs and a first-NaN override ran here
+      // (an isnan, an any and a second argmax over x); on v0.32.4 it was
+      // bit-identical to the plain call (notes/mlx-vendoring-plan.md
+      // section 7).  The VALUE (MLX's max / min) is never read:
+      // `MatchArgMinMax` takes the reduction only when nothing reads it.
       mx::array val = is_max ? mx::max(x, d) : mx::min(x, d);
       mx::array arg = is_max ? mx::argmax(x, d) : mx::argmin(x, d);
-      if (is_float(x.dtype())) {
-        // XLA/numpy: a NaN wins argmax AND argmin, and the FIRST one's
-        // index is the answer. MLX skipped NaNs through v0.32.2 and picks
-        // the first NaN itself since #4291 (v0.32.3); the select below
-        // gives that answer on both, and the NaN VALUE either way.
-        mx::array nans = mx::isnan(x);
-        mx::array has_nan = mx::any(nans, std::vector<int>{d});
-        mx::array first_nan = mx::argmax(nans, d);
-        arg = mx::where(has_nan, first_nan, arg);
-        val = mx::where(
-            has_nan,
-            mx::array(std::numeric_limits<double>::quiet_NaN(), val.dtype()),
-            val);
-      }
       mx::array idx = mx::take_along_axis(ids, mx::expand_dims(arg, d), d);
       env[e.outs[0]] = val;
       env[e.outs[1]] = mx::squeeze(idx, d);
@@ -839,16 +842,39 @@ bool Program::step_reduce(const Entry& e,
       } else if (mode == 1) {
         // The select over the materialized windows (fold 0: a select with a
         // window dimension past the fold's cap, or every fold turned off),
-        // XLA's loop as `select_gather_fold` runs it: the inits come first
-        // and keep the selection where GE / LE holds against the window's
-        // winner -- unless the window holds a NaN, which takes the selection
-        // from them (`select_arg`).
+        // in `select_gather_fold`'s order: the window's winner first (the
+        // first maximum, `select_arg`; holes hold `select_loser`), then the
+        // inits, which come first in XLA's loop and so keep the selection
+        // wherever GE / LE holds against the winner's key -- e.g. an all
+        // -inf window of a max pool returns the inits' pair, as on XLA:CPU.
+        //
+        // The pick is made on the NaN-mapped copy (`select_keys`: a NaN
+        // never wins), but the inits compete against the winner's RAW key,
+        // and the key output is that raw key, as on the v0.32.0 build.  The
+        // two differ only where the mapped winner is the losing extreme:
+        // the window holds nothing above it (NaN, -inf and holes only, for
+        // a maximum), every mapped key ties, and MLX's argmax (argmin)
+        // returns the first of tied keys -- position 0, whose raw key
+        // `window_first` reads.  So a window whose pick is a NaN keeps it
+        // (GE / LE against a NaN is false, as in XLA's loop): the v0.32.0
+        // build's pair, and XLA:CPU's where that NaN is the window's only
+        // data element.  A pick that is a real -inf (or a hole) gives way
+        // to the inits -- also when NaNs follow it in the window, where the
+        // v0.32.0 build returned that -inf's pair and XLA's loop a later
+        // element's: under a constant tangent both of those return the
+        // tangent and this arm the inits' 0.  Telling that window from an
+        // all -inf one takes a pass over the window; it is part of the
+        // deferred NaN-in-window exactness.
         const bool is_max = sg_is_max;
         std::vector<mx::array> outs = over_slabs(
             plan.slab_dim, plan.slab_rows, total, in_trace,
             [&](int64_t r0, int64_t r1) {
               std::vector<mx::array> wins;
-              for (size_t i = 0; i < n; i++)
+              mx::Shape flat;
+              const mx::array kview =
+                  window_strided(plan, prepped[0], r0, r1, &flat);
+              wins.push_back(select_keys(kview, flat, is_max));
+              for (size_t i = 1; i < n; i++)
                 wins.push_back(window_view(plan, prepped[i], r0, r1));
               mx::array arg = select_arg(wins[0], last, is_max);
               mx::array idx = mx::expand_dims(arg, last);
@@ -856,13 +882,20 @@ bool Program::step_reduce(const Entry& e,
               for (size_t i = 0; i < n; i++)
                 got.push_back(mx::squeeze(
                     mx::take_along_axis(wins[i], idx, last), last));
+              if (is_float(got[0].dtype())) {
+                const mx::array lose(
+                    is_max ? -std::numeric_limits<float>::infinity()
+                           : std::numeric_limits<float>::infinity(),
+                    got[0].dtype());
+                got[0] = mx::where(
+                    mx::logical_and(mx::equal(got[0], lose),
+                                    mx::equal(arg, mx::array(0, arg.dtype()))),
+                    window_first(kview, flat), got[0]);
+              }
               const mx::array k0 = mx::astype(in(n), got[0].dtype());
-              mx::array init_wins = is_max ? mx::greater_equal(k0, got[0])
-                                           : mx::less_equal(k0, got[0]);
-              if (is_float(wins[0].dtype()))
-                init_wins = mx::logical_and(
-                    init_wins,
-                    mx::logical_not(mx::any(mx::isnan(wins[0]), last)));
+              const mx::array init_wins = is_max
+                                              ? mx::greater_equal(k0, got[0])
+                                              : mx::less_equal(k0, got[0]);
               for (size_t i = 0; i < n; i++)
                 got[i] = mx::where(init_wins,
                                    mx::astype(in(n + i), got[i].dtype()),
@@ -1079,12 +1112,12 @@ bool Program::step_reduce(const Entry& e,
                 vs[d] = fs[d] = static_cast<mx::ShapeElem>(r1 - r0);
                 off = r0 * view_strides[d];
               }
-              mx::array win = mx::contiguous(mx::reshape(
+              mx::array win = select_keys(
                   mx::as_strided(x, vs, view_strides,
                                  static_cast<size_t>(off)),
-                  fs));
+                  fs, is_max);
               const int last = static_cast<int>(win.ndim()) - 1;
-              // XLA's in-order GE / LE select (`select_arg`).
+              // The first maximum, a NaN never winning (`select_arg`).
               return std::vector<mx::array>{select_arg(win, last, is_max)};
             })[0];
       }
