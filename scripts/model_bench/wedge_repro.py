@@ -30,12 +30,18 @@ USAGE (from the repo root, bench venv, one run at a time, always guarded):
     $B scripts/model_bench/wedge_repro.py profile --rung small
     $B scripts/model_bench/wedge_repro.py predict --rung small
 
-    # the actual run: guard + machine lock (see mem_guard.sh)
-    until mkdir /tmp/metaljax-bench.lock 2>/dev/null; do sleep 20; done
+    # the actual run: guard + machine lock.  Use scripts/model_bench/
+    # wedge_run.sh, which takes /tmp/metaljax-bench.lock with an owner file
+    # and removes only a lock it holds; by hand, the same protocol:
+    #   lock() { until mkdir /tmp/metaljax-bench.lock 2>/dev/null; do
+    #       sleep 20; done; echo "$$ $0" > /tmp/metaljax-bench.lock/owner;
+    #       trap '[ "$(cat /tmp/metaljax-bench.lock/owner)" = "$$ $0" ] &&
+    #       rm -f /tmp/metaljax-bench.lock/owner &&
+    #       rmdir /tmp/metaljax-bench.lock' EXIT; }
+    # in a bash SCRIPT (never an interactive shell), then
     BENCH_STREAM_MARK=100 bash scripts/model_bench/mem_guard.sh 12 \
         ~/.cache/metaljax-bench/logs/wedge-ladder/small-1-flight.log \
         $B scripts/model_bench/wedge_repro.py load --rung small
-    rmdir /tmp/metaljax-bench.lock
 
 `load` prints its PREDICTED peak before touching the checkpoint and its
 measured peak after, so predicted-vs-actual is in the log itself.  Add

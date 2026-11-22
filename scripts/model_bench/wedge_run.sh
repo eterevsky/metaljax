@@ -32,7 +32,10 @@ until mkdir "$LOCK" 2>/dev/null; do
     echo "lock still held after ${waited}s -- giving up"; exit 75
   fi
 done
-trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT
+# owner file + owner-checked removal (the machine-lock protocol): the trap
+# is installed only now that this process holds the lock
+echo "$$ $0" > "$LOCK/owner"
+trap '[ "$(cat "$LOCK/owner" 2>/dev/null)" = "$$ $0" ] && { rm -f "$LOCK/owner"; rmdir "$LOCK" 2>/dev/null; }' EXIT
 [ $waited -gt 0 ] && echo "waited ${waited}s for the machine lock"
 
 claimed=$(vm_stat | awk '/page size of/{ps=$8} /Pages wired down/{w=$4+0}

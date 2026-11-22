@@ -19,13 +19,41 @@ Three jobs:
    file: bf16 LLM rows must match CPU token-for-token; rows in its
    QUANT_ROWS policy set (int4/int8) are informational.
 
-3. TIMING TABLE.  Compares each benchmark against the newest column of
-   models.md (transposed ledger: benchmark rows, run columns).
+3. TIMING TABLE.  Compares each benchmark against the LAST RELEASE's column
+   of models.md (transposed ledger: benchmark rows, run columns), named in
+   one reviewed constant, LEDGER_BASELINE (fix round 5: no "rightmost bold
+   column" heuristic -- a re-measure after this release's own column was
+   appended is still judged against the last release); a ledger without
+   that column is a FAIL.  Outside --smoke --ledger must be the tracked
+   models.md, byte-identical to HEAD (plugin_identity.tracked_unmodified,
+   the helper the texmo and jax steps share), its sha256 recorded.
+
+Fix round 4 (release rules 1 and 2), each a gate FAIL outside --smoke:
+  * provenance: every record must carry this gate's identity (--identity;
+    run_bench.py / adapter_maxtext.py stamp METALJAX_GATE_IDENTITY) and a
+    start time not before the step's (--start) -- the numbers audited are
+    the ones THIS binary produced in THIS step;
+  * platform: a record's `platform` (jax.default_backend(), stamped) must be
+    the one its backend names -- metaljax -> metal, cpu -> cpu (also when
+    present in --smoke) -- so the token audit never compares metal with
+    metal;
+  * token audit: every TOKEN_PAIRS row needs both legs ok with token_ids
+    (an audit with nothing to compare is not a pass);
+  * the verdict knobs MODEL_REGRESS_TOL / MODEL_TOKEN_KNOWN are honoured
+    only in --smoke; MODEL_REGRESS_FAIL (which turned every regression into
+    a warning) is deleted: carrying a model regression into a release is a
+    recorded human sign-off stated in the gate report, not a switch.
+
+  * (fix round 5) the loader: every metaljax-backend record carries the
+    stamp of the jax_plugins.metal its own process ran (run_bench.py /
+    adapter_maxtext.py), which must equal the identity's loader hash
+    (--loader-sha256).
 
 Exit: 0 pass, 1 gate fail, 2 harness error.
 """
 
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -34,8 +62,29 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-REGRESS_TOL = float(os.environ.get("MODEL_REGRESS_TOL", "0.10"))
-REGRESS_FAIL = os.environ.get("MODEL_REGRESS_FAIL", "1") == "1"
+_spec = importlib.util.spec_from_file_location(
+    "plugin_identity", ROOT / "scripts" / "release" / "plugin_identity.py")
+PI = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(PI)
+# The ledger column every model row is judged against: the LAST RELEASE's
+# label in models.md's header.  Move it after a release ships (with
+# texmo_gate.sh's TEXMO_PREV_RELEASE and texmo_gate_report.py DEFAULT_REFS),
+# reviewed like any code change.
+LEDGER_BASELINE = "0.11.9"
+DEFAULT_REGRESS_TOL = 0.10
+DEFAULT_TOKEN_KNOWN = "gemma4-e2b-bf16,llama31-8b-bf16"
+REGRESS_TOL = DEFAULT_REGRESS_TOL
+# knobs honoured only in --smoke (policy() below)
+KNOBS = ("MODEL_REGRESS_TOL", "MODEL_TOKEN_KNOWN", "MODEL_REGRESS_FAIL",
+         "MODEL_RUN_JSONL")
+
+# The bf16 rows of the token policy that final_run.sh runs on BOTH backends
+# (compare_tokens.py: bf16 rows must match CPU exactly; QUANT_ROWS are
+# informational).  Each needs both legs, ok, with token_ids.  UPDATE THIS
+# with final_run.sh's metaljax+cpu pairs.
+TOKEN_PAIRS = ("gemma4-12b-bf16", "gemma4-e2b-bf16", "qwen3-8b-bf16",
+               "llama31-8b-bf16", "qwen3-06b-keras")
+PLATFORM_OF = {"metaljax": "metal", "cpu": "cpu"}
 
 # Benchmark ids whose greedy stream is ALLOWED to diverge from CPU:
 # certified-benign tie-flips, competing logits within 1-2 bf16 ULPs
@@ -43,8 +92,85 @@ REGRESS_FAIL = os.environ.get("MODEL_REGRESS_FAIL", "1") == "1"
 # on any OTHER bf16 row fails the gate.  compare_tokens.py itself only
 # exempts its QUANT_ROWS, so its exit code is advisory here; the
 # authoritative classification is this list.
-TOKEN_KNOWN = set(filter(None, os.environ.get(
-    "MODEL_TOKEN_KNOWN", "gemma4-e2b-bf16,llama31-8b-bf16").split(",")))
+TOKEN_KNOWN = set(filter(None, DEFAULT_TOKEN_KNOWN.split(",")))
+
+
+def policy(smoke):
+    """-> problems; in --smoke the knobs set the policy."""
+    global REGRESS_TOL, TOKEN_KNOWN
+    set_knobs = [k for k in KNOBS if k in os.environ]
+    if not smoke:
+        return [f"inherited {k}={os.environ[k]!r}: a release gate judges "
+                f"with the default policy (honoured only in --smoke)"
+                for k in set_knobs]
+    REGRESS_TOL = float(os.environ.get("MODEL_REGRESS_TOL",
+                                       DEFAULT_REGRESS_TOL))
+    TOKEN_KNOWN = set(filter(None, os.environ.get(
+        "MODEL_TOKEN_KNOWN", DEFAULT_TOKEN_KNOWN).split(",")))
+    return []
+
+
+def provenance_problems(recs, identity, start, smoke):
+    """Records of another binary / run, legs on the wrong platform."""
+    out = []
+    keyed = [r for r in recs if "id" in r and "backend" in r]
+    if not smoke:
+        if not identity:
+            out.append("no --identity: the records' provenance cannot be "
+                       "checked (release rule 1)")
+        else:
+            foreign = [r for r in keyed if r.get("gate_identity") != identity]
+            if foreign:
+                out.append(
+                    f"{len(foreign)} of {len(keyed)} record(s) do not carry "
+                    f"this gate's identity {identity[:16]} (e.g. "
+                    f"{foreign[0].get('id')}/{foreign[0].get('backend')}: "
+                    f"{(foreign[0].get('gate_identity') or 'none')[:16]}): "
+                    f"numbers this binary did not produce in this step")
+        if start is not None:
+            old = [r for r in keyed
+                   if not isinstance(r.get("run_started"), (int, float))
+                   or r["run_started"] < start - 1]
+            if old:
+                out.append(f"{len(old)} record(s) started before this step "
+                           f"(or carry no start time), e.g. "
+                           f"{old[0].get('id')}/{old[0].get('backend')}")
+    wrong, unknown = [], []
+    for r in keyed:
+        want = PLATFORM_OF.get(r["backend"])
+        if want is None:
+            continue
+        got = r.get("platform")
+        if got is None:
+            unknown.append(r)
+        elif got != want:
+            wrong.append(r)
+    if wrong:
+        out.append(f"{len(wrong)} record(s) ran on another platform than "
+                   f"their backend names, e.g. {wrong[0].get('id')}/"
+                   f"{wrong[0].get('backend')} ran on "
+                   f"{wrong[0].get('platform')!r}")
+    if unknown and not smoke:
+        out.append(f"{len(unknown)} record(s) carry no platform (e.g. "
+                   f"{unknown[0].get('id')}/{unknown[0].get('backend')}): "
+                   f"the platform each leg ran on is unknown")
+    return out
+
+
+def token_leg_problems(by_key):
+    """Each TOKEN_PAIRS row needs both legs ok with token_ids."""
+    out = []
+    for bid in TOKEN_PAIRS:
+        for be in ("metaljax", "cpu"):
+            r = by_key.get((bid, be))
+            if r is None:
+                out.append(f"token audit: {bid}/{be} missing")
+            elif not r.get("ok"):
+                out.append(f"token audit: {bid}/{be} ok=false "
+                           f"({str(r.get('error'))[:60]})")
+            elif not r.get("token_ids"):
+                out.append(f"token audit: {bid}/{be} has no token_ids")
+    return out
 
 # models.md row number -> (bench id in final_run.sh, metric field).
 # Rows absent from this map are not produced by final_run.sh (blocked cells:
@@ -123,26 +249,19 @@ def merge_maxtext(raw, merged):
     return recs, n_base, n_mx
 
 
-def parse_ledger(path):
-    """-> (column label, {row number: (label, value or None)})."""
+def parse_ledger(path, column=LEDGER_BASELINE):
+    """-> (column label, {row number: (label, value or None)}); (None, {})
+    when the ledger has no header cell `column` (exact, '*' stripped)."""
     lines = Path(path).read_text().splitlines()
     tbl = [l for l in lines if l.strip().startswith("|")]
     if len(tbl) < 3:
         return None, {}
     header = [c.strip() for c in tbl[0].strip().strip("|").split("|")]
-    # The RELEASE column is the rightmost one whose cells are bold (the
-    # ledger's convention for release cells); the HEAD and goal columns sit
-    # to its right since 2026-09 and must not be the baseline.
-    col = len(header) - 1
-    for c in range(len(header) - 1, 0, -1):
-        bold = 0
-        for l in tbl[2:]:
-            cells = [x.strip() for x in l.strip().strip("|").split("|")]
-            if len(cells) > c and "**" in cells[c]:
-                bold += 1
-        if bold >= 3:
-            col = c
-            break
+    hits = [i for i, h in enumerate(header) if h.replace("*", "").strip()
+            == column]
+    if len(hits) != 1:
+        return None, {}
+    col = hits[0]
     label = header[col]
     rows = {}
     for l in tbl[2:]:
@@ -179,12 +298,30 @@ def main():
     ap.add_argument("--tokens-log", required=True)
     ap.add_argument("--run-log", default=None)
     ap.add_argument("--run-rc", type=int, default=0)
-    ap.add_argument("--ledger", default=str(ROOT / "benchmarks" / "models.md"))
+    ap.add_argument("--ledger", default=str(ROOT / "models.md"))
     ap.add_argument("--seconds", default=None)
     ap.add_argument("--md", default=None)
     ap.add_argument("--json", default=None)
     ap.add_argument("--smoke", action="store_true")
+    ap.add_argument("--identity", default=None,
+                    help="the gate identity every record must carry")
+    ap.add_argument("--start", type=float, default=None,
+                    help="the step's start (epoch s)")
+    ap.add_argument("--loader-sha256", default=None,
+                    help="the gate identity's loader hash: every metaljax "
+                         "record's own loader stamp must equal it")
     ns = ap.parse_args()
+    knob_problems = policy(ns.smoke)
+    # fix round 5: the baseline is the tracked ledger, pinned by content
+    ledger_why, ledger_rec = PI.tracked_unmodified(ns.ledger, ROOT)
+    if not ns.smoke:
+        want = (ROOT / "models.md").resolve()
+        if Path(ns.ledger).resolve() != want:
+            knob_problems.append(f"--ledger {ns.ledger} is not the tracked "
+                                 f"{want}")
+        elif ledger_why:
+            knob_problems.append(f"ledger: {ledger_why} (the baseline is "
+                                 f"what HEAD holds)")
 
     if not Path(ns.raw).exists():
         print(f"HARNESS ERROR: no {ns.raw} — did final_run.sh run?")
@@ -211,6 +348,11 @@ def main():
 
     # ---- timing vs ledger
     col_label, ledger = parse_ledger(ns.ledger)
+    if col_label is None:
+        knob_problems.append(f"the ledger {ns.ledger} has no column "
+                             f"{LEDGER_BASELINE!r} (LEDGER_BASELINE, the last "
+                             f"release): no baseline to judge against")
+        col_label = f"{LEDGER_BASELINE} (MISSING)"
     table, regressed, newly_failing, newly_passing = [], [], [], []
     for num in sorted(ledger):
         name, prev = ledger[num]
@@ -243,7 +385,27 @@ def main():
             note = "improved"
         table.append((num, name, prev, val, delta, note))
 
-    problems, warns = [], []
+    problems, warns = list(knob_problems), []
+    problems.extend(provenance_problems(recs, ns.identity, ns.start,
+                                        ns.smoke))
+    # fix round 5: the loader each metaljax cell's process RAN
+    if not ns.smoke and not ns.loader_sha256:
+        problems.append("no --loader-sha256: the loader the measured "
+                        "processes ran cannot be checked (release rule 1)")
+    if ns.loader_sha256 and not ns.smoke:
+        # (--smoke audits a pre-existing battery, which another binary and
+        # loader may have produced: provenance is a release-gate check)
+        lp = []
+        for r in recs:
+            if r.get("backend") == "metaljax" and "id" in r:
+                lp.extend(PI.loader_problems(r.get("loader"),
+                                             ns.loader_sha256,
+                                             f"{r['id']}/metaljax"))
+        if lp:
+            problems.append(f"{len(lp)} model record loader problem(s), "
+                            f"first: {lp[0]}")
+    leg_problems = token_leg_problems(by_key)
+    problems.extend(leg_problems)
     if tok_new:
         problems.append("token agreement: unexpected bf16 divergence on "
                         + ", ".join(i for i, _, _ in tok_new))
@@ -253,12 +415,17 @@ def main():
     if newly_failing:
         problems.append(f"{len(newly_failing)} row(s) newly failing/missing")
     if regressed:
-        (problems if REGRESS_FAIL else warns).append(
+        problems.append(
             f"{len(regressed)} row(s) regressed > {REGRESS_TOL:.0%}")
     if failed_cells:
         warns.append(f"{len(failed_cells)} cell(s) reported ok=false")
     if ns.run_rc != 0:
-        warns.append(f"final_run.sh rc={ns.run_rc}")
+        # final_run.sh ends every cell with `|| true`: a non-zero exit means
+        # the battery died part-way, or (rc=2 from model_gate.sh) the plugin
+        # changed under it -- either way the table is not the release
+        # binary's complete answer (release rule 1).
+        problems.append(f"final_run.sh rc={ns.run_rc} (battery incomplete "
+                        f"or the plugin changed during the run)")
     status = "FAIL" if problems else ("WARN" if warns else "PASS")
 
     L = []
@@ -272,9 +439,13 @@ def main():
         L.append(f"- wall: {float(ns.seconds) / 60:.1f} min")
     L.append(f"- merged records: {n_base} from `{Path(ns.raw).name}` + "
              f"{n_mx} maxtext RESULT rows → `{ns.merged}`")
+    tok_fail = tok_fail or bool(leg_problems)
     L.append(f"- token agreement (`compare_tokens.py`): "
              f"**{'FAIL' if tok_fail else 'PASS'}** — "
-             f"{len(tok_div)} divergent row(s), {len(tok_known)} certified-benign "
+             + (f"{len(leg_problems)} leg(s) missing/failed/without tokens "
+                f"(of {len(TOKEN_PAIRS)} bf16 pairs); " if leg_problems
+                else "")
+             + f"{len(tok_div)} divergent row(s), {len(tok_known)} certified-benign "
              f"(`MODEL_TOKEN_KNOWN`), {len(tok_new)} unexpected"
              + (f"; script verdict: "
                 f"{tok_out.strip().splitlines()[-1].strip()}"
@@ -363,6 +534,15 @@ def main():
             "token_divergences_unexpected": tok_new,
             "token_divergences_known": tok_known,
             "compare_tokens_rc": tok.returncode,
+            "token_leg_problems": leg_problems,
+            "identity": ns.identity,
+            "loader_sha256": ns.loader_sha256,
+            "ledger": ledger_rec | {"problem": ledger_why,
+                                   "column": LEDGER_BASELINE},
+            "raw": str(Path(ns.raw).resolve()),
+            "env": {k: v for k, v in sorted(os.environ.items())
+                    if k.startswith(("MODEL_", "JAX_", "METALJAX_", "MLX_",
+                                     "KERAS_", "MAXTEXT_"))},
             "merged": ns.merged,
             "markdown": md,
             "logs": {"run": ns.run_log, "raw": ns.raw,

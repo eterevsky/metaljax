@@ -10,8 +10,9 @@
 #   (b) scripts/model_bench/compare_tokens.py on the merged file
 #       (bf16 rows must agree with CPU token-for-token; QUANT_ROWS are
 #        informational per notes/int8-divergence-verdict.md)
-#   (c) per-row timing table vs the newest column of models.md,
-#       flagging rows regressed > MODEL_REGRESS_TOL (default 10%) and rows
+#   (c) per-row timing table vs models.md's LAST-RELEASE column
+#       (model_gate_report.py LEDGER_BASELINE, by name; the tracked file,
+#       unmodified against HEAD), flagging rows regressed > 10% and rows
 #       that newly fail
 #
 # LOCKING: this wrapper deliberately takes NO lock.  final_run.sh grabs
@@ -28,8 +29,26 @@
 #
 # Output under $GATE_DIR: model_final_run.log, model_merged.jsonl,
 # model_tokens.log, model_gate.md, model_gate.json
-# (final_run.sh itself writes ~/.cache/metaljax-bench/logs/final_run.jsonl{,.maxtext}
-#  and notes/data/texmo-topconfs-final.jsonl — see the note in the report.)
+# (final_run.sh itself writes ~/.cache/metaljax-bench/logs/final_run.jsonl{,.maxtext}.)
+#
+# Venvs: final_run.sh picks them itself (venvs/bench, venvs/gemma and
+# maxtext/venv012, all jax 0.12.0.1 since 13f7ed0); METALJAX_PLUGIN_PATH is
+# exported to every cell, so each venv's loader loads the gated binary, and
+# gate_require_plugin hashes the metaljax Python files each of the three
+# resolves into the identity (they must agree).  final_run.sh runs the
+# scripts of the tree it lives in (this one) and prints each cell's
+# environment into model_final_run.log.
+#
+# PROVENANCE (fix round 4).  Outside --smoke the report reads exactly the
+# file final_run.sh writes ($BENCH_LOGS/final_run.jsonl{,.maxtext}; the
+# MODEL_RUN_JSONL override is smoke-only, and gatelib.sh refuses an
+# inherited MODEL_* outside --smoke), and every record must carry this
+# gate's identity (run_bench.py / adapter_maxtext.py stamp
+# METALJAX_GATE_IDENTITY), a start time not before this step's, and the
+# platform its backend names (a "cpu" leg that ran on metal is refused); the
+# bf16 token-policy rows need BOTH legs.  The verdict knobs (MODEL_REGRESS_TOL,
+# MODEL_TOKEN_KNOWN) are honoured only in --smoke; MODEL_REGRESS_FAIL is gone
+# (carrying a model regression is a recorded human sign-off, not a switch).
 #
 # Exit: 0 pass, 1 gate fail, 2 harness error.
 set -uo pipefail
@@ -38,10 +57,23 @@ HERE=$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")
 
 SMOKE=0
 [ "${1:-}" = "--smoke" ] && SMOKE=1
+MJ_GATE_SMOKE=$SMOKE
 
 gate_init
+# The identity's Python side must be what EVERY venv final_run.sh runs
+# resolves (they import the loader through editable installs / PYTHONPATH),
+# so all three interpreters are hashed and must agree.
+MODEL_PYS=()
+if [ $SMOKE -eq 0 ]; then
+  MODEL_PYS=("$HOME/.cache/metaljax-bench/venvs/gemma/bin/python"
+             "$HOME/.cache/metaljax-bench/venvs/bench/bin/python"
+             "$HOME/.cache/metaljax-bench/maxtext/venv012/bin/python")
+fi
+gate_require_plugin model_gate ${MODEL_PYS[@]+"${MODEL_PYS[@]}"} || exit 2
 BENCH_LOGS=$HOME/.cache/metaljax-bench/logs
-RAW=${MODEL_RUN_JSONL:-$BENCH_LOGS/final_run.jsonl}
+# final_run.sh's own output file (its OUT); an override only in smoke mode
+RAW=$BENCH_LOGS/final_run.jsonl
+[ $SMOKE -eq 1 ] && RAW=${MODEL_RUN_JSONL:-$RAW}
 SUFFIX=""; [ $SMOKE -eq 1 ] && SUFFIX="-smoke"
 RUN_LOG=$GATE_DIR/model_final_run$SUFFIX.log
 MERGED=$GATE_DIR/model_merged$SUFFIX.jsonl
@@ -61,11 +93,11 @@ else
     mv -f "$RAW.maxtext" "$RAW.maxtext.prev-$(date +%Y%m%dT%H%M%S)"
     gate_say "rotated previous $RAW.maxtext out of the way"
   fi
-  # final_run.sh's trailing texmo re-baseline writes the PERF ANCHOR
-  # notes/data/texmo-topconfs-final.jsonl in place.  Step 3 compares against
-  # that file, so preserve it: keep the fresh sweep under a dated name and
-  # put the anchor back.  (Fixing this properly means editing final_run.sh,
-  # which this wrapper must not do.)
+  # Historical guard: final_run.sh used to end with a texmo re-baseline that
+  # rewrote notes/data/texmo-topconfs-final.jsonl in place (it no longer
+  # does -- see its trailing NB -- and step 3's anchors are other files).
+  # Kept deliberately: if the file changes under the run, the fresh copy is
+  # saved under a dated name and the committed one restored.
   ANCHOR_FILE=$MJ_ROOT/notes/data/texmo-topconfs-final.jsonl
   ANCHOR_BAK=$GATE_DIR/texmo-topconfs-final.anchor.bak
   [ -f "$ANCHOR_FILE" ] && cp -f "$ANCHOR_FILE" "$ANCHOR_BAK"
@@ -91,10 +123,14 @@ fi
 
 T1=$(gate_now)
 SECS=$(gate_elapsed "$T0" "$T1")
+[ $SMOKE -eq 1 ] || gate_recheck_plugin model_gate || RUN_RC=2
 
+rm -f "$MD" "$JSON"
 "$MJ_PY" "$MJ_ROOT/scripts/release/model_gate_report.py" \
     --raw "$RAW" --merged "$MERGED" --tokens-log "$TOK_LOG" \
     --run-log "$RUN_LOG" --run-rc "$RUN_RC" \
+    --identity "$METALJAX_GATE_IDENTITY" --start "$T0" \
+    --loader-sha256 "$MJ_LOADER_SHA256" \
     --ledger "$MJ_ROOT/models.md" \
     --seconds "$SECS" --md "$MD" --json "$JSON" \
     $([ $SMOKE -eq 1 ] && echo --smoke)

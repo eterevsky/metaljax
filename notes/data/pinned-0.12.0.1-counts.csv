@@ -1,0 +1,183 @@
+# DRAFT per-file baseline for pinned-0.12.0.1-failures.txt (built 2026-11-21 by
+# ~/.cache/metaljax-bench/logs/jax0120/gatetools/bin/build_whitelist.py).  pytest's own
+# final-line counts per file from gap-1111/suite-m12 (main fdc702f), replaced by the newest
+# per-file re-run in merge/suite-m14/-m15/-m16, plus gatetools/subdirs/perfile for
+# third_party/.  executed = passed+failed+xfailed+xpassed; collected = executed+skipped.
+# Since fix round 3 the columns are TEST-level (a test with a failed subtest counts once, as
+# failed; run_jax_tests.load_outcomes test_counts).  For these rows the two are identical:
+# no source run has a failed or skipped subtest report (0 SUBFAILED lines), and every row's
+# collected equals the file's collect-only count (gatetools/collect/runner/collected.txt).
+# jax_suite_diff.py: executed below this row = COVERAGE LOST (REGRESSION); collected
+# different = BASELINE DRIFT (INCOMPLETE).  REGENERATED with the whitelist at the gate
+# (--emit-whitelist; a drop or drift only with --accept-coverage-drop / --accept-baseline-drift).
+# Fix round 4: + sub_executed / sub_skipped (subtest REPORTS per file: executed = passed +
+# failed + xfailed subtests, skipped = skipped subtests), added from each row's SAME source
+# log ("N subtests passed" + SUBFAILED lines; round4/bin/add_sub_columns.py); sub_skipped = 0
+# for every row because every row's collected equals the collect-only count (no subtest report
+# hides in the final line's skipped).  Fewer executed subtests = COVERAGE LOST; a different
+# sub_skipped = BASELINE DRIFT.
+file,collected,executed,passed,failed,skipped,errors,xfailed,xpassed,sub_executed,sub_skipped
+absl_cpp_logging_test.py,1,0,0,0,1,0,0,0,0,0
+ann_test.py,46,32,32,0,14,0,0,0,0,0
+aot_test.py,32,23,23,0,9,0,0,0,0,0
+api_test.py,1015,852,847,5,163,0,0,0,8,0
+api_util_test.py,21,21,21,0,0,0,0,0,0,0
+array_api_test.py,19,19,19,0,0,0,0,0,0,0
+array_extensibility_test.py,614,614,614,0,0,0,0,0,0,0
+array_interoperability_test.py,113,2,2,0,111,0,0,0,0,0
+array_test.py,238,71,71,0,167,0,0,0,0,0
+batching_test.py,232,232,232,0,0,0,0,0,0,0
+blocked_sampler_test.py,7,7,7,0,0,0,0,0,0,0
+buffer_callback_test.py,51,1,0,1,50,0,0,0,0,0
+cache_key_test.py,16,14,14,0,2,0,0,0,0,0
+checkify_test.py,118,114,112,2,4,0,0,0,0,0
+cholesky_update_test.py,4,2,2,0,2,0,0,0,0,0
+clear_backends_test.py,1,1,1,0,0,0,0,0,0,0
+cloud_tpu_cluster_test.py,10,10,10,0,0,0,0,0,0,0
+colocated_python_test.py,36,0,0,0,36,0,0,0,0,0
+compilation_cache_test.py,36,3,2,1,33,33,0,0,0,0
+config_test.py,11,10,10,0,1,0,0,0,0,0
+core_test.py,360,360,360,0,0,0,0,0,0,0
+cudnn_fusion_test.py,2,0,0,0,2,0,0,0,0,0
+custom_api_test.py,684,663,663,0,21,0,0,0,12,0
+custom_linear_solve_test.py,16,14,14,0,2,0,0,0,0,0
+custom_partitioning_sharding_rule_test.py,58,58,58,0,0,0,0,0,0,0
+custom_partitioning_test.py,12,0,0,0,12,0,0,0,0,0
+custom_root_test.py,23,23,23,0,0,0,0,0,0,0
+debug_info_test.py,71,0,0,0,71,0,0,0,0,0
+debug_nans_test.py,28,26,26,0,2,0,0,0,0,0
+debugger_test.py,16,0,0,0,16,0,0,0,0,0
+debugging_primitives_test.py,82,69,69,0,13,0,0,0,0,0
+deprecation_test.py,3,3,3,0,0,0,0,0,0,0
+device_test.py,2,2,2,0,0,0,0,0,0,0
+distributed_initialize_test.py,2,0,0,0,2,0,0,0,0,0
+distributed_test.py,3,0,0,0,3,0,0,0,0,0
+documentation_coverage_test.py,84,84,84,0,0,0,0,0,0,0
+dtypes_test.py,865,834,833,1,31,0,0,0,0,0
+eigh_test.py,95,84,84,0,11,0,0,0,2,0
+error_check_test.py,26,22,22,0,4,0,0,0,0,0
+errors_test.py,70,70,70,0,0,0,0,0,0,0
+experimental_rnn_test.py,22,10,10,0,12,0,0,0,0,0
+export_back_compat_test.py,103,4,3,1,99,0,0,0,0,0
+export_harnesses_multi_platform_test.py,5494,3209,3165,44,2285,0,0,0,0,0
+export_serialization_back_compat_test.py,20,0,0,0,20,0,0,0,0,0
+export_test.py,174,118,113,5,56,0,0,0,2,0
+extend_test.py,8,8,8,0,0,0,0,0,0,0
+ffi_test.py,70,56,56,0,14,0,0,0,0,0
+fft_test.py,111,109,109,0,2,0,0,0,0,0
+fused_attention_stablehlo_multigpu_test.py,28,0,0,0,28,0,0,0,0,0
+fused_attention_stablehlo_test.py,51,0,0,0,51,0,0,0,0,0
+fused_test.py,4,4,4,0,0,0,0,0,0,0
+garbage_collection_guard_test.py,4,4,4,0,0,0,0,0,0,0
+generated_fun_test.py,24,24,24,0,0,0,0,0,0,0
+gpu_memory_flags_test.py,1,0,0,0,1,0,0,0,0,0
+hardware_utils_test.py,7,7,7,0,0,0,0,0,0,0
+heap_profiler_test.py,1,1,1,0,0,0,0,0,0,0
+hijax_test.py,160,147,147,0,13,0,0,0,3,0
+hypothesis_test_util_test.py,0,0,0,0,0,1,0,0,0,0
+image_test.py,87,67,67,0,20,0,0,0,0,0
+jax_jit_test.py,18,16,16,0,2,0,0,0,0,0
+jax_numpy_error_test.py,171,168,168,0,3,0,0,0,0,0
+jax_to_ir_test.py,5,4,4,0,1,0,0,0,0,0
+jaxpr_effects_test.py,70,64,64,0,6,0,0,0,2,0
+jaxpr_util_test.py,9,9,9,0,0,0,0,0,0,0
+jet_test.py,81,67,67,0,14,0,0,0,0,0
+key_reuse_test.py,90,90,90,0,0,0,0,0,0,0
+lax_autodiff_test.py,745,744,742,2,1,0,0,0,3,0
+lax_control_flow_test.py,1028,545,544,1,483,0,0,0,0,0
+lax_numpy_einsum_test.py,176,176,176,0,0,0,0,0,0,0
+lax_numpy_hijax_test.py,106,101,101,0,5,0,0,0,118,0
+lax_numpy_indexing_test.py,390,390,390,0,0,0,0,0,27,0
+lax_numpy_operators_test.py,1628,1626,1625,1,2,0,0,0,0,0
+lax_numpy_reducers_test.py,1047,1043,1043,0,4,0,0,0,0,0
+lax_numpy_setops_test.py,155,155,155,0,0,0,0,0,0,0
+lax_numpy_test.py,3348,3311,3310,1,37,0,0,0,40,0
+lax_numpy_ufuncs_test.py,215,207,207,0,8,0,0,0,0,0
+lax_numpy_vectorize_test.py,35,35,35,0,0,0,0,0,0,0
+lax_scipy_sparse_test.py,91,55,55,0,36,0,0,0,0,0
+lax_scipy_special_functions_test.py,467,467,467,0,0,0,0,0,0,0
+lax_scipy_spectral_dac_test.py,10,5,5,0,5,0,0,0,0,0
+lax_scipy_test.py,121,103,103,0,18,0,0,0,58,0
+lax_test.py,2614,2559,2550,9,55,0,0,0,0,0
+lax_vmap_op_test.py,700,405,405,0,295,0,0,0,0,0
+lax_vmap_test.py,328,318,318,0,10,0,0,0,0,0
+layout_test.py,122,77,77,0,45,0,0,0,0,0
+lazy_loader_test.py,1,1,1,0,0,0,0,0,0,0
+linalg_sharding_test.py,88,0,0,0,88,0,0,0,0,0
+linalg_test.py,980,787,787,0,193,0,0,0,0,0
+lobpcg_test.py,55,55,28,27,0,0,0,0,0,0
+local_wheel_smoke_test.py,1,0,0,0,1,0,0,0,0,0
+logging_test.py,7,7,5,2,0,0,0,0,0,0
+lru_cache_test.py,11,11,11,0,0,0,0,0,0,0
+magma_linalg_test.py,32,0,0,0,32,0,0,0,0,0
+memories_test.py,130,14,14,0,116,0,0,0,0,0
+mesh_utils_test.py,88,88,88,0,0,0,0,0,0,0
+metadata_test.py,6,4,4,0,2,0,0,0,0,0
+mock_gpu_test.py,2,0,0,0,2,0,0,0,0,0
+mock_gpu_topology_test.py,2,0,0,0,2,0,0,0,0,0
+monitoring_test.py,8,8,8,0,0,0,0,0,0,0
+mosaic_test.py,2,0,0,0,2,0,0,0,0,0
+multi_device_test.py,20,2,2,0,18,0,0,0,0,0
+multibackend_test.py,23,10,10,0,13,0,0,0,0,0
+multiprocess_gpu_test.py,11,0,0,0,11,0,0,0,0,0
+mutable_array_test.py,218,184,184,0,34,0,0,0,0,0
+name_stack_test.py,32,32,32,0,0,0,0,0,0,0
+nn_test.py,443,387,386,1,56,0,0,0,0,0
+ode_test.py,14,14,14,0,0,0,0,0,0,0
+optimizers_test.py,24,24,24,0,0,0,0,0,0,0
+overlap_test.py,44,15,15,0,29,0,0,0,0,0
+package_structure_test.py,6,6,6,0,0,0,0,0,0,0
+pgle_test.py,9,0,0,0,9,0,0,0,0,0
+pickle_test.py,22,19,18,1,3,0,0,0,6,0
+pjit_test.py,888,138,138,0,750,0,0,0,0,0
+pmap_test.py,304,213,213,0,91,0,0,0,0,0
+polynomial_test.py,20,20,20,0,0,0,0,0,0,0
+pretty_printer_test.py,13,13,13,0,0,0,0,0,0,0
+profiler_session_test.py,13,13,13,0,0,0,0,0,0,0
+profiler_test.py,24,14,14,0,10,0,0,0,0,0
+python_callback_test.py,187,0,0,0,187,0,0,0,0,0
+pytorch_interoperability_test.py,44,0,0,0,44,0,0,0,0,0
+qdwh_test.py,46,46,46,0,0,0,0,0,118,0
+ragged_collective_test.py,12,1,1,0,11,0,0,0,0,0
+random_impl_test.py,60,60,60,0,0,0,0,0,16,0
+random_lax_test.py,709,649,649,0,60,0,0,0,0,0
+random_test.py,254,238,238,0,16,0,0,0,0,0
+roofline_test.py,161,137,137,0,24,0,0,0,0,0
+scaled_dot_test.py,48,0,0,0,48,0,0,0,0,0
+scaled_matmul_stablehlo_test.py,83,2,2,0,81,0,0,0,4,0
+scheduling_groups_test.py,8,2,2,0,6,0,0,0,0,0
+scipy_fft_test.py,47,46,46,0,1,0,0,0,0,0
+scipy_interpolate_test.py,4,4,4,0,0,0,0,0,0,0
+scipy_ndimage_test.py,16,16,16,0,0,0,0,0,0,0
+scipy_optimize_test.py,14,13,13,0,1,0,0,0,0,0
+scipy_signal_test.py,100,76,76,0,24,0,0,0,0,0
+scipy_spatial_test.py,71,71,71,0,0,0,0,0,0,0
+scipy_stats_test.py,1001,1001,1001,0,0,0,0,0,0,0
+shape_poly_test.py,2553,2440,2436,4,113,0,0,0,23,0
+shard_map_test.py,488,68,68,0,420,0,0,0,0,0
+source_info_test.py,6,6,6,0,0,0,0,0,0,0
+source_mapper_test.py,4,4,4,0,0,0,0,0,0,0
+sourcemap_test.py,23,23,23,0,0,0,0,0,0,0
+sparse_bcoo_bcsr_test.py,445,420,418,2,25,0,0,0,2,0
+sparse_test.py,464,410,410,0,54,0,0,0,46,0
+sparsify_test.py,216,216,216,0,0,0,0,0,0,0
+stack_test.py,2,2,2,0,0,0,0,0,0,0
+state_test.py,0,0,0,0,0,1,0,0,0,0
+stateful_rng_test.py,51,51,51,0,0,0,0,0,0,0
+stax_test.py,71,71,71,0,0,0,0,0,0,0
+string_array_test.py,14,7,7,0,7,0,0,0,0,0
+svd_test.py,92,65,65,0,27,0,0,0,70,0
+traceback_test.py,10,10,10,0,0,0,0,0,2,0
+transfer_guard_test.py,30,30,30,0,0,0,0,0,0,0
+tree_util_test.py,478,454,454,0,24,0,0,0,4,0
+typing_test.py,4,4,4,0,0,0,0,0,0,0
+unary_ops_accuracy_test.py,43,0,0,0,43,0,0,0,0,0
+util_test.py,19,19,19,0,0,0,0,0,6,0
+version_test.py,6,6,6,0,0,0,0,0,0,0
+warnings_util_test.py,5,5,5,0,0,0,0,0,0,0
+x64_context_test.py,25,23,10,13,2,0,0,0,0,0
+xla_bridge_test.py,26,26,26,0,0,0,0,0,0,0
+xla_interpreter_test.py,1,1,1,0,0,0,0,0,0,0
+xla_metadata_test.py,47,47,47,0,0,0,0,0,0,0
+xla_transform_test.py,7,4,0,4,3,0,0,0,0,0
+third_party/scipy/line_search_test.py,7,7,7,0,0,0,0,0,0,0

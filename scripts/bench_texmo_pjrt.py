@@ -23,6 +23,12 @@ forced with `np.asarray` on every output leaf -- `jax.block_until_ready` is a
 no-op on this backend (CLAUDE.md item 9).
 
 Sequential by construction; hold the machine lock around it.
+
+Provenance (release gate, fix round 4): every record carries
+`gate_identity` (METALJAX_GATE_IDENTITY, which gatelib.sh exports -- the
+identity of the bundle + loader the gate pinned), `plugin_path` and
+`run_started` (this run's start, epoch seconds), so the texmo gate report
+refuses a sweep left by another run or binary at the --out path.
 """
 
 import argparse
@@ -63,6 +69,30 @@ from texmo.manager_jax import ManagerJax
 
 set_tokens_dir(str(TEXMO / "tokens"))
 train_set = DataSet(path=str(TEXMO / "data" / "pride.txt"))
+
+
+# The metaljax loader THIS process ran (fix round 5; a copy of
+# scripts/release/plugin_identity.py LOADER_STAMP_SRC -- gatetools_test.py
+# checks the copies agree): the texmo gate compares it with the identity.
+def _mj_loader_stamp():
+    import hashlib, importlib.util, sys
+    m = sys.modules.get("jax_plugins.metal")
+    f = getattr(m, "__file__", None) if m is not None else None
+    imported = f is not None
+    if f is None:
+        try:
+            s = importlib.util.find_spec("jax_plugins.metal")
+            f = s.origin if s is not None else None
+        except Exception:
+            f = None
+    sha = None
+    if f:
+        try:
+            with open(f, "rb") as fh:
+                sha = hashlib.sha256(fh.read()).hexdigest()
+        except OSError:
+            pass
+    return {"file": f, "sha256": sha, "imported": imported}
 
 
 def read_configs(path):
@@ -168,13 +198,21 @@ def main():
 
     Path(ns.out).parent.mkdir(parents=True, exist_ok=True)
     n_ok = n_err = 0
-    print(f"# platform={jax.default_backend()} plugin="
+    started = time.time()
+    stamp = {"gate_identity": os.environ.get("METALJAX_GATE_IDENTITY"),
+             "plugin_path": os.environ.get("METALJAX_PLUGIN_PATH"),
+             "run_started": round(started, 3)}
+    platform = jax.default_backend()     # initialises the backends
+    stamp["loader"] = _mj_loader_stamp()
+    print(f"# platform={platform} plugin="
           f"{os.environ.get('METALJAX_PLUGIN_PATH', '(default)')} "
+          f"identity={stamp['gate_identity'] or '(none)'} "
           f"configs={len(rows)} steps={ns.steps}", flush=True)
     with open(ns.out, "w") as f:
         for row in rows:
             rec = dict(row)
             rec["platform"] = jax.default_backend()
+            rec.update(stamp)
             t0 = time.perf_counter()
             manager = None
             try:

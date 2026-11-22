@@ -46,7 +46,10 @@ until mkdir "$LOCK" 2>/dev/null; do
   [ $w -eq 0 ] && say "lock: waiting for $LOCK ..."
   sleep 20; w=$((w+20)); [ $w -ge 43200 ] && { say "lock: gave up"; exit 75; }
 done
-trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT
+# owner file + owner-checked removal (the machine-lock protocol): the trap
+# is installed only now that this process holds the lock
+echo "$$ $0" > "$LOCK/owner"
+trap '[ "$(cat "$LOCK/owner" 2>/dev/null)" = "$$ $0" ] && { rm -f "$LOCK/owner"; rmdir "$LOCK" 2>/dev/null; }' EXIT
 say "lock acquired after ${w}s; rungs=$STEPS; native=$NATIVE"
 
 settle() {   # the machine has to be recovered before anything is measured

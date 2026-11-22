@@ -15,9 +15,15 @@ py3-none-macosx_14_0_arm64 serves every supported interpreter.
 
 Release rule 1 (every number in a release table comes from the release
 binary) is why a PREBUILT dylib may be named via METALJAX_NATIVE_DYLIB
-instead of rebuilding: pointing this at the frozen, gated binary makes "the
-wheel ships the binary that was measured" a build-time fact rather than a
-hope.  Without it, bazel builds from `plugin-native/` -- a dev-only path.
+instead of rebuilding, together with METALJAX_VENDORED_MLX for its runtime:
+scripts/build_native_wheel.sh points both at the frozen, gated BUNDLE and
+afterwards verifies the built wheel against the bundle's MANIFEST and the
+gate's identity (scripts/release/plugin_identity.py verify-wheel), which
+makes "the wheel ships the bytes that were measured" a checked fact rather
+than a hope.  Nothing here re-signs or rewrites a dylib: files are copied
+(copyfile) or force-included byte for byte.  Without METALJAX_NATIVE_DYLIB,
+bazel builds from `plugin-native/` -- a dev-only path, never a release
+wheel.
 """
 
 import os
@@ -37,6 +43,17 @@ class CustomBuildHook(BuildHookInterface):
             return
         root = pathlib.Path(self.root)
         self._check_version(root)
+        # A prebuilt (gated) plugin ships only with ITS runtime: the bundle's
+        # mlx/ (scripts/build_native_wheel.sh passes both).  Pairing it with
+        # whatever src/metaljax/lib/mlx holds at build time would ship an MLX
+        # nobody measured (release rule 1).
+        if (os.environ.get("METALJAX_NATIVE_DYLIB")
+                and not os.environ.get("METALJAX_VENDORED_MLX")):
+            raise RuntimeError(
+                "METALJAX_NATIVE_DYLIB names a prebuilt plugin but "
+                "METALJAX_VENDORED_MLX is unset: a release wheel takes the "
+                "plugin AND its MLX runtime from the same frozen bundle "
+                "(scripts/build_native_wheel.sh --bundle ... --gate-dir ...)")
         libdir = root / "src" / "metaljax" / "lib"
         libdir.mkdir(parents=True, exist_ok=True)
         self._place_dylib(root, libdir / NATIVE_DYLIB)

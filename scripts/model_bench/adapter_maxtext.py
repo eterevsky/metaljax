@@ -103,6 +103,30 @@ TOKENIZERS = {
 }
 
 
+# The metaljax loader THIS process ran (fix round 5; a copy of
+# scripts/release/plugin_identity.py LOADER_STAMP_SRC -- gatetools_test.py
+# checks the copies agree): the model gate compares it with the identity.
+def _mj_loader_stamp():
+    import hashlib, importlib.util, sys
+    m = sys.modules.get("jax_plugins.metal")
+    f = getattr(m, "__file__", None) if m is not None else None
+    imported = f is not None
+    if f is None:
+        try:
+            s = importlib.util.find_spec("jax_plugins.metal")
+            f = s.origin if s is not None else None
+        except Exception:
+            f = None
+    sha = None
+    if f:
+        try:
+            with open(f, "rb") as fh:
+                sha = hashlib.sha256(fh.read()).hexdigest()
+        except OSError:
+            pass
+    return {"file": f, "sha256": sha, "imported": imported}
+
+
 def _spec(bench):
     if bench["id"] in SPECS:
         return SPECS[bench["id"]]
@@ -468,6 +492,15 @@ if __name__ == "__main__":
          "model": {"deepseek-v2-lite": "deepseek-ai/DeepSeek-V2-Lite-Chat"}.get(
              ns.bench_id, "Qwen/Qwen3-0.6B")}
     backend = "metaljax" if "metal" in os.environ.get("JAX_PLATFORMS", "") else "cpu"
+    import time
+    started = round(time.time(), 3)
     out = (run_maxtext_train(b, backend) if ns.train
            else run_maxtext(b, backend, ns.prompt, ns.decode_tokens))
+    # provenance for the release gate's model report (fix round 4): the
+    # gate identity, the plugin, this cell's start and the platform jax ran
+    import jax
+    out.update(gate_identity=os.environ.get("METALJAX_GATE_IDENTITY"),
+               plugin_path=os.environ.get("METALJAX_PLUGIN_PATH"),
+               run_started=started, platform=jax.default_backend(),
+               loader=_mj_loader_stamp())
     print("RESULT " + json.dumps({k: v for k, v in out.items() if k != "token_ids"}))

@@ -29,6 +29,30 @@ HERE = Path(__file__).parent
 MANIFEST = json.load(open(HERE / "manifest.json"))
 
 
+# The metaljax loader THIS process ran (fix round 5; a copy of
+# scripts/release/plugin_identity.py LOADER_STAMP_SRC -- gatetools_test.py
+# checks the copies agree): the model gate compares it with the identity.
+def _mj_loader_stamp():
+    import hashlib, importlib.util, sys
+    m = sys.modules.get("jax_plugins.metal")
+    f = getattr(m, "__file__", None) if m is not None else None
+    imported = f is not None
+    if f is None:
+        try:
+            s = importlib.util.find_spec("jax_plugins.metal")
+            f = s.origin if s is not None else None
+        except Exception:
+            f = None
+    sha = None
+    if f:
+        try:
+            with open(f, "rb") as fh:
+                sha = hashlib.sha256(fh.read()).hexdigest()
+        except OSError:
+            pass
+    return {"file": f, "sha256": sha, "imported": imported}
+
+
 def rss_gb():
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**30
 
@@ -319,9 +343,16 @@ def main():
             fn = ADAPTERS[bench["path"]]
 
     t0 = time.monotonic()
+    # provenance (release gate step 4, fix round 4): the gate's identity
+    # (gatelib.sh exports METALJAX_GATE_IDENTITY), the plugin path and this
+    # cell's start; model_gate_report.py refuses records of another identity
+    # or older than the step
     rec = {"id": ns.bench_id, "backend": ns.backend,
            "model": bench["model"], "size_gb": bench.get("size_gb"),
-           "date": time.strftime("%Y-%m-%d")}
+           "date": time.strftime("%Y-%m-%d"),
+           "gate_identity": os.environ.get("METALJAX_GATE_IDENTITY"),
+           "plugin_path": os.environ.get("METALJAX_PLUGIN_PATH"),
+           "run_started": round(time.time(), 3)}
     try:
         rec.update(fn(bench, ns.backend, MANIFEST["prompt"],
                       ns.decode_tokens))
@@ -333,6 +364,15 @@ def main():
         rec["error"] = f"{type(e).__name__}: {e}"[:300]
         traceback.print_exc()
     rec["wall_s"] = round(time.monotonic() - t0, 1)
+    if ns.backend != "mlx":
+        # the platform jax really ran on: a "cpu" leg that ran on metal (an
+        # inherited JAX_PLATFORMS) is a metal-vs-metal token comparison
+        try:
+            import jax
+            rec["platform"] = jax.default_backend()
+        except Exception as e:  # noqa: BLE001 -- recorded
+            rec["platform"] = f"unknown ({type(e).__name__})"
+        rec["loader"] = _mj_loader_stamp()
     for k in ("load_s", "warmup_s"):
         if k in rec:
             rec[k] = round(rec[k], 2)

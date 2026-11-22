@@ -1,18 +1,122 @@
-"""Run the upstream jax test suite against metaljax, one process per file.
+"""Run the pinned upstream jax test suite against metaljax, one process per file.
 
-    .venv/bin/python scripts/run_jax_tests.py <outdir> [--jobs N] [--filter SUBSTR]
+    .venv/bin/python scripts/run_jax_tests.py <outdir> [--jobs N] [--filter SUBSTR]...
+                                             [--tests DIR] [--collect-only]
+                                             [--python PY]
 
-Writes <outdir>/<file>.log per test file, <outdir>/summary.csv with
-per-file counts, and <outdir>/failures.txt with every failing test id
-(the inventory used to drive gap-closure work).
+The suite is the PINNED release's test tree, `jax-v0.12.0.1/tests` (a
+read-only checkout of the jax-v0.12.0.1 tag next to this repo's root; the
+pin and how to move it: notes/jax-0.12-pin.md).  --tests points at another
+tree (an older pin, a scout checkout); the node ids it produces are prefixed
+by that tree's checkout directory name, e.g. "jax-v0.12.0.1/tests/...".
 
-Each file runs in its own process with JAX_PLATFORMS=metal,cpu (metal
-default, CPU available for comparisons), matching how the suite was run
-for the 0.4.x campaigns.
+Each file runs in its own process with JAX_PLATFORMS=metal,cpu (metal the
+default device, CPU available for comparisons), sequentially by default:
+--jobs 1 is load-bearing for a release gate -- parallel runs UNDER-report
+failures (CLAUDE.md roadmap item 20: fft_test showed 3 failures at 4 jobs vs
+5 sequentially).
+
+Outputs under <outdir>:
+  run.json         what ran: tests tree, selection, interpreter, jax/jaxlib,
+                   METALJAX_PLUGIN_PATH, its sha256 and the identity of the
+                   whole measured binary -- plugin + the MLX runtime and
+                   metallib it loads, dlopen-probed, + the metaljax Python
+                   files (loader) the interpreter resolves -- at the start
+                   and the end of the run (scripts/release/
+                   plugin_identity.py; rule 1), and every METALJAX_* /
+                   MJDBG_* / MLX_* / JAX_* / XLA_* variable of the
+                   environment ("env")
+  selection.txt    the selected files, relative to the tests tree
+  <file>.log       pytest's own output per file ("pallas/ops_test.py" ->
+                   "pallas__ops_test.log"; top-level files keep "<stem>.log")
+  <file>.outcomes.json  every report pytest's final line counts, with its
+                   exact node id (observer plugin scripts/pytest_plugin/
+                   mj_outcomes.py, loaded with -p): the PASSED ids, the ids
+                   that ran, exact FAILED/ERROR ids, and the per-TEST
+                   verdict (a test with a failed subtest is FAILED)
+  summary.csv      per-file counts PARSED FROM PYTEST'S OWN FINAL LINE, plus
+                   rc, seconds and `complete` (1 = the final line was found)
+  failures.txt     every FAILED test id: a "FAILED <id>" line, or a parent
+                   test with any failed subtest ("SUBFAILED ... <id>"; the
+                   ids come from the outcomes record, keyed by the parent)
+  errors.txt       every ERROR node id (setup/teardown/collection errors)
+
+Accounting (fixed 2026-11-21).  The counts are pytest's: the runner parses
+the final summary line ("1 failed, 2 passed, 33 skipped, 33 errors in
+0.36s") of each file and nothing else.  The previous parser only looked at
+lines containing " passed" / " failed" / " error", so a file whose tests
+were all skipped ("24 skipped in 0.2s") contributed 0 skips -- 712 skips
+missing from the 2026-11-11 census.  pytest runs with -rfE so that ERROR
+node ids are listed next to FAILED ones (with -rf alone the 33 teardown
+errors of compilation_cache_test were counted but never named).  A file
+whose final line is missing (timeout, crash, truncated log) is marked
+complete=0; the release gate treats it as INCOMPLETE, never as a pass.
+Node ids contain spaces; the short-summary parser keeps them whole (fix
+round 2, see SHORT_RE), and jax_suite_diff.py requires its ids and counts
+to equal the outcomes plugin's.  Subtests (fix round 3; what pytest 9.1.1
+reports is measured in scripts/pytest_plugin/mj_outcomes.py): pytest's
+counts are REPORT counts -- a unittest `self.subTest` failure is a
+SUBFAILED report counted under "failed" while its parent's own report is
+counted under "passed", with no FAILED line for the parent.  The gate's
+verdicts and its per-file baseline are TEST-level (mj_outcomes.test_level):
+such a parent is one FAILED test, keyed by its parent id; the report counts
+are kept only to reconcile with pytest's final line, which they do exactly
+(fix round 4: "N subtests passed" included).  Skipped subtests leave their
+parent "passed", so the baseline also carries the file's executed and
+skipped SUBTEST counts (sub_executed / sub_skipped).
+
+Which directories run.  Upstream's own pytest CI runs `pytest tests examples`
+recursively (jax-v0.12.0.1/ci/run_pytest_cpu.sh:62, run_pytest_cuda.sh:113),
+so subdirectories are part of the ordinary suite there.  Each subdirectory
+of the pinned tree that holds collectable files (pytest's default
+`*_test.py` / `test_*.py`) is decided here.  Evidence, measured 2026-11-21 on
+main's binary (frozen-j012-merge15-69d44675), per file with this runner's
+run_file, JAX_PLATFORMS=metal,cpu -- logs in
+~/.cache/metaljax-bench/logs/jax0120/gatetools/subdirs/ (perfile/, collect*):
+
+  INCLUDED (real coverage for a non-CPU PJRT backend):
+    third_party/  scipy's line-search tests (third_party/scipy/
+                  line_search_test.py) against jax.scipy.optimize, executed
+                  on the default device: 7 collected, 7 passed on Metal.
+  EXCLUDED (cannot exercise this backend; nothing here is a hidden failure
+  of a feature metaljax claims):
+    pallas/       64 files, 10,276 collected.  Pallas kernels have no Metal
+                  lowering: every test that reaches pallas_call fails with
+                  "MLIR translation rule for primitive 'pallas_call' not
+                  found for platform metal" (64 tests; the same tests SKIP on
+                  CPU, whose interpret-mode classes require a CPU device);
+                  15 files do not import outside Bazel (jax._src.pallas.
+                  pallas_test_util / jax._src.hypothesis_test_util are not in
+                  the jax wheel, or `hypothesis`); the 471 that pass are
+                  trace-/numpy-level utilities (fuser, splash-attention
+                  masks, cost estimates) that never run a kernel.  Whether
+                  to gate on Pallas-on-Metal at all is Oleg's call.
+    mosaic/       Mosaic GPU: 144 pass (a pure-Python constraint solver),
+                  52 skip, 7 files error on import (CUDA-only dialect).
+    multiprocess/ 195 collected, all skip ("Test requires multiple
+                  processes"): needs jax's multi-process launcher.
+    thunky/       50 collected, all skip ("requires a GPU backend"):
+                  XLA:GPU ThunkExecutor programs.
+    numerics/     every file calls pytest.skip("Only runs under Bazel",
+                  allow_module_level=True): 10 skipped, nothing collected.
+    filecheck/    `*.filecheck.py` lit tests; pytest never collects them.
+  (config/, notebooks/, testdata/ hold no test files.)
+  examples/ (the other half of upstream's `pytest tests examples`) was
+  considered and adds nothing: its only test files are examples/ffi/tests/*,
+  which upstream's own pytest config excludes (jax-v0.12.0.1/pyproject.toml
+  addopts `--ignore='examples/ffi'`).
+
+A subdirectory that appears in a future pinned tree and is in neither list
+stops the runner with an error: decide it here, with evidence, rather than
+silently running or dropping it.  No test is deselected and no test's
+behaviour is changed.
 """
 
 import argparse
 import csv
+import hashlib
+import importlib.util
+import json
 import os
 import re
 import subprocess
@@ -22,16 +126,69 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-# Default: the reference clone (~HEAD of 2026-07-23, slightly ahead of the
-# jax release we pin — expect version-skew failures). Point --tests at
-# jax-v0.11.2/tests for the exact-release suite (the pin since 2026-09-22).
-TESTS = ROOT / "jax" / "tests"
-# METALJAX_TEST_PY overrides the interpreter (e.g. a venv with a newer
-# jax/jaxlib, to run the next pinned release before main's venv moves).
-PY = Path(os.environ.get("METALJAX_TEST_PY", ROOT / ".venv" / "bin" / "python"))
+PIN_DIR = "jax-v0.12.0.1"           # the pinned checkout (notes/jax-0.12-pin.md)
 
-COUNT_RE = re.compile(
-    r"(\d+) (passed|failed|skipped|error|errors|xfailed|xpassed)")
+SUBDIRS_INCLUDED = ("third_party",)
+SUBDIRS_EXCLUDED = {   # reasons and evidence: the module docstring
+    "pallas": "no Pallas lowering for metal; Bazel-only helpers",
+    "mosaic": "Mosaic GPU: CUDA-only dialect and runtime",
+    "multiprocess": "needs jax's multi-process launcher; all skip",
+    "thunky": "XLA:GPU ThunkExecutor programs; all skip",
+    "numerics": "module-level skip 'Only runs under Bazel'",
+    "filecheck": "lit/FileCheck *.filecheck.py; not pytest-collectable",
+}
+
+
+def main_checkout_root():
+    """The primary checkout (a git worktree has no jax-v*/ of its own)."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(ROOT), "rev-parse", "--path-format=absolute",
+             "--git-common-dir"], capture_output=True, text=True, timeout=30)
+        if out.returncode == 0 and out.stdout.strip():
+            return Path(out.stdout.strip()).parent
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ROOT
+
+
+def default_tests_dir():
+    for base in (ROOT, main_checkout_root()):
+        p = base / PIN_DIR / "tests"
+        if p.is_dir():
+            return p
+    return ROOT / PIN_DIR / "tests"
+
+
+def resolve_tests_dir(arg):
+    if not arg:
+        return default_tests_dir()
+    p = Path(arg)
+    if p.is_absolute():
+        return p
+    for base in (Path.cwd(), ROOT, main_checkout_root()):
+        if (base / p).is_dir():
+            return (base / p).resolve()
+    return (Path.cwd() / p).resolve()
+
+
+# --python (what the release gate passes: gatelib's $MJ_PY) or
+# METALJAX_TEST_PY overrides the interpreter (e.g. a venv with a newer
+# jax/jaxlib, to run the next pinned release before main's venv moves).  The
+# gate refuses an inherited METALJAX_TEST_PY (gatelib.sh MJ_ENV_ALLOW), and
+# jax_suite_diff.py requires the run's jax/jaxlib to be the pinned ones.
+def default_python():
+    env = os.environ.get("METALJAX_TEST_PY")
+    if env:
+        return Path(env)
+    for base in (ROOT, main_checkout_root()):
+        p = base / ".venv" / "bin" / "python"
+        if p.exists():
+            return p
+    return ROOT / ".venv" / "bin" / "python"
+
+
+PY = default_python()
 
 # Optional third-party packages the upstream suite imports. Missing ones do
 # not announce themselves: without `flatbuffers`, jax.export's serializer
@@ -43,9 +200,286 @@ COUNT_RE = re.compile(
 OPTIONAL_DEPS = {
     "flatbuffers": "jax.export serialization — export_test, error_check_test "
                    "AOT tests, export_serialization_back_compat_test",
-    "hypothesis": "hypothesis_test_util_test, state_test (also need jax "
-                  "internals newer than 0.11 — expected to stay red)",
+    "hypothesis": "hypothesis_test_util_test, state_test (collection errors "
+                  "without it)",
+    "mpmath": "numerics/ accuracy references",
 }
+
+# ---- pytest output parsing (shared with scripts/release/jax_suite_diff.py)
+
+# pytest's final summary line, -q form:  "1 failed, 2 passed, 3 skipped,
+# 4 errors, 5 subtests passed in 0.36s"  /  "... in 104.20s (0:01:44)"  /
+# "no tests ran in 0.01s".  With verbosity >= 0 it is wrapped in "=".
+FINAL_RE = re.compile(
+    r"^(?:=+ )?(no tests ran|\d+ [a-z][a-z ]*?(?:, \d+ [a-z][a-z ]*?)*)"
+    r" in \d+(?:\.\d+)?s(?: \(\d+:\d\d:\d\d\))?(?: =+)?$")
+PART_RE = re.compile(r"(\d+) ([a-z][a-z ]*)")
+# pytest.terminal.KNOWN_TYPES, singular/plural folded to one column name
+COUNT_KEYS = {
+    "passed": "passed", "failed": "failed", "skipped": "skipped",
+    "error": "errors", "errors": "errors", "xfailed": "xfailed",
+    "xpassed": "xpassed", "deselected": "deselected",
+    "warning": "warnings", "warnings": "warnings",
+    "subtests passed": "subtests_passed", "subtests failed": "subtests_failed",
+    "subtests skipped": "subtests_skipped",
+}
+COLUMNS = ("passed", "failed", "skipped", "errors", "xfailed", "xpassed",
+           "deselected", "warnings", "subtests_passed", "subtests_failed",
+           "subtests_skipped")
+# short-summary lines (-rfE): "FAILED <id> - msg" / "ERROR <id> - msg", or
+# without " - msg" when the id leaves no room on the line (pytest never
+# truncates the id itself).  Node ids CONTAIN SPACES (absl-parameterized
+# names: "test_random_bits_is_pure_map_2d_(2, 3)_P('x', 'y')" -- 445 ids in
+# the 0.12.0.1 selection), so the id is everything up to the first " - "
+# (no collected id contains " - ": checked against the whole-tree
+# --collect-only listing, 2026-11-21) or the whole rest of the line.  (Until
+# fix round 2 the id stopped at the first space: 445 ids collapsed onto 58
+# truncated keys, and a whitelist written from them covered every sibling.)
+# "SUBFAILED(k=v) <id> - msg" / "SUBFAILED[msg] (k=v) <id> - msg" lines
+# (pytest 9 subtests) are counted under "failed" by pytest and carry a
+# free-text description before the id.  For unittest `self.subTest` (what
+# jax uses) the parent gets NO FAILED line of its own -- its report stays
+# "passed" (until fix round 3 this comment claimed the opposite, and such
+# failures could never be new).  So the lines are kept (subfailed_lines) and
+# counted (n_subfailed), the parent ids come from the mj_outcomes plugin
+# (scripts/pytest_plugin/), and jax_suite_diff.py requires every SUBFAILED
+# line to name one of the plugin's subtest-failed parent ids and vice versa.
+SHORT_RE = re.compile(r"^(FAILED|ERROR) (.+?)(?: - .*)?$")
+SUBFAILED_RE = re.compile(r"^SUBFAILED\S* ")
+
+PLUGIN_DIR = ROOT / "scripts" / "pytest_plugin"     # holds mj_outcomes only
+
+
+def parse_pytest_output(text):
+    """-> dict: counts (pytest's own), complete, failed_ids (FAILED lines),
+    error_ids (ERROR lines), n_subfailed / subfailed_lines (SUBFAILED
+    lines), unknown (count words we do not know)."""
+    counts = {k: 0 for k in COLUMNS}
+    complete, unknown = False, []
+    lines = text.splitlines()
+    for line in reversed(lines):
+        m = FINAL_RE.match(line.strip())
+        if not m:
+            continue
+        complete = True
+        if m.group(1) != "no tests ran":
+            for n, word in PART_RE.findall(m.group(1)):
+                word = word.strip()
+                key = COUNT_KEYS.get(word)
+                if key is None:
+                    unknown.append(word)
+                else:
+                    counts[key] = int(n)
+        break
+    failed_ids, error_ids, subfailed_lines = [], [], []
+    for line in lines:
+        if SUBFAILED_RE.match(line):
+            subfailed_lines.append(line)
+            continue
+        m = SHORT_RE.match(line)
+        if not m:
+            continue
+        nid = m.group(2)
+        (error_ids if m.group(1) == "ERROR" else failed_ids).append(nid)
+    return {"counts": counts, "complete": complete, "unknown": unknown,
+            "failed_ids": failed_ids, "error_ids": error_ids,
+            "n_subfailed": len(subfailed_lines),
+            "subfailed_lines": subfailed_lines}
+
+
+def subfailed_line_names(line, nid):
+    """Does a SUBFAILED short-summary line name test `nid`?  The line is
+    "SUBFAILED<desc> <id> - <msg>" or "SUBFAILED<desc> <id>" (the
+    description and the id both may contain spaces), so the id is matched
+    as a whole word ending the line or followed by " - "."""
+    return line.endswith(" " + nid) or (" " + nid + " - ") in line
+
+
+# ---- per-id outcomes (scripts/pytest_plugin/mj_outcomes.py) -------------
+
+OUTCOME_COUNT = {"passed": "passed", "failed": "failed", "skipped": "skipped",
+                 "error": "errors", "xfailed": "xfailed", "xpassed": "xpassed",
+                 "subtests passed": "subtests_passed"}
+
+
+def outcomes_name(rel):
+    return log_name(rel)[:-len(".log")] + ".outcomes.json"
+
+
+def _load_mj_outcomes():
+    """The observer plugin module itself: test_level() is THE subtest rule,
+    shared by the plugin (which records it) and this loader (which
+    re-derives it from the raw reports)."""
+    spec = importlib.util.spec_from_file_location(
+        "mj_outcomes", PLUGIN_DIR / "mj_outcomes.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+MJ_OUTCOMES = _load_mj_outcomes()
+
+# the per-file baseline columns (notes/data/pinned-<pin>-counts.csv).
+# sub_executed / sub_skipped (fix round 4): subtest REPORTS of the file --
+# executed = passed + failed/errored + xfailed subtests, skipped = skipped
+# subtests -- because a test whose self.subTest iterations turn into skips
+# stays "passed" at test level and its lost coverage shows only there.
+TEST_COUNT_FIELDS = ("collected", "executed", "passed", "failed", "skipped",
+                     "errors", "xfailed", "xpassed", "sub_executed",
+                     "sub_skipped")
+SUB_COUNT_FIELDS = ("sub_executed", "sub_skipped")
+
+
+def load_outcomes(path):
+    """-> None (no file / unreadable) or dict:
+         counts   {column: n} -- REPORT counts: every report pytest's final
+                  line counts (subtest reports included), for reconciling
+                  with that line
+         ids      {id: set of categories} of each test's OWN reports, plus
+                  "failed" for a parent with a failed subtest
+         tests    {id: test-level status} (mj_outcomes.test_level)
+         test_counts {TEST_COUNT_FIELDS: n} -- TEST-level per-file counts
+                  (the baseline's columns; errors = pytest's error count)
+         collect  {file id: category} for collection reports
+         failed   TEST-level failed ids: a failed own report OR any failed
+                  subtest (keyed by the parent id)
+         failed_reports  ids with a failed OWN report ("FAILED <id>" lines)
+         subfailed  {parent id: number of failed subtest reports}
+         subskipped {parent id: number of skipped subtest reports}
+         errors   ids with an "error" report (collection errors: file ids)
+         loader   the jax_plugins.metal that pytest process ran (file,
+                  sha256; mj_outcomes' stamp, fix round 5)"""
+    try:
+        d = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return None
+    counts = {k: 0 for k in COLUMNS}
+    ids, collect, failed_reports, errors = {}, {}, set(), set()
+    subfailed, subskipped = {}, {}
+    sub_exec = 0
+    rows = [r for r in d.get("reports", []) if r.get("cat") in OUTCOME_COUNT]
+    for r in rows:
+        cat = r["cat"]
+        counts[OUTCOME_COUNT[cat]] += 1
+        nid = r.get("id") or ""
+        if r.get("when") == "collect":
+            collect[nid] = cat
+            if cat == "error":
+                errors.add(nid)
+            continue
+        if r.get("sub"):
+            if cat in ("failed", "error"):
+                subfailed[nid] = subfailed.get(nid, 0) + 1
+            if cat == "skipped":
+                subskipped[nid] = subskipped.get(nid, 0) + 1
+            elif cat in ("subtests passed", "failed", "error", "xfailed"):
+                sub_exec += 1
+            continue
+        ids.setdefault(nid, set()).add(cat)
+        if cat == "failed":
+            failed_reports.add(nid)
+        elif cat == "error":
+            errors.add(nid)
+    tests = MJ_OUTCOMES.test_level(rows)
+    failed = {i for i, s in tests.items() if s == "failed"}
+    for i in subfailed:
+        ids.setdefault(i, set()).add("failed")
+    tc = {k: 0 for k in TEST_COUNT_FIELDS}
+    for s in tests.values():
+        if s in ("passed", "failed", "xfailed", "xpassed", "skipped"):
+            tc[s] += 1
+    tc["executed"] = tc["passed"] + tc["failed"] + tc["xfailed"] + tc["xpassed"]
+    tc["collected"] = tc["executed"] + tc["skipped"]
+    tc["errors"] = counts["errors"]
+    tc["sub_executed"] = sub_exec
+    tc["sub_skipped"] = sum(subskipped.values())
+    return {"counts": counts, "ids": ids, "tests": tests, "test_counts": tc,
+            "collect": collect, "failed": failed,
+            "failed_reports": failed_reports, "subfailed": subfailed,
+            "subskipped": subskipped,
+            "errors": errors, "collected": d.get("collected"),
+            "exitstatus": d.get("exitstatus"),
+            "recorded_tests": d.get("tests"),
+            # fix round 5: the loader that pytest process ran (its own stamp)
+            "loader": d.get("loader")}
+
+
+# ---- selection ---------------------------------------------------------
+
+def _collectable(p):
+    return p.suffix == ".py" and (p.name.endswith("_test.py")
+                                  or p.name.startswith("test_"))
+
+
+def select_files(tests_dir, name_filter=None):
+    """The runner's selection, as paths relative to tests_dir (sorted).
+
+    Raises SystemExit on a subdirectory holding test files that is neither
+    included nor excluded above."""
+    tests_dir = Path(tests_dir)
+    files = [p.relative_to(tests_dir) for p in tests_dir.glob("*.py")
+             if _collectable(p)]
+    undecided = []
+    for sub in sorted(d for d in tests_dir.iterdir() if d.is_dir()):
+        found = sorted(p for p in sub.rglob("*.py") if _collectable(p))
+        if sub.name in SUBDIRS_INCLUDED:
+            files += [p.relative_to(tests_dir) for p in found]
+        elif sub.name in SUBDIRS_EXCLUDED:
+            continue
+        elif found:
+            undecided.append(f"{sub.name}/ ({len(found)} test files)")
+    if undecided:
+        raise SystemExit(
+            "run_jax_tests.py: undecided test subdirectories in "
+            f"{tests_dir}: {', '.join(undecided)} -- classify them in "
+            "SUBDIRS_INCLUDED / SUBDIRS_EXCLUDED (scripts/run_jax_tests.py "
+            "header) with evidence before running")
+    files = sorted(files, key=lambda p: (len(p.parts) > 1, str(p)))
+    if name_filter:
+        subs = [name_filter] if isinstance(name_filter, str) else name_filter
+        files = [p for p in files if any(f in str(p) for f in subs)]
+    return files
+
+
+def log_name(rel):
+    return "__".join(Path(rel).with_suffix("").parts) + ".log"
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _plugin_identity_mod():
+    spec = importlib.util.spec_from_file_location(
+        "plugin_identity", ROOT / "scripts" / "release" / "plugin_identity.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _identity(plugin):
+    """plugin_identity.identity(plugin, probe, the interpreter's Python
+    side) -- never raises.  The environment is recorded ("env"), not judged
+    here: jax_suite_diff.py judges it, knowing whether the run is a smoke
+    run."""
+    try:
+        mod = _plugin_identity_mod()
+        return mod.identity(plugin, do_probe=True, python=str(PY),
+                            interpreters=[str(PY)], env_check=False)
+    except Exception as e:  # recorded, judged by jax_suite_diff.py
+        return {"identity": None, "problems": [f"identity failed: {e!r}"]}
+
+
+def recorded_env():
+    """Every METALJAX_* / MJDBG_* / MLX_* / JAX_* / XLA_* variable."""
+    try:
+        return _plugin_identity_mod().recorded_env()
+    except Exception as e:
+        return {"<error>": repr(e)}
 
 
 def missing_optional_deps():
@@ -61,17 +495,32 @@ def missing_optional_deps():
     return {n: OPTIONAL_DEPS[n] for n in out.stdout.split()}
 
 
-def run_file(path: Path, outdir: Path, timeout: int):
+def run_file(rel, tests_dir, outdir, timeout, collect_only=False):
+    # pytest prints node ids relative to its working directory: run from the
+    # directory that CONTAINS the checkout, so every id reads
+    # "<checkout>/tests/<file>.py::..." wherever this script lives.
+    cwd = tests_dir.parent.parent
+    arg = str(tests_dir.relative_to(cwd) / rel)
     env = dict(os.environ)
     env["JAX_PLATFORMS"] = "metal,cpu"
     env.setdefault("JAX_ENABLE_X64", "0")
+    cmd = [str(PY), "-m", "pytest", arg, "-q", "--tb=no", "-rfE",
+           "-p", "no:cacheprovider", "--color=no"]
+    if collect_only:
+        cmd.append("--collect-only")
+    else:
+        # per-id outcomes (observer plugin; appended LAST to PYTHONPATH so
+        # nothing a test imports can resolve to it)
+        oc = outdir / outcomes_name(rel)
+        oc.unlink(missing_ok=True)
+        env["MJ_OUTCOMES_OUT"] = str(oc)
+        env["PYTHONPATH"] = os.pathsep.join(
+            [x for x in (env.get("PYTHONPATH"), str(PLUGIN_DIR)) if x])
+        cmd += ["-p", "mj_outcomes"]
     t0 = time.perf_counter()
     try:
-        proc = subprocess.run(
-            [str(PY), "-m", "pytest", str(path), "-q", "--tb=no", "-rf",
-             "-p", "no:cacheprovider"],
-            capture_output=True, text=True, env=env, timeout=timeout,
-            cwd=str(ROOT))
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=env,
+                              timeout=timeout, cwd=str(cwd))
         out = proc.stdout + proc.stderr
         rc = proc.returncode
     except subprocess.TimeoutExpired as e:
@@ -83,49 +532,97 @@ def run_file(path: Path, outdir: Path, timeout: int):
         out = _txt(e.stdout) + _txt(e.stderr) + f"\n\nTIMEOUT {timeout}s\n"
         rc = -9
     dt = time.perf_counter() - t0
-    (outdir / (path.stem + ".log")).write_text(out)
-
-    counts = {}
-    for line in out.splitlines()[::-1]:
-        if " passed" in line or " failed" in line or " error" in line:
-            found = COUNT_RE.findall(line)
-            if found:
-                for n, kind in found:
-                    kind = "errors" if kind == "error" else kind
-                    counts[kind] = int(n)
-                break
-    fails = [ln.split(" - ")[0].removeprefix("FAILED ").removeprefix("ERROR ").strip()
-             for ln in out.splitlines()
-             if ln.startswith("FAILED ") or ln.startswith("ERROR ")]
-    return {
-        "file": path.name,
-        "passed": counts.get("passed", 0),
-        "failed": counts.get("failed", 0),
-        "skipped": counts.get("skipped", 0),
-        "errors": counts.get("errors", 0),
-        "rc": rc,
-        "seconds": round(dt, 1),
-    }, fails
+    (outdir / log_name(rel)).write_text(out)
+    if collect_only:
+        # --collect-only prints ids relative to pytest's rootdir (the
+        # checkout, whose pyproject.toml holds the pytest config), while the
+        # run's short summary prints them relative to the working directory:
+        # prefix the checkout name so both read "<checkout>/tests/...".
+        ids = [ln.strip() for ln in out.splitlines() if "::" in ln
+               and not ln.startswith(("ERROR", "FAILED"))]
+        rootrel = tests_dir.name + "/"
+        ids = [f"{tests_dir.parent.name}/{i}" if i.startswith(rootrel) else i
+               for i in ids]
+        return {"file": str(rel), "collected": len(ids), "rc": rc,
+                "seconds": round(dt, 1)}, ids
+    p = parse_pytest_output(out)
+    # failures.txt lists TEST-level failures: the outcomes record's (a
+    # parent with a failed unittest subTest has no FAILED line), falling
+    # back to the FAILED lines when the record is missing (the gate's diff
+    # calls such a file INCOMPLETE anyway)
+    o = load_outcomes(outdir / outcomes_name(rel))
+    p["test_failed_ids"] = (sorted(o["failed"]) if o is not None
+                            else list(p["failed_ids"]))
+    row = {"file": str(rel), **p["counts"], "rc": rc,
+           "seconds": round(dt, 1), "complete": int(p["complete"])}
+    return row, p
 
 
 def main():
+    global PY
     ap = argparse.ArgumentParser()
     ap.add_argument("outdir")
-    ap.add_argument("--jobs", type=int, default=3)
-    ap.add_argument("--filter", default=None,
-                    help="only files whose name contains this")
+    ap.add_argument("--jobs", type=int, default=1,
+                    help="parallel files (default 1; a gate must use 1)")
+    ap.add_argument("--filter", action="append", default=None,
+                    help="only files whose relative path contains this "
+                         "(repeatable: any of them)")
     ap.add_argument("--timeout", type=int, default=3600)
     ap.add_argument("--tests", default=None,
-                    help="alternate tests directory (e.g. jax-v0.11.2/tests)")
+                    help=f"tests tree (default: {PIN_DIR}/tests)")
+    ap.add_argument("--collect-only", action="store_true",
+                    help="collect each selected file, write collected.txt")
+    ap.add_argument("--python", default=None,
+                    help="interpreter that runs pytest (default: "
+                         "$METALJAX_TEST_PY, else the checkout's .venv)")
     args = ap.parse_args()
+    if args.python:
+        PY = Path(args.python)
 
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
-    tests_dir = Path(args.tests) if args.tests else TESTS
-    files = sorted(p for p in tests_dir.glob("*_test.py"))
-    if args.filter:
-        files = [p for p in files if args.filter in p.name]
-    print(f"{len(files)} test files, {args.jobs} jobs -> {outdir}", flush=True)
+    tests_dir = resolve_tests_dir(args.tests)
+    if not tests_dir.is_dir():
+        sys.exit(f"run_jax_tests.py: no tests tree at {tests_dir}")
+    files = select_files(tests_dir, args.filter)
+    print(f"{len(files)} test files from {tests_dir}, {args.jobs} jobs "
+          f"-> {outdir}", flush=True)
+    (outdir / "selection.txt").write_text(
+        "".join(f"{p}\n" for p in files))
+
+    plugin = os.environ.get("METALJAX_PLUGIN_PATH") or None
+    ident = _identity(plugin) if plugin and not args.collect_only else None
+    meta = {
+        "tests_dir": str(tests_dir),
+        "tests_prefix": f"{tests_dir.parent.name}/{tests_dir.name}",
+        "filter": args.filter, "jobs": args.jobs,
+        "collect_only": args.collect_only,
+        "subdirs_included": list(SUBDIRS_INCLUDED),
+        "subdirs_excluded": SUBDIRS_EXCLUDED,
+        "python": str(PY),
+        "metaljax_plugin_path": plugin,
+        "metaljax_plugin_sha256": (sha256(plugin) if plugin
+                                   and Path(plugin).is_file() else None),
+        # the plugin AND the MLX runtime + metallib it loads, resolved and
+        # dlopen-probed (scripts/release/plugin_identity.py); re-taken at the
+        # end of the run as plugin_identity_end
+        "plugin_identity": ident,
+        "pythonpath": os.environ.get("PYTHONPATH"),
+        # behaviour-changing knobs are refused by plugin_identity (problems
+        # in the identity record); everything in these families is recorded
+        "env": recorded_env(),
+        "started": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "n_files": len(files),
+    }
+    try:
+        meta["versions"] = subprocess.run(
+            [str(PY), "-c", "import jax,jaxlib,numpy,ml_dtypes,pytest;"
+             "print(jax.__version__,jaxlib.__version__,numpy.__version__,"
+             "ml_dtypes.__version__,pytest.__version__)"],
+            capture_output=True, text=True, timeout=300).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        meta["versions"] = None
+    (outdir / "run.json").write_text(json.dumps(meta, indent=1) + "\n")
 
     missing = missing_optional_deps()
     if missing:
@@ -138,38 +635,70 @@ def main():
         print(f"\n{banner}\n", flush=True)
         (outdir / "preflight.txt").write_text(banner + "\n")
 
-    rows, all_fails = [], []
-    done = 0
+    if args.collect_only:
+        rows, all_ids = [], []
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            futs = [(p, pool.submit(run_file, p, tests_dir, outdir,
+                                    args.timeout, True)) for p in files]
+            for i, (p, fut) in enumerate(futs, 1):
+                row, ids = fut.result()
+                rows.append(row)
+                all_ids.extend(ids)
+                print(f"[{i}/{len(files)}] {row['file']:48s} "
+                      f"collected={row['collected']:6d} rc={row['rc']}",
+                      flush=True)
+        (outdir / "collected.txt").write_text("".join(f"{i}\n" for i in all_ids))
+        with open(outdir / "collect_summary.csv", "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+            w.writeheader()
+            w.writerows(rows)
+        print(f"\nCOLLECTED {len(all_ids)} ids in {len(files)} files")
+        return 0
+
+    rows, all_fails, all_errors = [], [], []
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        futs = {pool.submit(run_file, p, outdir, args.timeout): p
-                for p in files}
-        for fut in futs:
-            pass
-        for fut, path in list(futs.items()):
-            row, fails = fut.result()
+        futs = [(p, pool.submit(run_file, p, tests_dir, outdir, args.timeout))
+                for p in files]
+        for i, (p, fut) in enumerate(futs, 1):
+            row, parsed = fut.result()
             rows.append(row)
-            all_fails.extend(fails)
-            done += 1
-            print(f"[{done}/{len(files)}] {row['file']:44s} "
+            all_fails.extend(parsed["test_failed_ids"])
+            all_errors.extend(parsed["error_ids"])
+            flag = "" if row["complete"] else "  INCOMPLETE (no final line)"
+            print(f"[{i}/{len(files)}] {row['file']:48s} "
                   f"pass={row['passed']:5d} fail={row['failed']:4d} "
                   f"skip={row['skipped']:4d} err={row['errors']:3d} "
-                  f"{row['seconds']:6.1f}s", flush=True)
+                  f"{row['seconds']:6.1f}s{flag}", flush=True)
 
-    rows.sort(key=lambda r: -r["failed"])
+    rows.sort(key=lambda r: (-r["failed"], r["file"]))
     with open(outdir / "summary.csv", "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
         w.writeheader()
         w.writerows(rows)
-    (outdir / "failures.txt").write_text("\n".join(sorted(all_fails)) + "\n")
+    (outdir / "failures.txt").write_text(
+        "".join(f"{i}\n" for i in sorted(set(all_fails))))
+    (outdir / "errors.txt").write_text(
+        "".join(f"{i}\n" for i in sorted(set(all_errors))))
 
-    tot = {k: sum(r[k] for r in rows)
-           for k in ("passed", "failed", "skipped", "errors")}
-    total = tot["passed"] + tot["failed"]
+    if plugin:
+        meta["plugin_identity_end"] = _identity(plugin)
+        meta["finished"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        (outdir / "run.json").write_text(json.dumps(meta, indent=1) + "\n")
+
+    tot = {k: sum(r[k] for r in rows) for k in COLUMNS}
+    incomplete = [r["file"] for r in rows if not r["complete"]]
+    executed = tot["passed"] + tot["failed"]
     print(f"\nTOTAL passed={tot['passed']} failed={tot['failed']} "
           f"skipped={tot['skipped']} errors={tot['errors']} "
-          f"-> {100.0 * tot['passed'] / max(total, 1):.2f}% pass")
-    print(f"failing ids: {len(all_fails)} -> {outdir}/failures.txt")
+          f"xfailed={tot['xfailed']} xpassed={tot['xpassed']} "
+          f"-> {100.0 * tot['passed'] / max(executed, 1):.2f}% pass")
+    print(f"failing ids: {len(set(all_fails))} -> {outdir}/failures.txt; "
+          f"error ids: {len(set(all_errors))} -> {outdir}/errors.txt")
+    if incomplete:
+        print(f"INCOMPLETE files (no pytest final line): {len(incomplete)}: "
+              + ", ".join(incomplete))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
