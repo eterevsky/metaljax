@@ -32,10 +32,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "absl/status/status.h"
 #include "metal/metal_stream.h"
 #include "mlx/mlx.h"
 
@@ -65,7 +67,11 @@ int main() {
   const int n_threads = EnvInt("BINDRACE_THREADS", 1200);
   const int wave = EnvInt("BINDRACE_WAVE", 8);
 
-  metaljax::BindThread();
+  if (absl::Status bound = metaljax::BindThread(); !bound.ok()) {
+    std::printf("FAIL the main thread's BindThread: %s\n",
+                bound.ToString().c_str());
+    return 1;
+  }
   {
     metaljax::SubmissionGuard g = metaljax::SubmissionLock();
     mx::eval(mx::ones({4}));
@@ -77,7 +83,12 @@ int main() {
   std::string first_miss;
 
   std::thread evaluator([&] {
-    metaljax::BindThread();
+    if (absl::Status bound = metaljax::BindThread(); !bound.ok()) {
+      misses.fetch_add(1);
+      std::lock_guard<std::mutex> l(text_mu);
+      first_miss = std::string(bound.message());
+      return;
+    }
     const mx::Stream s = mx::default_stream(mx::Device::gpu);
     const mx::array x = mx::arange(64, mx::float32);
     long long iter = 0;
@@ -121,7 +132,9 @@ int main() {
     for (int j = 0; j < wave && started < n_threads; j++, started++) {
       batch.emplace_back([&, k = started] {
         try {
-          metaljax::BindThread();
+          // A refused bind is a status now; counted with the throws below.
+          if (absl::Status bound = metaljax::BindThread(); !bound.ok())
+            throw std::runtime_error(std::string(bound.message()));
           metaljax::SubmissionGuard g = metaljax::SubmissionLock();
           mx::array r = mx::multiply(mx::arange(4, mx::float32),
                                      mx::array(static_cast<float>(k)));

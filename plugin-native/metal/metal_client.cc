@@ -34,6 +34,7 @@ Licensed under the Apache License, Version 2.0.
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/Bytecode/BytecodeWriter.h"
 #include "mlir/Support/LogicalResult.h"
+#include "metal/metal_attempt.h"
 #include "metal/metal_buffer.h"
 #include "metal/metal_dtypes.h"
 #include "metal/metal_executable.h"
@@ -665,6 +666,20 @@ absl::Status ApplyCompileOptionLayouts(const xla::CompileOptions& options,
   return apply(*result, lowered.results[0], "result 0");
 }
 
+// The staging block this thread is handing MLX's alien-buffer constructor
+// right now, and whether the constructor already freed it -- through
+// `FreeStage`, the deleter it is given -- before it threw
+// (BufferFromHostBuffer, "WHO OWNS THE STAGING BLOCK").  The deleter runs
+// on whatever thread drops the array's last reference, later; only a free
+// of the block in flight on THIS thread, inside the constructor, is noted.
+thread_local void* t_stage_in_flight = nullptr;
+thread_local bool t_stage_freed = false;
+
+void FreeStage(void* p) {
+  if (p == t_stage_in_flight) t_stage_freed = true;
+  std::free(p);
+}
+
 }  // namespace
 
 absl::StatusOr<std::unique_ptr<xla::PjRtBuffer>>
@@ -695,7 +710,16 @@ MetalClient::BufferFromHostBuffer(
         "metaljax: byte_strides rank does not match dims.");
   }
 
-  BindThread();
+  // A thread's first entry can be refused its MLX stream (metal_stream.h
+  // BindThread: Metal would not make a command queue).  That is the machine
+  // saying no, not a bad argument, so it runs the callback as the governor's
+  // refusal and the staging failures below do -- the caller's host buffer is
+  // no longer ours to read, though nothing was copied -- where an argument
+  // error (above, and the dimension check below) returns without it.
+  if (absl::Status bound = BindThread(); !bound.ok()) {
+    if (on_done_with_host_buffer) std::move(on_done_with_host_buffer)();
+    return bound;
+  }
   SubmissionGuard submission = SubmissionLock();
   mx::Shape shape;
   shape.reserve(dims.size());
@@ -711,32 +735,70 @@ MetalClient::BufferFromHostBuffer(
 
   xla::PjRtMemorySpace* space =
       memory_space != nullptr ? memory_space : memory_spaces_.front();
-  auto wrap = [&](mx::array array) {
-    array.eval();  // honestly ready before the buffer is handed out
-    // ...and the governor told: a big transfer is read again now that it is
-    // resident (runtime/memory.cc `governor_resident`, which names every
-    // admit site and why this one is not `governed_copy`).
-    governor_resident(static_cast<int64_t>(array.nbytes()));
-    // Every transfer this plugin makes funnels through here, which is what
-    // makes this the honest place to charge the ingest cadence (runtime.cc
-    // `ingest_account`): the bytes counted are the ones the device is now
-    // holding, after the wire has been narrowed or a grid decoded. The
-    // staging block is already gone or already the array's storage by now --
-    // and there is nothing lazy left to pin it, since the eval above is the
-    // one every ingest path takes.
-    ingest_account(static_cast<int64_t>(array.nbytes()));
+  // THE MLX WORK, and what it throws (the no-panic contract).  Making the
+  // array allocates -- the staged path's fallback copy below, `mx::zeros`'s
+  // scalar -- so at Metal's live-buffer cap, or on a machine whose newBuffer
+  // refuses, MLX throws; and an exception out of here crosses the PJRT C API,
+  // which does not catch (jax raised a bare `RuntimeError: [malloc] Unable to
+  // allocate 256 bytes.` for a 64-element device_put:
+  // logs/jax0120/donfollow/p1/allocprobe.log).  So the array is made in one
+  // guarded step and settled in another (metal_attempt.h `Attempted`: the
+  // mapping every byte exit uses, RESOURCE_EXHAUSTED for the machine saying
+  // no), because the two failures own the staging block differently -- see
+  // the staged path at the end.  The callback runs exactly once on every way
+  // out from here on; only the argument errors above return without it.
+  //
+  // The governor's admit (below) is not undone on a failure: the admitted
+  // bytes over-state until the next reading, which is bookkeeping only and
+  // the documented behaviour of a failed copy (program.h `governed_copy`).
+  std::optional<mx::array> array;
+  auto wrap = [&]() -> absl::StatusOr<std::unique_ptr<xla::PjRtBuffer>> {
+    absl::Status settled = Attempted("a host transfer", [&] {
+      array->eval();  // honestly ready before the buffer is handed out
+      // ...and the governor told: a big transfer is read again now that it
+      // is resident (runtime/memory.cc `governor_resident`, which names
+      // every admit site and why this one is not `governed_copy`).
+      governor_resident(static_cast<int64_t>(array->nbytes()));
+      // Every transfer this plugin makes funnels through here, which is what
+      // makes this the honest place to charge the ingest cadence (runtime.cc
+      // `ingest_account`): the bytes counted are the ones the device is now
+      // holding, after the wire has been narrowed or a grid decoded. The
+      // staging block is already gone or already the array's storage by now
+      // -- and there is nothing lazy left to pin it, since the eval above is
+      // the one every ingest path takes.  Inside the guard with the eval:
+      // the cadence clears MLX's cache and sweeps the page cache, and
+      // nothing it might throw may cross the C API either.
+      ingest_account(static_cast<int64_t>(array->nbytes()));
+    });
+    if (!settled.ok()) {
+      // The array OWNS its storage by now (the staging block wrapped, or
+      // already copied and freed by MLX), so dropping it is the whole
+      // release -- after `Attempted` retired what the eval left encoded,
+      // with the array still alive.
+      array.reset();
+      if (on_done_with_host_buffer) std::move(on_done_with_host_buffer)();
+      return settled;
+    }
     if (on_done_with_host_buffer) std::move(on_done_with_host_buffer)();
     xla::Shape buffer_shape = xla::ShapeUtil::MakeShape(type, dims);
     if (layout.has_value()) *buffer_shape.mutable_layout() = *layout;
     return std::make_unique<MetalBuffer>(this, space, devices_.front(),
                                          std::move(buffer_shape),
-                                         std::move(array));
+                                         *std::move(array));
   };
 
   if (data == nullptr || total == 0) {
     // Never touch a data pointer for an empty transfer: MLX 0.32 can hand out
-    // null-backed zero-size buffers whose access segfaults.
-    return wrap(mx::zeros(shape, wire->device));
+    // null-backed zero-size buffers whose access segfaults.  `zeros` still
+    // allocates (its scalar), so it can be refused like any other array.
+    absl::Status made = Attempted("a host transfer", [&] {
+      array.emplace(mx::zeros(shape, wire->device));
+    });
+    if (!made.ok()) {
+      if (on_done_with_host_buffer) std::move(on_done_with_host_buffer)();
+      return made;
+    }
+    return wrap();
   }
 
   // Stage into wire-format contiguous memory (gathering strides if any), then
@@ -917,8 +979,45 @@ MetalClient::BufferFromHostBuffer(
     std::free(stage);
     stage = out;
   }
-  return wrap(mx::array(static_cast<void*>(stage), shape, wire->device,
-                        [](void* p) { std::free(p); }));
+  // WHO OWNS THE STAGING BLOCK when MLX throws.  MLX's alien-buffer
+  // constructor (mlx/array.cpp, `array(void*, Shape, Dtype, deleter)`, in
+  // vendor/0.32.4) first tries to wrap the block as a no-copy Metal buffer
+  // (`allocator::make_buffer`, which does not check the live-buffer limit:
+  // on macOS 26.5 the wrap takes even a small, unaligned block, and is
+  // refused when the machine refuses buffers, as on 2026-11-07); refused,
+  // it allocates a buffer of its own (`allocator::malloc`, which throws at
+  // the limit and when newBuffer fails), copies, and only then calls the
+  // deleter.  So:
+  //   * the constructor threw -- `array` is still empty, and in every throw
+  //     the tests reach (the fallback's malloc refused) MLX never ran the
+  //     deleter: the block is ours to free (else every refused transfer
+  //     leaks it);
+  //   * it returned -- `array` holds the block (wrapped) or has already freed
+  //     it (copied): from then on, a failure in `wrap` releases it through
+  //     the array, and freeing it here too would be a double free.
+  // The one throw in which MLX HAS freed the block: a bad_alloc in the
+  // wrapped arm's `set_data`, making the shared record.  Since the owning
+  // `allocator::Data` (#4634, vendor/0.32.4) the record's Data -- whose
+  // destructor runs the deleter -- is built before that allocation, so the
+  // unwind releases the wrap and frees the block (on vendor/0.32.0 the Data
+  // was built inside the allocation, and a throw there freed nothing).  So
+  // the deleter itself says (`FreeStage`: a free of the block in flight on
+  // this thread), never the message.  That arm is read from mlx/array.cpp
+  // and mlx/allocator.h, not reached by a test (it needs a ~100-byte
+  // allocation to fail).
+  t_stage_in_flight = stage;
+  t_stage_freed = false;
+  absl::Status made = Attempted("a host transfer", [&] {
+    array.emplace(static_cast<void*>(stage), shape, wire->device, FreeStage);
+  });
+  const bool freed_by_mlx = t_stage_freed;
+  t_stage_in_flight = nullptr;
+  if (!made.ok()) {
+    if (!freed_by_mlx) std::free(stage);
+    if (on_done_with_host_buffer) std::move(on_done_with_host_buffer)();
+    return made;
+  }
+  return wrap();
 }
 
 absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>
@@ -945,6 +1044,34 @@ MetalClient::CompileAndLoad(xla::MaybeOwningMlirModule module,
         "metaljax-native: one device only, asked for ", build.num_replicas(),
         " replicas x ", build.num_partitions(), " partitions"));
   }
+
+  // BOUND FIRST, as every entry point that touches MLX is (metal_stream.h
+  // BindThread), and its refusal returned before the lowering starts.  A
+  // compile is often a thread's first MLX work, and on a never-bound thread
+  // the lowering's MLX work ran on MLX's lazily made default stream: a
+  // thread-LOCAL one (`mx::new_stream`, in that thread's own encoder map),
+  // so a lazy array the lowering kept was evaluable on that thread only (the
+  // residual source of "There is no Stream(gpu, N) in current thread",
+  // notes/bindthread-race-2026-11.md); and with queues refused the compile
+  // asked Metal for two (the lowering's stream, then `retire_after_throw`'s
+  // synchronize making another), left two dead stream entries and returned
+  // INTERNAL ("lowering failed: ... Failed to make new command queue").
+  // Bound, the lowering builds on the thread's cross-thread stream, and a
+  // refusal is the bind's own RESOURCE_EXHAUSTED with one queue asked.  The
+  // price is the bind's: a stream (and a command queue) for every thread
+  // that compiles, kept for the process like every bound thread's.
+  //
+  // Lock order: this thread holds no plugin lock here (CompileAndLoad takes
+  // the submission lock only inside each lowering, below).  A first bind
+  // takes the submission lock itself and gives it back before it returns --
+  // the same acquire-and-release every other entry point's bind makes --
+  // and a bound thread's call is a thread_local test that takes nothing.
+  // Every path that takes the submission lock binds first (or is the first
+  // bind), so a thread arriving here with the lock held -- none is known: a
+  // compile nested in a host callback runs with it yielded, and is bound by
+  // the execute it is nested in -- would be a bound one, taking nothing; the
+  // lock is recursive besides.
+  RETURN_IF_ERROR(BindThread());
 
   // The lowering EVALUATES (the constant fold, the payloads it settles to
   // leaves, kernel probes): MLX work like any other, so it runs under the

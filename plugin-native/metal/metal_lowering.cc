@@ -44,6 +44,7 @@ Licensed under the Apache License, Version 2.0.
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/raw_ostream.h"
 #include "metal/metal_alias.h"
+#include "metal/metal_attempt.h"
 #include "metal/metal_compare.h"
 #include "metal/metal_dtypes.h"
 #include "metal/metal_msl.h"
@@ -13896,15 +13897,19 @@ namespace {
 // payload settle evaluate -- so at Metal's live-buffer cap it fails with the
 // allocator's refusal, which is the machine saying no (RESOURCE_EXHAUSTED,
 // the no-panic contract's clean OOM, as an execute's is: metal_executable.cc
-// RunOnce, metal_buffer.cc `Attempted`), not a lowering bug (INTERNAL).
-// `metal_client.cc CompileAndLoad` collects and retries once on it.  Never a
-// host callback's failure, whose text is the user's.
+// RunOnce, metal_attempt.h `Attempted`), not a lowering bug (INTERNAL).
+// `metal_client.cc CompileAndLoad` collects and retries once on it (on
+// Metal's live-buffer limit).  The rule is the one every PJRT entry point
+// maps by (metal_attempt.h `IsMachineRefusal`): a command queue or a shared
+// event Metal would not make (the lowering's evals each make an event) is
+// the machine saying no here too.  CompileAndLoad binds the
+// thread before it lowers, so a lowering no longer makes a stream (and a
+// queue) of its own; the shared rule keeps the two mappings from drifting
+// apart.  Never a host callback's failure, whose text is the user's.
 absl::Status LoweringFailure(const char* what, const std::exception& e) {
   const std::string msg = absl::StrCat("metaljax-native: ", what, ": ",
                                        e.what());
-  if (!is_host_callback_error(e) &&
-      (is_resource_limit(e) || is_oom(e) ||
-       absl::StrContains(e.what(), "malloc]")))
+  if (!is_host_callback_error(e) && IsMachineRefusal(e))
     return absl::ResourceExhaustedError(msg);
   return absl::InternalError(msg);
 }

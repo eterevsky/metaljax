@@ -12,6 +12,8 @@ Licensed under the Apache License, Version 2.0.
 #include <mutex>
 #include <thread>
 
+#include "absl/status/status.h"
+
 namespace metaljax {
 
 // Give this thread a cross-thread-evaluable default MLX stream, once.
@@ -55,13 +57,32 @@ namespace metaljax {
 // thread ever bound keeps a stream, a CommandEncoder and an MTLCommandQueue
 // in that map for the life of the process (the churn numbers are in the
 // note).
-void BindThread();
+//
+// What it returns: OK once the thread is bound -- after the first call a
+// thread_local test and nothing more.  Making the stream asks Metal for a
+// command queue, and the machine can say no: MLX then throws
+// "[metal::CommandEncoder] Failed to make new command queue.", which out of
+// an entry point would cross the PJRT C API (metal_attempt.h).  So the first
+// arrival returns what MLX threw as a status instead (metal_attempt.h
+// `MlxStatus`: RESOURCE_EXHAUSTED for a queue the device refused, INTERNAL
+// for anything else, such as a Metal device MLX could not set up), and every
+// caller returns it before it touches MLX: `RETURN_IF_ERROR(BindThread())`.
+// A refusal is NOT sticky -- the thread is left unbound (`BoundStreamIndex`
+// -1) and its next entry tries again, and binds once the machine allows it.
+// It leaves nothing half-bound: a stream made whose making-default then
+// threw is kept for the thread's next try, never made twice.  What a refused
+// creation leaves in MLX: one entry in MLX's stream list with no encoder
+// behind it (mlx/stream.cpp appends before the encoder is made, and never
+// takes it back) -- harmless to everything the plugin calls; the note has
+// the count and the audit.
+[[nodiscard]] absl::Status BindThread();
 
 // The index of the MLX stream `BindThread` gave this thread (-1 before it
-// has run here).  What an execute compares the in-flight pins on its outputs
-// with (`array::is_donatable(/*through_stream_pins=*/true)` sees through the
-// pins of the stream it is told about, and only those): the stream every
-// graph this thread evaluates was built on.  A thread-local load, where
+// has bound it: not yet run here, or every try refused).  What an execute
+// compares the in-flight pins on its outputs with
+// (`array::is_donatable(/*through_stream_pins=*/true)` sees through the pins
+// of the stream it is told about, and only those): the stream every graph
+// this thread evaluates was built on.  A thread-local load, where
 // `mx::default_stream(...)` is a lookup in MLX's scheduler.
 int BoundStreamIndex();
 

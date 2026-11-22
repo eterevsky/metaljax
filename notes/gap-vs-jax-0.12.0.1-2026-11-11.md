@@ -174,11 +174,28 @@ fixes are held outside main because they fail on the shipped MLX: `test_cumulati
   known trigger).
 - FIXED 2026-11-12 (notes/bindthread-race-2026-11.md): "no Stream(gpu, N)" INTERNAL and a
   segfault in `get_command_encoder` when a thread entered the plugin for the first time while
-  another evaluated; MLX evaluated during compile without the submission lock. Still possible in
-  principle, no known trigger: the same INTERNAL from a lazy array built on a never-bound
-  compiling thread and evaluated on another.
-- At MLX's buffer cap: a bare `RuntimeError` from `device_put`; INTERNAL at a host callback's
-  operand settle.
+  another evaluated; MLX evaluated during compile without the submission lock. The residual
+  source (a lazy array built on a never-bound compiling thread and evaluated on another; no
+  known trigger) is CLOSED on the putcatch branch (2026-11-22): `CompileAndLoad` binds the
+  thread before it lowers.
+- FIXED on the putcatch branch (2026-11-22, on the v0.32.4 MLX): a bare `RuntimeError` from
+  `device_put` at MLX's buffer cap (now RESOURCE_EXHAUSTED, staging block freed, callback run
+  once), and a thread's first entry refused a Metal command queue -- transfer, execute, host
+  read, device copy or compile -- (now RESOURCE_EXHAUSTED, the thread retries; was MLX's bare
+  text, and INTERNAL for a compile); and Metal refusing the shared event every MLX eval makes
+  -- an execute, a device copy or a compile, on any thread -- (now RESOURCE_EXHAUSTED, was
+  INTERNAL), except that one transient refusal can instead return OK and right: in a
+  program's first execute, with the program's compiled path or generated kernels retired for
+  the rest of the process (an msl-scan program 4.11-4.35x slower afterwards, a counted loop
+  1.19-1.24x; logs/jax0120/putcatch/rebase/review2-failure-paths/cost-C2.log lines 3, 7, 11,
+  15), and at two of the steady-state positions probed (e-C2.log line 3; not timed
+  afterwards). The bindthread note has the rest. The status text starts RESOURCE_EXHAUSTED;
+  jax raises it as a `ValueError` from a steady jit call (q-C2.log lines 3, 7, the `execute`
+  entry; jax-v0.12.0.1/jaxlib/pjit.cc:1143 raises `ValueError` for a failed status of
+  `PjitFunction`'s call), and as a `JaxRuntimeError` from a transfer, a host read, a device
+  copy, a compile and a program's first call (review2-failure-paths/q-C2.log lines 3, 7;
+  e-C2.log line 3, where a pure_callback program's refused calls raised `JaxRuntimeError` at
+  steady state too). Still open: INTERNAL at a host callback's operand settle.
 - Re-entrant execution from a host callback raises or deadlocks; a segfault at interpreter exit
   with daemon threads mid-execute.
 - macOS leaves ~190 bytes of kernel memory per Metal buffer once a process has held more than

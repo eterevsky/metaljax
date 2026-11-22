@@ -354,7 +354,7 @@ int main() {
       //     it while it waits (hangs otherwise: it would keep the lock this
       //     run needs back, waiting for a run that cannot finish)
       waiter = std::thread([&] {
-        metaljax::BindThread();
+        check(metaljax::BindThread().ok(), "the waiter's BindThread");
         metaljax::SubmissionGuard g = metaljax::SubmissionLock();
         waiter_phase = 1;
         p->run({mx::array(0)});

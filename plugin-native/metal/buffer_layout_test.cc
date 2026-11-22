@@ -16,8 +16,10 @@
 // paths of ToLiteral: a plain copy (f32, s8, pred), the widened f64 (stored
 // f32) and the emulated f8e4m3fn (stored as values, re-encoded per element).
 
+#include <dlfcn.h>         // the interposer's no-copy switch
 #include <limits.h>
 #include <mach-o/dyld.h>   // _NSGetExecutablePath
+#include <malloc/malloc.h> // malloc_zone_statistics: the staging-block leak
 #include <stdlib.h>
 #include <unistd.h>
 
@@ -29,6 +31,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -36,8 +39,10 @@
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
+#include "metal/metal_attempt.h"
 #include "metal/metal_buffer.h"
 #include "metal/metal_client.h"
+#include "metal/metal_stream.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlx/memory.h"
 #include "mlx/mlx.h"
@@ -131,6 +136,54 @@ std::string Name(const Case& c, const std::vector<int64_t>& m2m) {
 }
 
 absl::Status Await(xla::Future<> f) { return f.Await(); }
+
+// One host transfer, as the C API's wrapper makes it, with what the plugin
+// owes the caller counted: how many times it ran `on_done_with_host_buffer`
+// (exactly once, on every way out), and the text of anything that escaped as
+// an EXCEPTION -- which through the C API is a bare RuntimeError in jax and
+// std::terminate elsewhere, so here it is a failure, not an abort.
+absl::StatusOr<std::unique_ptr<xla::PjRtBuffer>> Put(
+    xla::PjRtClient* client, const void* data, xla::PrimitiveType type,
+    const std::vector<int64_t>& dims, xla::PjRtMemorySpace* memory,
+    int* callbacks, std::string* escaped) {
+  *callbacks = 0;
+  escaped->clear();
+  try {
+    return client->BufferFromHostBuffer(
+        data, type, dims, std::nullopt,
+        xla::PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+        [callbacks] { ++*callbacks; }, memory, nullptr);
+  } catch (const std::exception& e) {
+    *escaped = e.what();
+    return absl::UnknownError(absl::StrCat("an exception escaped: ", e.what()));
+  }
+}
+
+// Bytes the C allocator holds for this process, every zone: what a leaked
+// staging block (metal_client.cc BufferFromHostBuffer) shows up in.
+int64_t MallocInUse() {
+  malloc_statistics_t st{};
+  malloc_zone_statistics(nullptr, &st);
+  return static_cast<int64_t>(st.size_in_use);
+}
+
+// The interposer's switch that refuses Metal's no-copy wraps
+// (rsrc_limit_interpose.c `metaljax_test_refuse_nocopy`): 0 when it took,
+// -1 when the method could not be swapped, -2 when the interposer is not in
+// this process (it is whenever the cap was lowered).
+int RefuseNoCopy(bool on) {
+  using Fn = int (*)(int);
+  auto fn = reinterpret_cast<Fn>(
+      dlsym(RTLD_DEFAULT, "metaljax_test_refuse_nocopy"));
+  return fn == nullptr ? -2 : fn(on ? 1 : 0);
+}
+
+// ...and how many wraps it has refused so far (-1 without the interposer).
+int NoCopyRefused() {
+  const int* n = static_cast<const int*>(
+      dlsym(RTLD_DEFAULT, "metaljax_test_nocopy_refused"));
+  return n == nullptr ? -1 : __atomic_load_n(n, __ATOMIC_RELAXED);
+}
 
 // A one-argument StableHLO program, compiled by the client the way the C
 // API's wrapper hands it one (a parsed module).  Null on failure, reported.
@@ -630,6 +683,49 @@ int main(int argc, char** argv) {
     }
   }
 
+  // The one mapping every byte entry shares (metal_attempt.h): what MLX
+  // throws when the machine says no is RESOURCE_EXHAUSTED -- the allocator's
+  // refusal as jax met it on 2026-11-07 (newBuffer returned nil:
+  // logs/jax0120/donfollow/p1/allocprobe.log), Metal's live-buffer limit, a
+  // governor refusal, a command queue Metal would not make (a thread's first
+  // bind: bind_refused_test) -- and anything else INTERNAL, each with MLX's
+  // text.
+  // Under the submission lock, as every caller holds it (the mapper retires
+  // the stream first).
+  {
+    Check(metaljax::BindThread().ok(), "the main thread's BindThread");
+    metaljax::SubmissionGuard submission = metaljax::SubmissionLock();
+    struct Want {
+      const char* thrown;
+      absl::StatusCode code;
+    };
+    for (const Want& w :
+         {Want{"[malloc] Unable to allocate 256 bytes.",
+               absl::StatusCode::kResourceExhausted},
+          Want{"[metal::malloc] Resource limit (499000) exceeded.",
+               absl::StatusCode::kResourceExhausted},
+          Want{"metaljax out of memory at a host transfer: past the budget",
+               absl::StatusCode::kResourceExhausted},
+          Want{"[metal::CommandEncoder] Failed to make new command queue.",
+               absl::StatusCode::kResourceExhausted},
+          Want{"[metal::Device] Unable to build metal library from source",
+               absl::StatusCode::kInternal},
+          Want{"There is no Stream(gpu, 7) in current thread.",
+               absl::StatusCode::kInternal}}) {
+      const absl::Status st = metaljax::Attempted(
+          "a unit check", [&] { throw std::runtime_error(w.thrown); });
+      Check(st.code() == w.code &&
+                st.message() ==
+                    absl::StrCat("metaljax: a unit check: ", w.thrown),
+            absl::StrCat("the shared mapper on '", w.thrown, "': ",
+                         st.ToString()));
+      ++checked;
+    }
+    Check(metaljax::Attempted("a unit check", [] {}).ok(),
+          "the shared mapper on work that does not throw");
+    ++checked;
+  }
+
   // MLX's LIMITS (the no-panic contract): an eval MLX cannot allocate for --
   // here at Metal's live-buffer cap, which a long-running worker meets -- is
   // RESOURCE_EXHAUSTED from every byte exit, not an exception through the C
@@ -732,6 +828,72 @@ int main(int argc, char** argv) {
       auto copied_at_cap = (*laid)->CopyToMemorySpace(memory);
       const absl::Status copy_st = copied_at_cap.status();
       copied_at_cap = absl::CancelledError("released");
+      // HOST TRANSFERS at the cap (metal_client.cc BufferFromHostBuffer).
+      // MLX makes a transfer's array by wrapping the staging block as a
+      // no-copy Metal buffer, which the live-buffer limit does not count; a
+      // machine that refuses buffers refuses that wrap too, and MLX then
+      // allocates a buffer of its own and copies -- the allocation that
+      // throws, inside MLX's array constructor, with the staging block not
+      // yet MLX's (2026-11-07: a 64-element device_put raised a bare
+      // `RuntimeError: [malloc] Unable to allocate 256 bytes.`, leaking the
+      // block).  Here the interposer refuses the wrap
+      // (`metaljax_test_refuse_nocopy`) and the cap refuses the fallback:
+      // RESOURCE_EXHAUSTED, the callback run once, nothing leaked -- for a
+      // plain f32 transfer (the 64-element one of 2026-11-07), a decoded f8
+      // grid (its own staging block) and an EMPTY one (`mx::zeros`, whose
+      // scalar allocates; no wrap involved).
+      struct AtCap {
+        const char* name;
+        xla::PrimitiveType type;
+        std::vector<int64_t> dims;
+        const void* data;
+      };
+      const std::vector<float> small(64, 3.0f);
+      const std::vector<uint8_t> f8 = HostValues(xla::F8E4M3FN, 1, n);
+      const std::vector<AtCap> at_cap = {
+          {"f32[64]", xla::F32, {64}, small.data()},
+          {"f8e4m3fn[2,3,4]", xla::F8E4M3FN, dims, f8.data()},
+          {"f32[0]", xla::F32, {0}, small.data()},
+          {"f32[4,0] from null", xla::F32, {4, 0}, nullptr},
+      };
+      const int refusing = RefuseNoCopy(true);
+      const int wraps_refused0 = NoCopyRefused();
+      std::vector<absl::Status> put_st;
+      std::vector<int> put_calls;
+      std::vector<std::string> put_escaped;
+      for (const AtCap& c : at_cap) {
+        int calls = 0;
+        std::string escaped;
+        auto put = Put(client.get(), c.data, c.type, c.dims, memory, &calls,
+                       &escaped);
+        put_st.push_back(put.status());
+        put_calls.push_back(calls);
+        put_escaped.push_back(escaped);
+      }
+      // ...and the staging block is freed when MLX did not take it: the C
+      // allocator's in-use bytes over many refused 256-byte transfers (a
+      // leaked block each would be >= 256 bytes a transfer; a warm-up first,
+      // so first-use allocations do not count).
+      constexpr int kRefused = 4000;
+      int refused_ok = 0, refused_escaped = 0, refused_calls = 0;
+      auto refuse = [&](int times) {
+        for (int i = 0; i < times; i++) {
+          int calls = 0;
+          std::string escaped;
+          auto put = Put(client.get(), small.data(), xla::F32, {64}, memory,
+                         &calls, &escaped);
+          refused_ok += absl::IsResourceExhausted(put.status());
+          refused_escaped += !escaped.empty();
+          refused_calls += calls;
+        }
+      };
+      refuse(64);
+      const int64_t in_use0 = MallocInUse();
+      refused_ok = refused_escaped = refused_calls = 0;
+      refuse(kRefused);
+      const int64_t leaked = MallocInUse() - in_use0;
+      const int wraps_refused = NoCopyRefused() - wraps_refused0;
+      RefuseNoCopy(false);
       absl::Status add_st = absl::OkStatus(), view_st = absl::OkStatus();
       if (warm) {
         add_st = RunOne(add.get(), arg->get(), device).status();
@@ -763,6 +925,47 @@ int main(int argc, char** argv) {
                 gathered.ToString());
       Check(exhausted(copy_st),
             "limit: CopyToMemorySpace at the cap: " + copy_st.ToString());
+      Check(refusing == 0,
+            absl::StrCat("limit: the interposer's no-copy switch (",
+                         refusing, "): the transfer checks below need "
+                         "rsrc_limit_interpose.dylib in the process"));
+      // The positive check that the transfers took MLX's fallback arm: every
+      // non-empty one had its wrap refused (the empty ones never wrap).
+      Check(wraps_refused >= kRefused,
+            absl::StrCat("limit: only ", wraps_refused, " no-copy wraps were "
+                         "refused over ", kRefused, " transfers"));
+      checked += 2;
+      for (size_t k = 0; k < at_cap.size(); k++) {
+        const std::string name =
+            absl::StrCat("limit: a host transfer of ", at_cap[k].name,
+                         " at the cap");
+        Check(put_escaped[k].empty(),
+              name + " threw through the PJRT boundary: '" + put_escaped[k] +
+                  "'");
+        Check(exhausted(put_st[k]), name + ": " + put_st[k].ToString());
+        Check(put_calls[k] == 1,
+              absl::StrCat(name, " ran on_done_with_host_buffer ",
+                           put_calls[k], " times, not once"));
+        checked += 3;
+      }
+      std::printf("limit: %d refused 256-byte transfers: %d "
+                  "RESOURCE_EXHAUSTED, %d escaped, %d callbacks, malloc "
+                  "in-use %+lld bytes\n",
+                  kRefused, refused_ok, refused_escaped, refused_calls,
+                  static_cast<long long>(leaked));
+      Check(refused_ok == kRefused && refused_escaped == 0 &&
+                refused_calls == kRefused,
+            absl::StrCat("limit: refused transfers: ", refused_ok,
+                         " RESOURCE_EXHAUSTED, ", refused_escaped,
+                         " escaped, ", refused_calls, " callbacks, of ",
+                         kRefused));
+      // A leaked block a transfer is >= 256 bytes each (1 MB here); a
+      // sixteenth of that is room for the allocator's own drift.
+      Check(leaked < int64_t{kRefused} * 256 / 16,
+            absl::StrCat("limit: refused transfers leaked their staging "
+                         "blocks: malloc in-use grew ",
+                         leaked, " bytes over ", kRefused, " of them"));
+      checked += 2;
       if (warm) {
         Check(exhausted(add_st),
               "limit: an execute at the cap: " + add_st.ToString());
@@ -781,6 +984,40 @@ int main(int argc, char** argv) {
       for (int64_t i = 0; twos && i < 64 * 64; i++)
         twos = vlit.data<float>()[i] == 2.5f;
       Check(twos, "limit: the view reads back after: " + vafter.ToString());
+      // ...and the same transfers succeed once buffers are free, with their
+      // values -- the refusals left nothing behind (no lock held, no stream
+      // left with a failed command buffer open) -- by MLX's fallback copy
+      // (the wrap still refused) and by the wrap.
+      for (const bool refuse_wrap : {true, false}) {
+        RefuseNoCopy(refuse_wrap);
+        for (const AtCap& c : at_cap) {
+          int calls = 0;
+          std::string escaped;
+          auto put = Put(client.get(), c.data, c.type, c.dims, memory, &calls,
+                         &escaped);
+          bool right = put.ok() && calls == 1 && escaped.empty();
+          if (right && c.type == xla::F32 && !c.dims.empty() &&
+              c.dims[0] == 64) {
+            xla::Literal out(xla::ShapeUtil::MakeShape(xla::F32, c.dims));
+            right = Await((*put)->ToLiteral(&out)).ok();
+            for (int64_t i = 0; right && i < 64; i++)
+              right = out.data<float>()[i] == 3.0f;
+          } else if (right && c.type == xla::F8E4M3FN) {
+            xla::Literal out(
+                xla::ShapeUtil::MakeShape(xla::F8E4M3FN, c.dims));
+            right = Await((*put)->ToLiteral(&out)).ok() &&
+                    std::memcmp(out.untyped_data(), f8.data(), f8.size()) == 0;
+          }
+          Check(right, absl::StrCat("limit: a host transfer of ", c.name,
+                                    " after the cap (",
+                                    refuse_wrap ? "copied" : "wrapped", "): ",
+                                    put.status().ToString(),
+                                    " callbacks=", calls, " escaped='",
+                                    escaped, "'"));
+          ++checked;
+        }
+      }
+      RefuseNoCopy(false);
       if (warm) {
         // ...and both run again once buffers are free: the refusal left
         // nothing behind (the argument is intact, the programs reusable).
@@ -795,7 +1032,24 @@ int main(int argc, char** argv) {
         }
         Check(back && RunOne(add.get(), arg->get(), device).ok(),
               "limit: the programs run again after the cap");
-        checked += 1;
+        // ...on an argument transferred after the refused transfers, too.
+        std::vector<float> ramp(64);
+        for (int i = 0; i < 64; i++) ramp[i] = 0.5f * i - 3.0f;
+        int calls = 0;
+        std::string escaped;
+        auto fresh_arg = Put(client.get(), ramp.data(), xla::F32, {64}, memory,
+                             &calls, &escaped);
+        bool doubled = fresh_arg.ok();
+        if (doubled) {
+          auto sum = RunOne(add.get(), fresh_arg->get(), device);
+          xla::Literal out(xla::ShapeUtil::MakeShape(xla::F32, {64}));
+          doubled = sum.ok() && Await((*sum)->ToLiteral(&out)).ok();
+          for (int i = 0; doubled && i < 64; i++)
+            doubled = out.data<float>()[i] == 2.0f * ramp[i];
+        }
+        Check(doubled, "limit: an execute on a transfer made after the cap: " +
+                           fresh_arg.status().ToString());
+        checked += 2;
       }
       checked += 8;
     }

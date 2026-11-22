@@ -27,6 +27,7 @@ Licensed under the Apache License, Version 2.0.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/types/span.h"
+#include "metal/metal_attempt.h"
 #include "metal/metal_buffer.h"
 #include "metal/metal_names.h"
 #include "metal/metal_recognize.h"
@@ -945,7 +946,7 @@ MetalLoadedExecutable::RunOnce(
         lowered_->parameters.size(), argument_handles.size()));
   }
   const int64_t t_entry = kTiming ? timing_now_ns() : 0;
-  BindThread();
+  RETURN_IF_ERROR(BindThread());
   SubmissionGuard submission = SubmissionLock();
   const int64_t t_lock = kTiming ? timing_now_ns() : 0;
   // This execute's collection points (program.h `gc_collect`): the entry
@@ -1105,8 +1106,7 @@ MetalLoadedExecutable::RunOnce(
       } catch (const std::exception& e) {
         retire_after_throw("an argument's conversion");   // as RunOnce's below
         if (is_oom(e)) return absl::ResourceExhaustedError(e.what());
-        if (is_resource_limit(e) ||
-            std::string(e.what()).find("malloc]") != std::string::npos)
+        if (IsMachineRefusal(e))   // metal_attempt.h, as RunOnce's below
           return absl::ResourceExhaustedError(absl::StrCat(
               "metaljax-native: ", name_, " argument ", i, ": ", e.what()));
         return absl::InternalError(absl::StrCat(
@@ -1316,12 +1316,18 @@ MetalLoadedExecutable::RunOnce(
     // runtime's clear-and-retry (program.cc `run_recovering`): Metal's
     // live-buffer limit (`is_resource_limit`) and an allocation the
     // allocator refused ("[malloc] Unable to allocate", a buffer over the
-    // device's maximum).  The machine saying no, not a bug -- MetalBuffer's
-    // `Attempted` maps the same three.  Never a host callback's failure,
-    // whose text is the user's (program.h `is_host_callback_error`).
-    if (!is_host_callback_error(e) &&
-        (is_resource_limit(e) ||
-         std::string(e.what()).find("malloc]") != std::string::npos))
+    // device's maximum) -- and a kernel object Metal would not make: the
+    // shared event every MLX eval makes before its tape ("[Event::Event]
+    // Failed to create Metal shared event."; a command queue too, though a
+    // bound thread's run makes none).  The machine
+    // saying no, not a bug: the one rule every entry point maps by
+    // (metal_attempt.h `IsMachineRefusal`, which `Attempted` and the
+    // compile's mapper use too).  Only the live-buffer limit is cleared and
+    // retried by its text (`run_recovering`); what the ladders that retire a
+    // compiled graph or a kernel do with the others, metal_attempt.h says.
+    // Never a host callback's failure, whose text is the user's (program.h
+    // `is_host_callback_error`).
+    if (!is_host_callback_error(e) && IsMachineRefusal(e))
       return absl::ResourceExhaustedError(
           absl::StrCat("metaljax-native: ", name_, " failed: ", e.what()));
     return absl::InternalError(

@@ -24,6 +24,7 @@ Licensed under the Apache License, Version 2.0.
 #include "absl/types/span.h"
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/APInt.h"
+#include "metal/metal_attempt.h"
 #include "metal/metal_dtypes.h"
 #include "metal/metal_stream.h"
 #include "mlx/mlx.h"
@@ -53,36 +54,10 @@ MetalBuffer::MetalBuffer(xla::PjRtClient* client,
 namespace {
 
 // `a.eval()`, with what MLX throws turned into a status instead of crossing
-// the PJRT C API (where an exception aborts the process).  Metal's
-// live-buffer limit (`is_resource_limit`), an allocation MLX could not make
-// ("[malloc] Unable to allocate", a buffer over the device's maximum) and a
-// governor refusal are RESOURCE_EXHAUSTED -- the machine saying no, the
-// no-panic contract's acceptable outcome -- and anything else is INTERNAL.
-// MLX already gives its cache back before it raises the limit (allocator.cpp
-// malloc), so there is nothing to clear and retry here.  `Attempted` is the
-// same for any MLX work `f` does (building a graph can allocate too: a
+// the PJRT C API (metal_attempt.h `Attempted`, which the client's host
+// transfer shares: the same mapping at every byte entry).  `Attempted` takes
+// any MLX work, not only an eval: building a graph can allocate too (a
 // scalar constant's one-element buffer).
-template <typename F>
-absl::Status Attempted(const char* what, F&& f) {
-  try {
-    std::forward<F>(f)();
-  } catch (const std::exception& e) {
-    // What the failed eval left encoded, committed before the next eval on
-    // this stream appends to it or anything frees what it references
-    // (program.h `retire_after_throw`; every caller holds the submission
-    // lock).
-    retire_after_throw(what);
-    const std::string msg = e.what();
-    if (is_resource_limit(e) || is_oom(e) ||
-        msg.find("malloc]") != std::string::npos) {
-      return absl::ResourceExhaustedError(
-          absl::StrCat("metaljax: ", what, ": ", msg));
-    }
-    return absl::InternalError(absl::StrCat("metaljax: ", what, ": ", msg));
-  }
-  return absl::OkStatus();
-}
-
 absl::Status Evaluated(mx::array& a, const char* what) {
   return Attempted(what, [&] { a.eval(); });
 }
@@ -93,7 +68,7 @@ absl::StatusOr<mx::array> MetalBuffer::Settled(bool for_execute) const {
   if (deleted_ || !array_.has_value()) {
     return absl::FailedPreconditionError("metaljax: buffer has been deleted.");
   }
-  BindThread();
+  RETURN_IF_ERROR(BindThread());
   SubmissionGuard submission = SubmissionLock();
   // A laid-out buffer whose physical bytes a pointer reader holds: those
   // bytes are the value (a raw write lands there, and XLA:CPU's reads see
@@ -165,7 +140,7 @@ absl::StatusOr<mx::array> MetalBuffer::Relaid(
   std::vector<int> perm(rank);
   for (size_t i = 0; i < rank; i++)
     perm[i] = static_cast<int>(minor_to_major[rank - 1 - i]);
-  BindThread();
+  RETURN_IF_ERROR(BindThread());
   SubmissionGuard submission = SubmissionLock();
   // `contiguous` short-circuits when the transpose only moves unit dims: the
   // bytes are then already in the layout's order, and sharing them is right.
@@ -199,7 +174,7 @@ absl::StatusOr<mx::array> MetalBuffer::Unlaid(const mx::array& physical,
   std::vector<int> inv(rank);
   for (size_t k = 0; k < rank; k++)
     inv[static_cast<size_t>(m2m[rank - 1 - k])] = static_cast<int>(k);
-  BindThread();
+  RETURN_IF_ERROR(BindThread());
   SubmissionGuard submission = SubmissionLock();
   mx::array t = mx::contiguous(mx::transpose(physical, inv));
   absl::Status made;
@@ -221,12 +196,12 @@ absl::StatusOr<mx::array> MetalBuffer::Physical() const {
     // The kept copy once there is one: it is the buffer's physical bytes,
     // and re-deriving the logical value first (`Settled`, once it has been
     // handed out) would be a copy for nothing.
-    BindThread();
+    RETURN_IF_ERROR(BindThread());
     SubmissionGuard submission = SubmissionLock();
     if (physical_.has_value() && !deleted_) return *physical_;
   }
   ASSIGN_OR_RETURN(mx::array logical, Settled());   // also the deleted check
-  BindThread();
+  RETURN_IF_ERROR(BindThread());
   SubmissionGuard submission = SubmissionLock();
   if (!physical_.has_value()) {
     ASSIGN_OR_RETURN(mx::array p,
@@ -241,7 +216,7 @@ absl::StatusOr<mx::array> MetalBuffer::InOrder(
   if (IsRowMajor(minor_to_major)) return Settled();
   {
     // The kept physical copy, when a raw reader already made one.
-    BindThread();
+    RETURN_IF_ERROR(BindThread());
     SubmissionGuard submission = SubmissionLock();
     if (physical_.has_value() && !deleted_ && !HasRowMajorLayout() &&
         minor_to_major ==
@@ -513,7 +488,7 @@ MetalBuffer::AcquireExternalReference() {
   // buffer's later reads re-derive the logical array from them (`Settled`).
   // A row-major buffer needs nothing: its pointer is the logical storage.
   if (!HasRowMajorLayout()) {
-    BindThread();
+    RETURN_IF_ERROR(BindThread());
     SubmissionGuard submission = SubmissionLock();
     physical_out_ = true;
   }
@@ -574,7 +549,7 @@ absl::StatusOr<std::unique_ptr<xla::PjRtBuffer>> MetalBuffer::CopyToMemorySpace(
   ASSIGN_OR_RETURN(mx::array settled, Settled());
   std::optional<mx::array> fresh;
   {
-    BindThread();
+    RETURN_IF_ERROR(BindThread());
     SubmissionGuard submission = SubmissionLock();
     // The governor gates this bulk path too (the no-panic contract): a loop
     // of `device_put(x, may_alias=False)` moves a model's worth of bytes, and

@@ -49,7 +49,10 @@ cc_library(
     srcs = ["metal_stream.cc"],
     hdrs = ["metal_stream.h"],
     deps = [
+        ":metal_attempt",
         "//runtime",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/status",
         "@mlx",
     ],
 )
@@ -78,12 +81,26 @@ cc_library(
 # identical expansion -- absl documents exactly this local_defines spelling.
 _UNQUALIFIED_STATUS_MACROS = ["ABSL_DEFINE_UNQUALIFIED_STATUS_MACROS"]
 
+# What MLX throws at a PJRT entry point, as a status (metal_attempt.h): the
+# one mapping the buffer's byte exits and the client's host transfer share.
+cc_library(
+    name = "metal_attempt",
+    srcs = ["metal_attempt.cc"],
+    hdrs = ["metal_attempt.h"],
+    deps = [
+        "//runtime",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
+    ],
+)
+
 cc_library(
     name = "metal_buffer",
     srcs = ["metal_buffer.cc"],
     hdrs = ["metal_buffer.h"],
     local_defines = _UNQUALIFIED_STATUS_MACROS,
     deps = [
+        ":metal_attempt",
         ":metal_dtypes",
         ":metal_stream",
         "//runtime",
@@ -175,6 +192,7 @@ cc_library(
     local_defines = _UNQUALIFIED_STATUS_MACROS,
     deps = [
         ":metal_alias",
+        ":metal_attempt",
         ":metal_compare",
         ":metal_dtypes",
         ":metal_msl",
@@ -208,6 +226,7 @@ cc_library(
     hdrs = ["metal_executable.h"],
     local_defines = _UNQUALIFIED_STATUS_MACROS,
     deps = [
+        ":metal_attempt",
         ":metal_buffer",
         ":metal_lowering",
         ":metal_names",
@@ -259,6 +278,7 @@ cc_library(
     hdrs = ["metal_client.h"],
     local_defines = _UNQUALIFIED_STATUS_MACROS,
     deps = [
+        ":metal_attempt",
         ":metal_buffer",
         ":metal_dtypes",
         ":metal_executable",
@@ -367,7 +387,41 @@ cc_test(
     deps = [
         ":metal_stream",
         "//runtime",
+        "@com_google_absl//absl/status",
         "@mlx",
+    ],
+)
+
+# A thread's FIRST entry when Metal refuses it a command queue (the
+# interposer below, `metaljax_test_refuse_queue`): every class of entry point
+# -- a transfer in, an execute, the host reads, a device copy, a compile --
+# returns RESOURCE_EXHAUSTED with nothing escaping and one queue asked of
+# Metal, a bound thread keeps working, and
+# the same thread's next entry binds once queues are allowed again.  It also
+# counts what 200 refused binds leave in MLX's stream list.  Re-executes
+# itself under the interposer, as buffer_layout_test does (whose comment says
+# why a cc_test `env` cannot load it).  `local` as above.
+cc_test(
+    name = "bind_refused_test",
+    size = "small",
+    srcs = ["bind_refused_test.cc"],
+    data = [":rsrc_limit_interpose.dylib"],
+    env = {"METALJAX_TEST_INTERPOSER": "$(rootpath :rsrc_limit_interpose.dylib)"},
+    tags = ["local"],
+    deps = [
+        ":metal_client",
+        ":metal_stream",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@llvm-project//mlir:IR",
+        "@mlx",
+        "@xla//xla:literal",
+        "@xla//xla:shape_util",
+        "@xla//xla/pjrt:maybe_owning_mlir_module",
+        "@xla//xla/pjrt:mlir_to_hlo",
+        "@xla//xla/pjrt:pjrt_client",
+        "@xla//xla/pjrt:pjrt_executable",
     ],
 )
 
@@ -410,7 +464,11 @@ cc_test(
 # Test-only: answers MLX's iogpu.rsrc_limit lookup, so a test meets Metal's
 # live-buffer cap at a tenth of it (the file's header says why: a process
 # past 65,536 live Metal resources leaves kernel memory behind until a
-# reboot).  buffer_layout_test re-executes itself under it.
+# reboot), and can refuse Metal's no-copy buffer wraps on request, so a host
+# transfer takes MLX's allocating fallback (`metaljax_test_refuse_nocopy`),
+# and new command queues, so a thread's first bind is refused
+# (`metaljax_test_refuse_queue`).  buffer_layout_test and bind_refused_test
+# re-execute themselves under it.
 cc_binary(
     name = "rsrc_limit_interpose.dylib",
     testonly = True,
@@ -423,11 +481,12 @@ cc_binary(
 # the buffer's, CopyRawToHost, the external reference, a device copy -- plus
 # what they keep resident (MLX active memory), the governor's refusal of a
 # relayout, an eval MLX cannot allocate for (RESOURCE_EXHAUSTED, not an
-# abort), and strided host views.  Its fill to Metal's live-buffer cap runs
-# at a lowered cap: the test re-executes itself under the interposer above
-# (METALJAX_TEST_INTERPOSER names it in the runfiles), and fails rather than
-# skip if the cap did not come down (METALJAX_TEST_BUFFER_CAP=real fills the
-# real one instead).
+# abort), a host transfer MLX cannot allocate for (the same, its staging
+# block freed and its callback run once), and strided host views.  Its fill
+# to Metal's live-buffer cap runs at a lowered cap: the test re-executes
+# itself under the interposer above (METALJAX_TEST_INTERPOSER names it in the
+# runfiles), and fails rather than skip if the cap did not come down
+# (METALJAX_TEST_BUFFER_CAP=real fills the real one instead).
 # `local` for the same reasons as above (Metal device, MLX kernel cache).
 cc_test(
     name = "buffer_layout_test",
@@ -437,8 +496,10 @@ cc_test(
     env = {"METALJAX_TEST_INTERPOSER": "$(rootpath :rsrc_limit_interpose.dylib)"},
     tags = ["local"],
     deps = [
+        ":metal_attempt",
         ":metal_buffer",
         ":metal_client",
+        ":metal_stream",
         "//runtime",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
