@@ -1,0 +1,32 @@
+From 9e214619b392ecf8516f7b46f6b1d4f1509f83f1 Mon Sep 17 00:00:00 2001
+From: Oleg Eterevsky <oleg@eterevsky.com>
+Date: Sat, 7 Nov 2026 12:00:00 +0100
+Subject: [PATCH] Run test_fft_too_large on the GPU stream
+
+The test is gated on mx.metal.is_available(), but under DEVICE=cpu on a
+Mac its FFT runs on the CPU stream, which has no size limit, so the
+expected RuntimeError never comes and the test fails. Name the GPU stream
+explicitly. (Upstream main still has the same test.)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ python/tests/test_fft.py | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/python/tests/test_fft.py b/python/tests/test_fft.py
+index 0e410c7c5..bed8ef859 100644
+--- a/python/tests/test_fft.py
++++ b/python/tests/test_fft.py
+@@ -228,9 +228,10 @@ class TestFFT(mlx_tests.MLXTestCase):
+     def test_fft_too_large(self):
+         # Larger than the four step plan can decompose, so it has to throw
+         # rather than run a kernel that silently returns the wrong answer.
+-        # CUDA hands this to cuFFT instead and has no such limit.
++        # CUDA hands this to cuFFT instead and has no such limit. Run it on
++        # the GPU stream explicitly: the CPU FFT has no such limit either.
+         with self.assertRaises(RuntimeError):
+-            mx.eval(mx.fft.fft(mx.zeros(2**25)))
++            mx.eval(mx.fft.fft(mx.zeros(2**25), stream=mx.gpu))
+ 
+     def test_fft_large_numbers(self):
+         numbers = [

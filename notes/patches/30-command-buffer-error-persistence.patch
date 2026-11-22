@@ -1,0 +1,101 @@
+From fee94f88b95a866f9d9e4147b1356191304be758 Mon Sep 17 00:00:00 2001
+From: Oleg Eterevsky <oleg@eterevsky.com>
+Date: Wed, 11 Nov 2026 23:23:24 +0100
+Subject: [PATCH] Test that a command buffer's device failure is not dropped
+
+A regression test for the stream error record, whose fix is upstream:
+#3742 (v0.32.1, "Propagate CPU errors to events") keeps a failed command
+buffer's error in the stream's Error, accessed atomically, and raises it
+at the stream's next encoder or synchronize.  On v0.32.0 the next compute
+encoder reset the record unconditionally, so a failure nobody had waited
+on was dropped and the arrays the failed buffer computed held whatever
+their storage held; the fork had fixed that on v0.32.0.
+
+test_command_buffer_failure_is_not_dropped makes a buffer fail with
+kIOGPUCommandBufferCallbackErrorInvalidResource (an eval throws after
+encoding an output that only the throwing op reads; the graph is dropped
+and the cache cleared while the open buffer still writes it), commits it
+without waiting, lets its handler run, and requires the next use of the
+stream to report the failure exactly once -- or, where nothing failed,
+nothing to be lost.  It passes on v0.32.4; on v0.32.0 the failure was
+dropped and the kept array read 0.0.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ python/tests/test_eval.py | 63 +++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 63 insertions(+)
+
+diff --git a/python/tests/test_eval.py b/python/tests/test_eval.py
+index 9801f82c7..aed3ed56e 100644
+--- a/python/tests/test_eval.py
++++ b/python/tests/test_eval.py
+@@ -135,6 +135,69 @@ class TestEval(mlx_tests.MLXTestCase):
+             mx.async_eval(x)
+             mx.eval(a + b)
+ 
++    @unittest.skipIf(not mx.metal.is_available(), "Metal is not available")
++    def test_command_buffer_failure_is_not_dropped(self):
++        # Make a command buffer fail on the device: an eval throws after it
++        # encoded a stack whose output only the throwing op reads; dropping
++        # the graph and clearing the cache releases that output's MTLBuffer
++        # while the open command buffer still writes it.
++        import time
++
++        mx.clear_cache()
++        n = 1 << 14
++        a = mx.full((n,), 1.0)
++        one = mx.array(1.0)
++        mx.eval(a, one)
++        keep = a * 5.0
++        d = a * 3.0
++        kernel = mx.fast.metal_kernel(
++            name="test_cb_failure_throwing_kernel",
++            input_names=["inp"],
++            output_names=["out"],
++            source="this is not metal code {",
++        )
++        (y,) = kernel(
++            inputs=[mx.stack([keep, d])],
++            output_shapes=[(2, n)],
++            output_dtypes=[mx.float32],
++            grid=(1, 1, 1),
++            threadgroup=(1, 1, 1),
++        )
++        with self.assertRaises(RuntimeError):
++            mx.eval(y)
++        del d, y
++        mx.clear_cache()
++
++        # Commit whatever the stream still has open without waiting for it
++        # (a scalar output comes from the small-buffer heap: nothing reuses
++        # the released memory), and let its completion handler run.
++        t = one + one
++        mx.async_eval(t)
++        time.sleep(0.2)
++
++        # The next use of the stream must not drop the failure: it is
++        # reported there or by synchronize -- once.
++        reported = []
++        for f in (lambda: (one + 2.0).item(), mx.synchronize, mx.synchronize):
++            try:
++                f()
++            except RuntimeError as e:
++                reported.append(str(e))
++        if reported:
++            self.assertEqual(len(reported), 1)
++            self.assertIn("Command buffer execution failed", reported[0])
++            # An event the failure poisoned still raises it after the
++            # stream reported it: t was computed in the failed buffer.
++            with self.assertRaises(RuntimeError):
++                t.tolist()
++        else:
++            # Nothing failed: then nothing may have been lost either.
++            self.assertEqual(sum(v != 5.0 for v in keep.tolist()), 0)
++            self.assertEqual(t.item(), 2.0)
++
++        # The stream is usable again.
++        self.assertEqual((a + 41.0).sum().item(), 42.0 * n)
++
+     def test_donation_for_noops(self):
+         def fun(x):
+             for _ in range(10):

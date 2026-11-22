@@ -37,8 +37,16 @@ namespace {
 //
 // -- by dividing by a SAFE divisor (1 wherever the real one is 0, or -1
 // under INT_MIN) and selecting.  The divide itself is MLX's integer
-// floor_divide, which is the Divide primitive, Metal's own `x / y`
-// (truncating; measured: mx.floor_divide(-7, 2) == -3).  Metal's `/` on its
+// floor_divide, corrected to truncation.  Through MLX v0.32.0 that WAS
+// Metal's own `x / y` (truncating; measured: mx.floor_divide(-7, 2) == -3);
+// since v0.32.3 (#4515; a FloorDivide primitive since #4642, v0.32.4) it
+// floors signed integers as its name says (-7 // 2 == -4), so the quotient
+// takes +1 where the division was inexact and the signs differ, which is
+// exactly where floor and truncation part.  The test is on MLX's remainder -- unchanged:
+// floored, the divisor's sign -- so the correction costs a remainder, an xor,
+// two compares, an and and an add, fused into the same kernel when the
+// program is compiled.  Unsigned operands need none (floor == truncation).
+// Metal's `/` on its
 // own answered -sign(x) for x / 0 at 32 bits and narrower, all-ones unsigned
 // for x != 0 but 0 for 0 / 0, and 0 at 64 bits -- and what a divide by a
 // divisor the compiler can PROVE zero answers (`x / (x - x)`) is whatever the
@@ -58,6 +66,10 @@ struct IntSafeDiv {
   mx::array bs;     // the safe divisor
   mx::array zero;   // b == 0
   mx::array ones;   // -1 in the operand's type: XLA's x / 0
+  // Signed only: a % bs, FLOORED (MLX's remainder), and where the truncated
+  // quotient is the floored one + 1 (the truncated remainder is r - bs).
+  std::optional<mx::array> r_floor;
+  std::optional<mx::array> fix;
 };
 
 // One constant per value, shared by the tests and the selects: every scalar
@@ -68,7 +80,8 @@ IntSafeDiv int_safe_div(const mx::array& a, const mx::array& b) {
   // -1 in the operand's own type: all-ones for every width, signed or not
   // (int64 -1 converts modulo 2^n into each unsigned type).
   mx::array ones = mx::array(int64_t{-1}, dt);
-  mx::array zero = mx::equal(b, mx::array(0, dt));
+  mx::array zero_c = mx::array(0, dt);
+  mx::array zero = mx::equal(b, zero_c);
   mx::array unsafe = zero;
   if (!is_unsigned(dt)) {
     const int64_t lo = dt == mx::int8    ? INT8_MIN
@@ -81,7 +94,18 @@ IntSafeDiv int_safe_div(const mx::array& a, const mx::array& b) {
   }
   mx::array bs = mx::where(unsafe, mx::array(1, dt), b);
   mx::array q = mx::floor_divide(a, bs);
-  return {std::move(q), std::move(bs), std::move(zero), std::move(ones)};
+  if (is_unsigned(dt))
+    return {std::move(q), std::move(bs), std::move(zero), std::move(ones),
+            std::nullopt, std::nullopt};
+  // Floor and truncation part where the division is inexact (a floored
+  // remainder != 0) and the operands' signs differ (the xor's sign bit).
+  mx::array r = mx::remainder(a, bs);
+  mx::array fix = mx::logical_and(
+      mx::not_equal(r, zero_c),
+      mx::less(mx::bitwise_xor(a, bs), zero_c));
+  q = mx::add(q, mx::astype(fix, dt));
+  return {std::move(q), std::move(bs), std::move(zero), std::move(ones),
+          std::move(r), std::move(fix)};
 }
 
 mx::array int_trunc_div(const mx::array& a, const mx::array& b) {
@@ -91,8 +115,11 @@ mx::array int_trunc_div(const mx::array& a, const mx::array& b) {
 
 mx::array int_trunc_rem(const mx::array& a, const mx::array& b) {
   IntSafeDiv d = int_safe_div(a, b);
-  mx::array r =
-      mx::astype(mx::subtract(a, mx::multiply(d.q, d.bs)), a.dtype());
+  mx::array r = d.r_floor
+                    ? mx::where(*d.fix, mx::subtract(*d.r_floor, d.bs),
+                                *d.r_floor)
+                    : mx::astype(mx::subtract(a, mx::multiply(d.q, d.bs)),
+                                 a.dtype());
   return mx::where(d.zero, a, r);
 }
 

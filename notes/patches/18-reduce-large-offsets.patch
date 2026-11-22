@@ -1,0 +1,44 @@
+From 857010d3fcfd4802c5ac6dd7a4899912f957cfd4 Mon Sep 17 00:00:00 2001
+From: Oleg Eterevsky <oleg@eterevsky.com>
+Date: Sun, 8 Nov 2026 12:00:00 +0100
+Subject: [PATCH] Test reductions of short rows of a large view
+
+Fork test on top of the #4549 backport. Upstream's test_large_offsets
+reduces rows of 65529 elements, which the Metal looped row reduction
+already indexed with 64-bit offsets on v0.32.0, so on the GPU it passes
+with or without the fix (it fails on v0.32.0 only through the CPU
+reduction). Short rows take the small row kernel, which picked 32-bit
+offsets from the view's size: test_large_offsets_short_rows reduces
+widths 8 and 64 of the same 2**31 + 2**16 element array, and the row that
+starts at offset 2**31 came back wrong on the GPU before the fix.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ python/tests/test_reduce.py | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/python/tests/test_reduce.py b/python/tests/test_reduce.py
+index b46dcee1e..8424ba11f 100644
+--- a/python/tests/test_reduce.py
++++ b/python/tests/test_reduce.py
+@@ -361,6 +361,20 @@ class TestReduce(mlx_tests.MLXTestCase):
+         self.assertTrue(x.any().item())
+         self.assertFalse(x.all().item())
+ 
++    def test_large_offsets_short_rows(self):
++        # The rows above (65529 wide) take the looped Metal row reduction,
++        # which v0.32.0 already indexed in 64 bits. Short rows take the small
++        # row kernel, which picked 32-bit offsets from the view's size: the
++        # row starting at offset 2**31 was reduced from the wrong place.
++        rows, cols = 2**15 + 1, 2**16
++        row_max = (mx.arange(rows) % 251).astype(mx.uint8)
++        x = mx.contiguous(mx.broadcast_to(row_max[:, None], (rows, cols)))
++        for width in (8, 64):
++            with self.subTest(width=width):
++                v = x[:, 7 : 7 + width]
++                self.assertTrue(mx.array_equal(v.max(axis=-1), row_max))
++                self.assertTrue(mx.array_equal(v.min(axis=-1), row_max))
++
+     @unittest.skipIf(not mx.metal.is_available(), "requires Metal")
+     def test_init_reduce_large_output(self):
+         out = mx.all(mx.zeros((0, 4, 2**30), dtype=mx.bool_), axis=0)

@@ -1581,18 +1581,15 @@ def test_cumulative_e8m0(fn):
     np.testing.assert_array_equal(got.astype(F), want.astype(F))
 
 
-# NaN DATA through a max / min scan: XLA propagates it, MLX's cummax / cummin
-# kernels drop it ([1, nan, 0, 2] -> [1, 1, 1, 2]; a leading NaN becomes
-# -inf / +inf).  Pre-existing (0.11.9 is the same), not fixable without
-# per-element work in the plugin, and being fixed in the vendored MLX fork
-# instead: pinned so that the fix shows up as XPASS.
+# NaN DATA through a max / min scan: XLA propagates it.  MLX's cummax /
+# cummin kernels dropped it through v0.32.0 ([1, nan, 0, 2] -> [1, 1, 1, 2];
+# a leading NaN became -inf / +inf; 0.11.9 the same).  Upstream #4047
+# (v0.32.1) and the vendored fork's scan-nan-propagation delta
+# (notes/patches/07) fix it; tests/test_cumulative_nan.py pins the payloads.
 _NAN_MID = np.array([1., np.nan, 0., 2.], F)
 _NAN_FIRST = np.array([np.nan, 1., 0., 2.], F)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="MLX cummax/cummin drop NaN data (pre-existing; "
-                   "MLX fork fix item 'cumnan')")
 @pytest.mark.parametrize("dt", [F, ml_dtypes.bfloat16], ids=["f32", "bf16"])
 @pytest.mark.parametrize("fn,x", [
     (lax.cummax, _NAN_MID), (lax.cummax, _NAN_FIRST),

@@ -645,6 +645,72 @@ def test_maxpool_jvp_nan_then_padding_differs():
     _exact(_maxpool_jvp(*_W33, "SAME"), (x, t))
 
 
+# The MATERIALIZING arms of both selects (a window dimension past
+# METALJAX_WINDOW_FOLD_MAX, or every fold off) run XLA's loop in closed form
+# (ops_reduce.cc `select_arg`): the first maximum after the window's last
+# NaN.  Through 2026-11 they were a plain argmax, exact on ordered data but
+# not with a NaN inside a window -- on the v0.32.0 build too (the exactness
+# tests above forced onto them: 894 and 1005 of 7680 VJP counts wrong, the
+# JVP case wrong as well; a 65-wide window under the default knobs).  The
+# separable folds' strict xfails above are not about these arms.
+
+_CHILD_SELECTS = r'''
+import sys
+sys.path.insert(0, ".")
+import test_pooling as T
+bad = 0
+for name, run in [("vjp_nan_SAME", lambda: T.test_maxpool_vjp_nan_is_xla_exact("SAME")),
+                  ("vjp_nan_VALID", lambda: T.test_maxpool_vjp_nan_is_xla_exact("VALID")),
+                  ("vjp_ties", T.test_maxpool_vjp_ties_are_xla_exact),
+                  ("jvp_ties", lambda: T.test_maxpool_jvp_is_xla_exact("ties")),
+                  ("jvp_nan", lambda: T.test_maxpool_jvp_is_xla_exact("nan"))]:
+    try:
+        run()
+    except Exception as e:
+        bad += 1
+        print("MISMATCH", name, f"{type(e).__name__}: {str(e)[:300]}", flush=True)
+print("BAD", bad)
+'''
+
+
+def test_selects_on_the_materializing_arm_are_xla_exact():
+    env = dict(os.environ, METALJAX_WINDOW_FOLD_MAX="0")
+    r = subprocess.run([sys.executable, "-c", _CHILD_SELECTS], env=env,
+                       capture_output=True, text=True, timeout=600,
+                       cwd=os.path.dirname(os.path.abspath(__file__)))
+    assert r.returncode == 0, (r.stdout[-3000:], r.stderr[-3000:])
+    assert r.stdout.strip().endswith("BAD 0"), r.stdout[-6000:]
+
+
+_W65 = ((1, 65, 1), (1, 7, 1))
+
+
+@pytest.mark.parametrize("pad", ["SAME", "VALID"])
+def test_wide_window_maxpool_vjp_nan_is_xla_exact(pad):
+    # A 65-wide window does not fold: the materializing select, default knobs.
+    x = _nan_data((3, 400, 4), 31)
+    x[0, :70] = -np.inf
+    _exact(_maxpool_vjp_counts(*_W65, pad), (x,))
+    x = (np.random.default_rng(32).integers(0, 3, (3, 400, 4))).astype(
+        np.float32)
+    _exact(_maxpool_vjp_counts(*_W65, pad), (x,))
+
+
+@pytest.mark.parametrize("data", ["ties", "nan"])
+def test_wide_window_maxpool_jvp_is_xla_exact(data):
+    # VALID: without holes (the gather's hole difference is the strict xfail
+    # above, and the materializing arm reads holes the fold's way).
+    r = np.random.default_rng(33)
+    shape = (3, 400, 4)
+    if data == "ties":
+        x = (r.integers(0, 4, shape) / 2).astype(np.float32)
+        x[0, :70] = -np.inf
+    else:
+        x = _nan_data(shape, 34)
+    t = r.standard_normal(shape).astype(np.float32)
+    _exact(_maxpool_jvp(*_W65, "VALID"), (x, t))
+
+
 # ---------------------------------------------------------------------------
 # peak memory: the paths the slabbed materialization used to take
 # ---------------------------------------------------------------------------

@@ -207,7 +207,11 @@ Not under it, and why that is safe or left:
   and `mx::detail::compile_erase` (MLX's thread-local compile cache): no encoder map.
   Side finding, left: `compile_erase` erases from the CALLING thread's cache only, so an
   executable destroyed on another thread than the one that ran it leaves its compiled
-  graphs in that thread's cache until the thread exits.
+  graphs in that thread's cache until the thread exits. (On the v0.32.4 MLX port this is
+  closed: `compile_erase` takes the cache to erase from, each compile cache has its own
+  lock, and `Program::CompileCaches` (runtime/compile.cc) erases from every thread that
+  called the variant. Its mutex is a leaf: held only around its own list and
+  `compile_erase`'s map erase, never while the submission lock is taken or a trace runs.)
 - **Metal completion handlers** (Metal's threads) call `scheduler::notify_task_completion`:
   counters, no map lookup.
 - **Process exit.** MLX's global encoder map is a function-local static destroyed by the

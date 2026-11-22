@@ -92,6 +92,18 @@ what we plan to do. Roadmap history lives in CLAUDE.md.*
   soon after the C++ migration, together with the blocked model rows
   (8/10/12/15). First step: the lottery-classification experiment
   (283-prefix repro under METALJAX_COMPILE=0 + shifted budgets).
+  **EXPLAINED AND FIXED (2026-11-12) -- MLX bug #8, not the
+  command-buffer lottery:** MLX named fused (Compiled) kernels by a hash
+  of their constants' decimal texts written back to back, so two
+  different fused graphs could share a library name (the 3x15 and 22x5
+  scatter drop masks both spell "0214") and the second was served the
+  first one's kernel, with the first one's constants baked in. The
+  position dependence was which kernel of that name the process had
+  built first. Fixed in the MLX fork (branch 31
+  `compiled-constant-names`, notes/patches/31-*); arrives with the
+  v0.32.4 re-vendor (0.12.0). Root cause, proof and reach:
+  notes/mlx-fusion-bug8-2026-11.md; regression tests
+  tests/test_fused_kernel_names.py.
 
 ## Performance — C++ era (measured targets in STATUS.md)
 

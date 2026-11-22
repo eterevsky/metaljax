@@ -4291,7 +4291,7 @@ void RenderDump(const DumpNode& node, const std::string& indent,
 //
 // What makes the chain write in place rather than copy is the vendored MLX's
 // donation through the stream's own pins (`array::is_donatable(true)`,
-// notes/patches/0005-donate-through-stream-pins.patch): MLX pins every input
+// notes/patches/04-donate-through-stream-pins.patch): MLX pins every input
 // of every encoded kernel until its command buffer completes, so a cache the
 // previous token's attention read -- or this token's -- could never donate
 // before that patch, and a `slice_update` copied the whole cache each time.

@@ -1,0 +1,139 @@
+From 9646804948060eab3b63d49ca6324c0a92531382 Mon Sep 17 00:00:00 2001
+From: Oleg Eterevsky <oleg@eterevsky.com>
+Date: Mon, 9 Nov 2026 18:00:00 +0100
+Subject: [PATCH] Count the Metal sort's rows in 64 bits
+
+single_block_sort and multi_block_sort take the row count as
+int n_rows = in.size() / in.shape(axis). A sort with 2**31 rows or more
+-- a (32769, 65536, 2) uint8 array sorted along its last axis, 4 GB --
+makes it negative, and MTL::Size(1, n_rows, 1) sign-extends it into a
+grid height above 2**63: a dispatch whose size is undefined.
+
+Count the rows as size_t. The single-block sort runs one threadgroup per
+row, indexed by the uint tid.y, so it takes up to 2**32 - 1 rows and
+throws a clean error past that. The multi-block sort's temporaries are
+(n_rows, size) arrays with int shapes, so it throws past INT32_MAX rows,
+which no buffer reaches: its rows have more than 1024 elements.
+
+This is a defensive fix, not a fix for an observed failure. On v0.32.4
+without this commit the test below passes. Our hypothesis, which we have
+not probed, is that Metal on macOS 26 truncates the sign-extended grid
+height to its low 32 bits, which is the right row count for anything
+under 2**32 rows. If so, the code relies on an undocumented truncation,
+and past 2**32 rows the same truncation would dispatch too few rows
+without an error. With this commit the grid height is computed in range
+and the limit is a clean error.
+
+The test sorts 2**31 + 65536 rows on the GPU: rows of one (a 2 GB
+input), and rows of two, broadcast (the non-contiguous kernel) and a
+4 GB contiguous input. It is a regression test for the large-row-count
+path, not a detector for this commit: it passes on v0.32.4 with and
+without it. It allocates up to ~8 GB, so it is skipped under CI like the
+other past-2**31 tests.
+
+Upstream main has the same code; this is the fork's own fix.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ mlx/backend/metal/sort.cpp | 24 ++++++++++++++++++--
+ python/tests/test_ops.py   | 45 ++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 67 insertions(+), 2 deletions(-)
+
+diff --git a/mlx/backend/metal/sort.cpp b/mlx/backend/metal/sort.cpp
+index b38d3ac2b..82f0d3a63 100644
+--- a/mlx/backend/metal/sort.cpp
++++ b/mlx/backend/metal/sort.cpp
+@@ -23,7 +23,16 @@ void single_block_sort(
+     int tn,
+     bool argsort) {
+   // Prepare shapes
+-  int n_rows = in.size() / in.shape(axis);
++  // 64-bit: 2**31 rows or more made an int row count negative, and
++  // MTL::Size sign-extended it into the grid height.  One threadgroup per
++  // row, indexed by the uint tid.y, so 2**32 rows is the limit.
++  size_t n_rows = in.size() / in.shape(axis);
++  if (n_rows > UINT32_MAX) {
++    std::ostringstream msg;
++    msg << "[Sort::eval_gpu] Sorting " << n_rows
++        << " rows is not supported (at most " << UINT32_MAX << ").";
++    throw std::runtime_error(msg.str());
++  }
+ 
+   auto in_nc_str = in.strides();
+   in_nc_str.erase(in_nc_str.begin() + axis);
+@@ -120,7 +129,18 @@ void multi_block_sort(
+     int n_blocks,
+     bool argsort) {
+   // Prepare shapes
+-  int n_rows = in.size() / in.shape(axis);
++  // The temporaries below are (n_rows, size_sorted_axis) arrays, so the row
++  // count must fit their int shape.  Unreachable in practice: a multi-block
++  // row has more than 1024 elements, so 2**31 of them is 2**41 elements.
++  size_t n_rows_ = in.size() / in.shape(axis);
++  if (n_rows_ > INT32_MAX) {
++    std::ostringstream msg;
++    msg << "[Sort::eval_gpu] Sorting " << n_rows_
++        << " rows of this length is not supported (at most " << INT32_MAX
++        << ").";
++    throw std::runtime_error(msg.str());
++  }
++  int n_rows = static_cast<int>(n_rows_);
+ 
+   auto nc_str = in.strides();
+   nc_str.erase(nc_str.begin() + axis);
+diff --git a/python/tests/test_ops.py b/python/tests/test_ops.py
+index 1d6542955..c5c98f81a 100644
+--- a/python/tests/test_ops.py
++++ b/python/tests/test_ops.py
+@@ -4775,6 +4775,51 @@ class TestOps(mlx_tests.MLXTestCase):
+         expected = mx.array([0.0 + 1j, 2.0 + 1j, 3.0 + 1j, complex(1.0, mx.nan)])
+         self.assertTrue(mx.array_equal(mx.sort(x), expected, equal_nan=True))
+ 
++    @unittest.skipIf("CI" in os.environ, "Allocates too much memory for CI")
++    def test_sort_rows_past_2_31(self):
++        # 32769 * 65536 = 2**31 + 65536 rows: the row count was an int,
++        # negative here, and MTL::Size sign-extended it into the grid height.
++        # Rows of one (a 2 GB contiguous input) and rows of two: a broadcast
++        # input (the non-contiguous kernel, rows read at stride 0) and a 4 GB
++        # contiguous one.  The last block of rows differs.  Rows of two that
++        # start past 2**32 elements also need 64-bit row offsets (#4807 for
++        # the contiguous kernel, #4252 for the non-contiguous one).
++        if not mx.metal.is_available() or mx.default_device() != mx.gpu:
++            self.skipTest("the Metal sort's dispatch")
++
++        def blocks(head, tail, width):
++            # (32769, 65536, width): 32768 blocks of `head` rows, then `tail`
++            shape = (32768, 65536, width)
++            return mx.concatenate(
++                [
++                    mx.broadcast_to(mx.array(head, mx.uint8), shape),
++                    mx.broadcast_to(mx.array(tail, mx.uint8), (1,) + shape[1:]),
++                ]
++            )
++
++        forms = [
++            ("rows of one", lambda: blocks([5], [7], 1), [5], [7]),
++            (
++                "broadcast",
++                lambda: mx.broadcast_to(mx.array([3, 1], mx.uint8), (32769, 65536, 2)),
++                [1, 3],
++                [1, 3],
++            ),
++            ("contiguous", lambda: blocks([3, 1], [9, 5], 2), [1, 3], [5, 9]),
++        ]
++        for name, make, head, tail in forms:
++            with self.subTest(form=name):
++                x = make()
++                out = mx.sort(x, axis=-1)
++                mx.eval(out)
++                for blk, want in [(0, head), (32767, head), (32768, tail)]:
++                    got = np.array(out[blk])
++                    self.assertTrue(np.all(got == np.array(want, np.uint8)), blk)
++                body = out[:32768]
++                for k, v in enumerate(head):
++                    self.assertTrue(mx.all(body[..., k] == v).item())
++                del x, out, body
++
+     def test_argsort_nan(self):
+         for dtype in [mx.float32, mx.float16, mx.bfloat16]:
+             with self.subTest(dtype=dtype):

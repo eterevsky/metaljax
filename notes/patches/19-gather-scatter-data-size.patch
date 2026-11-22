@@ -1,0 +1,215 @@
+From 11b3bb64c0ebd456d4c862edc289dd8f63178a77 Mon Sep 17 00:00:00 2001
+From: begcdn <150344566+begcdn@users.noreply.github.com>
+Date: Fri, 23 Oct 2026 11:46:47 +0800
+Subject: [PATCH] Use data_size for gather/scatter large-offset checks (#4724)
+
+Co-authored-by: Cheng <git@zcbenz.com>
+(cherry picked from commit 06122f8bc91f1275ad2905056154e79f6b2ac904)
+---
+ mlx/backend/cuda/indexing.cpp  | 33 +++++++++++++++++++++++--------
+ mlx/backend/metal/indexing.cpp | 27 ++++++++++++++++++-------
+ python/tests/test_ops.py       | 36 ++++++++++++++++++++++++++++++++++
+ 3 files changed, 81 insertions(+), 15 deletions(-)
+
+diff --git a/mlx/backend/cuda/indexing.cpp b/mlx/backend/cuda/indexing.cpp
+index da461651b..fbdba986c 100644
+--- a/mlx/backend/cuda/indexing.cpp
++++ b/mlx/backend/cuda/indexing.cpp
+@@ -57,6 +57,12 @@ void append_indices_arg(
+   args.append(std::move(indices_strides));
+ }
+ 
++// The 64-bit path must cover both the logical size and the span reachable
++// through the strides (views) or a smaller span (broadcast arrays).
++inline bool exceeds_int32(const array& a) {
++  return a.size() > INT32_MAX || a.data_size() > INT32_MAX;
++}
++
+ } // namespace
+ 
+ void Gather::eval_gpu(const std::vector<array>& inputs, array& out) {
+@@ -75,12 +81,17 @@ void Gather::eval_gpu(const std::vector<array>& inputs, array& out) {
+   Dtype idx_dtype = nidx > 0 ? inputs[1].dtype() : int32;
+   int32_t idx_ndim = nidx > 0 ? inputs[1].ndim() : 0;
+ 
+-  bool large = (nidx > 0 && inputs[1].size() > INT32_MAX) ||
+-      (src.size() > INT32_MAX) || (out.size() > INT32_MAX);
+-
+   uint32_t slice_size = std::accumulate(
+       slice_sizes_.begin(), slice_sizes_.end(), 1, std::multiplies<uint32_t>());
+ 
++  bool large_index = false;
++  for (int i = 1; i <= nidx; ++i) {
++    large_index |= exceeds_int32(inputs[i]);
++  }
++  bool large_src = exceeds_int32(src);
++  bool large_out = out.size() > INT32_MAX;
++  bool large = large_index || large_src || large_out;
++
+   std::string module_name = fmt::format(
+       "gather_{}_{}_{}",
+       dtype_to_string(out.dtype()),
+@@ -164,8 +175,13 @@ void Scatter::eval_gpu(const std::vector<array>& inputs, array& out) {
+   Dtype idx_dtype = nidx > 0 ? inputs[1].dtype() : int32;
+   int32_t idx_ndim = nidx > 0 ? inputs[1].ndim() : 0;
+ 
+-  bool large = (nidx > 0 && inputs[1].size() > INT32_MAX) ||
+-      (upd.size() > INT32_MAX) || (out.size() > INT32_MAX);
++  bool large_out = out.size() > INT32_MAX;
++  bool large_idx = false;
++  for (int i = 1; i <= nidx; ++i) {
++    large_idx |= exceeds_int32(inputs[i]);
++  }
++  bool large_upd = exceeds_int32(upd);
++  bool large = large_out || large_idx || large_upd;
+ 
+   int32_t upd_post_idx_size = std::accumulate(
+       upd.shape().begin() + idx_ndim,
+@@ -256,7 +272,7 @@ void GatherAxis::eval_gpu(const std::vector<array>& inputs, array& out) {
+     return;
+   }
+ 
+-  bool large = idx.size() > INT32_MAX || src.size() > INT32_MAX;
++  bool large = exceeds_int32(idx) || exceeds_int32(src);
+ 
+   std::string module_name = fmt::format(
+       "gather_axis_{}_{}",
+@@ -357,7 +373,8 @@ void ScatterAxis::eval_gpu(const std::vector<array>& inputs, array& out) {
+     return;
+   }
+ 
+-  bool large = idx.size() > INT32_MAX || src.size() > INT32_MAX;
++  bool large =
++      exceeds_int32(idx) || src.size() > INT32_MAX || exceeds_int32(upd);
+ 
+   const char* op = reduce_type_ == ScatterAxis::Sum ? "Sum" : "Assign";
+   std::string module_name = fmt::format(
+@@ -623,7 +640,7 @@ void SliceUpdate::eval_gpu(const std::vector<array>& inputs, array& out) {
+   bool upd_contiguous = upd.flags().row_contiguous;
+   bool upd_scalar = upd.data_size() == 1;
+   bool out_contiguous = rc;
+-  bool large = upd.size() > INT32_MAX;
++  bool large = exceeds_int32(upd);
+   std::string module_name =
+       fmt::format("slice_update_{}_{}", op_name, dtype_to_string(out.dtype()));
+ 
+diff --git a/mlx/backend/metal/indexing.cpp b/mlx/backend/metal/indexing.cpp
+index 4ee309773..2a7457666 100644
+--- a/mlx/backend/metal/indexing.cpp
++++ b/mlx/backend/metal/indexing.cpp
+@@ -38,6 +38,12 @@ std::pair<std::string, std::string> make_index_args(
+   return {idx_args.str(), idx_arr.str()};
+ }
+ 
++// The 64-bit path must cover both the logical size and the span reachable
++// through the strides (views) or a smaller span (broadcast arrays).
++inline bool exceeds_int32(const array& a) {
++  return a.size() > INT32_MAX || a.data_size() > INT32_MAX;
++}
++
+ template <typename T>
+ inline std::string make_op(typename T::ReduceType r, const std::string& dt) {
+   switch (r) {
+@@ -78,8 +84,11 @@ void Gather::eval_gpu(const std::vector<array>& inputs, array& out) {
+     slice_size *= s;
+   }
+ 
+-  bool large_index = nidx && inputs[1].size() > INT32_MAX;
+-  bool large_src = src.size() > INT32_MAX;
++  bool large_index = false;
++  for (int i = 1; i <= nidx; ++i) {
++    large_index |= exceeds_int32(inputs[i]);
++  }
++  bool large_src = exceeds_int32(src);
+   bool large_out = out.size() > INT32_MAX;
+   bool large = large_index || large_src || large_out;
+ 
+@@ -302,8 +311,11 @@ void Scatter::eval_gpu(const std::vector<array>& inputs, array& out) {
+   }
+   auto upd_contig = upd.flags().row_contiguous;
+   bool large_out = out.size() > INT32_MAX;
+-  bool large_idx = nidx && (inputs[1].size() > INT32_MAX);
+-  bool large_upd = upd.size() > INT32_MAX;
++  bool large_idx = false;
++  for (int i = 1; i <= nidx; ++i) {
++    large_idx |= exceeds_int32(inputs[i]);
++  }
++  bool large_upd = exceeds_int32(upd);
+   bool large = large_out || large_idx || large_upd;
+   std::string kernel_name = fmt::format(
+       "scatter{0}{1}_{2}_{3}_{4}_nwork{5}_{6}",
+@@ -426,7 +438,7 @@ void GatherAxis::eval_gpu(const std::vector<array>& inputs, array& out) {
+ 
+   size_t ndim = src.ndim();
+ 
+-  bool large = idx.size() > INT32_MAX || src.size() > INT32_MAX;
++  bool large = exceeds_int32(idx) || exceeds_int32(src);
+ 
+   std::string kernel_name = fmt::format(
+       "gather_axis{0}{1}_{2}",
+@@ -526,7 +538,8 @@ void ScatterAxis::eval_gpu(const std::vector<array>& inputs, array& out) {
+ 
+   size_t ndim = src.ndim();
+ 
+-  bool large = idx.size() > INT32_MAX || src.size() > INT32_MAX;
++  bool large =
++      exceeds_int32(idx) || src.size() > INT32_MAX || exceeds_int32(upd);
+ 
+   std::string op_name;
+   switch (reduce_type_) {
+@@ -789,7 +802,7 @@ void SliceUpdate::eval_gpu(const std::vector<array>& inputs, array& out) {
+ 
+   auto [ds, rc, cc] = check_contiguity(shape, strides[1]);
+   bool out_contiguous = rc;
+-  bool large = upd.size() > INT32_MAX;
++  bool large = exceeds_int32(upd);
+   std::string kernel_name = fmt::format(
+       "slice_update_{0}_{1}{2}_{3}_{4}_{5}_nw{6}_nd{7}",
+       op_name,
+diff --git a/python/tests/test_ops.py b/python/tests/test_ops.py
+index 1d6542955..c5ca86a5c 100644
+--- a/python/tests/test_ops.py
++++ b/python/tests/test_ops.py
+@@ -1655,6 +1655,42 @@ class TestOps(mlx_tests.MLXTestCase):
+             out_mlx = mx.take_along_axis(a_mlx, mx.reshape(idx_mlx, shape), axis=ax)
+             self.assertTrue(np.array_equal(out_np, np.array(out_mlx)))
+ 
++    def test_indexing_large_strided_view(self):
++        # A strided view whose logical size fits int32 can still reach past
++        # INT32_MAX elements through its strides; indexing ops must use 64-bit
++        # offsets for the source/update span.
++        if mx.default_device() != mx.gpu:
++            self.skipTest("requires GPU")
++            return
++
++        rows, stride, cols = 2**20, 2**11 + 64, 16
++        a = (mx.arange(rows) % 251 + 1).astype(mx.uint8)[:, None] + mx.zeros(
++            (1, stride), mx.uint8
++        )
++        mx.eval(a)
++        v = a[:, :cols]
++
++        boundary = (2**31 - 1) // stride
++        ids = mx.array([0, boundary + 1, boundary + 3, rows - 1])
++        expected = (ids.astype(mx.uint32) % 251 + 1).astype(mx.uint8)
++        expected = mx.broadcast_to(expected[:, None], (ids.size, cols))
++
++        self.assertTrue(mx.array_equal(mx.take(v, ids, axis=0), expected))
++
++        idx = mx.broadcast_to(ids[:, None], (ids.size, cols))
++        self.assertTrue(mx.array_equal(mx.take_along_axis(v, idx, axis=0), expected))
++
++        # Slice update writing the strided view into a contiguous target.
++        t = mx.zeros((rows, cols), mx.uint8)
++        t[:, :] = v
++        mx.eval(t)
++        self.assertTrue(mx.array_equal(t[ids], expected))
++
++        # Scatter with the strided view as the update array.
++        t = mx.zeros((rows, cols), mx.uint8).at[mx.arange(rows)].add(v)
++        mx.eval(t)
++        self.assertTrue(mx.array_equal(t[ids], expected))
++
+     def test_along_axis_invalid_axis(self):
+         # Negative out of bounds axes used to slip past the bounds check
+         # (unsigned arithmetic made it dead code) and either raise an internal

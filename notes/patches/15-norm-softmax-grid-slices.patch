@@ -1,0 +1,612 @@
+From 12b833699695581aa0f48b4a0f5aac892a530c5f Mon Sep 17 00:00:00 2001
+From: Arup Kanti Dash <30518803+ArupKantiDas@users.noreply.github.com>
+Date: Mon, 26 Oct 2026 08:48:43 +0530
+Subject: [PATCH 1/2] Fix Metal grid truncation in
+ softmax/logsumexp/rms_norm/layer_norm past 2^27 rows (#4717)
+
+Co-authored-by: Cheng <git@zcbenz.com>
+(cherry picked from commit b996a43fa7c0d14880ce0e2685ca19c4b37360b4)
+---
+ mlx/backend/metal/logsumexp.cpp     |  23 +++---
+ mlx/backend/metal/normalization.cpp | 120 ++++++++++++++--------------
+ mlx/backend/metal/reduce.cpp        |  45 ++++-------
+ mlx/backend/metal/softmax.cpp       |  23 +++---
+ mlx/backend/metal/utils.h           |  26 ++++++
+ 5 files changed, 121 insertions(+), 116 deletions(-)
+
+diff --git a/mlx/backend/metal/logsumexp.cpp b/mlx/backend/metal/logsumexp.cpp
+index 8f7cbe3af..ff6f07b9b 100644
+--- a/mlx/backend/metal/logsumexp.cpp
++++ b/mlx/backend/metal/logsumexp.cpp
+@@ -56,7 +56,7 @@ void LogSumExp::eval_gpu(const std::vector<array>& inputs, array& out) {
+   }
+ 
+   int axis_size = in.shape().back();
+-  int n_rows = in.data_size() / axis_size;
++  int64_t n_rows = in.data_size() / axis_size;
+ 
+   const int simd_size = 32;
+   const int n_reads = 4;
+@@ -68,27 +68,24 @@ void LogSumExp::eval_gpu(const std::vector<array>& inputs, array& out) {
+ 
+   auto kernel = get_logsumexp_kernel(d, kernel_name, out);
+   {
+-    MTL::Size grid_dims, group_dims;
++    size_t threadgroup_size;
+     if (axis_size <= looped_limit) {
+       size_t threadgroup_needed = (axis_size + n_reads - 1) / n_reads;
+       size_t simds_needed = (threadgroup_needed + simd_size - 1) / simd_size;
+-      size_t threadgroup_size = simd_size * simds_needed;
++      threadgroup_size = simd_size * simds_needed;
+       assert(threadgroup_size <= kernel->maxTotalThreadsPerThreadgroup());
+-      size_t n_threads = n_rows * threadgroup_size;
+-      grid_dims = MTL::Size(n_threads, 1, 1);
+-      group_dims = MTL::Size(threadgroup_size, 1, 1);
+     } else {
+-      size_t threadgroup_size = kernel->maxTotalThreadsPerThreadgroup();
+-      size_t n_threads = n_rows * threadgroup_size;
+-      grid_dims = MTL::Size(n_threads, 1, 1);
+-      group_dims = MTL::Size(threadgroup_size, 1, 1);
++      threadgroup_size = kernel->maxTotalThreadsPerThreadgroup();
+     }
+ 
+     compute_encoder.set_compute_pipeline_state(kernel);
+-    compute_encoder.set_input_array(in, 0);
+-    compute_encoder.set_output_array(out, 1);
+     compute_encoder.set_bytes(axis_size, 2);
+-    compute_encoder.dispatch_threads(grid_dims, group_dims);
++    const int64_t in_row_bytes = int64_t(axis_size) * in.itemsize();
++    dispatch_threadgroups_in_slices(
++        compute_encoder, n_rows, threadgroup_size, [&](int64_t row) {
++          compute_encoder.set_input_array(in, 0, row * in_row_bytes);
++          compute_encoder.set_output_array(out, 1, row * out.itemsize());
++        });
+   }
+ }
+ 
+diff --git a/mlx/backend/metal/normalization.cpp b/mlx/backend/metal/normalization.cpp
+index f3370f087..1420b8327 100644
+--- a/mlx/backend/metal/normalization.cpp
++++ b/mlx/backend/metal/normalization.cpp
+@@ -50,7 +50,7 @@ void RMSNorm::eval_gpu(
+   const array& w = inputs[1];
+ 
+   auto axis_size = static_cast<uint32_t>(x.shape().back());
+-  int n_rows = x.data_size() / axis_size;
++  int64_t n_rows = x.data_size() / axis_size;
+ 
+   const int simd_size = 32;
+   const int n_reads = RMS_N_READS;
+@@ -64,31 +64,28 @@ void RMSNorm::eval_gpu(
+   {
+     auto kernel = d.get_kernel(op_name);
+ 
+-    MTL::Size grid_dims, group_dims;
++    size_t threadgroup_size;
+     if (axis_size <= looped_limit) {
+       size_t threadgroup_needed = (axis_size + n_reads - 1) / n_reads;
+       size_t simds_needed = (threadgroup_needed + simd_size - 1) / simd_size;
+-      size_t threadgroup_size = simd_size * simds_needed;
++      threadgroup_size = simd_size * simds_needed;
+       assert(threadgroup_size <= kernel->maxTotalThreadsPerThreadgroup());
+-      size_t n_threads = n_rows * threadgroup_size;
+-      grid_dims = MTL::Size(n_threads, 1, 1);
+-      group_dims = MTL::Size(threadgroup_size, 1, 1);
+     } else {
+-      size_t threadgroup_size = kernel->maxTotalThreadsPerThreadgroup();
+-      size_t n_threads = n_rows * threadgroup_size;
+-      grid_dims = MTL::Size(n_threads, 1, 1);
+-      group_dims = MTL::Size(threadgroup_size, 1, 1);
++      threadgroup_size = kernel->maxTotalThreadsPerThreadgroup();
+     }
+ 
+     uint32_t w_stride = (w.ndim() == 1) ? w.strides()[0] : 0;
+     compute_encoder.set_compute_pipeline_state(kernel);
+-    compute_encoder.set_input_array(x, 0);
+     compute_encoder.set_input_array(w, 1);
+-    compute_encoder.set_output_array(out, 2);
+     compute_encoder.set_bytes(eps_, 3);
+     compute_encoder.set_bytes(axis_size, 4);
+     compute_encoder.set_bytes(w_stride, 5);
+-    compute_encoder.dispatch_threads(grid_dims, group_dims);
++    const int64_t row_bytes = int64_t(axis_size) * x.itemsize();
++    dispatch_threadgroups_in_slices(
++        compute_encoder, n_rows, threadgroup_size, [&](int64_t row) {
++          compute_encoder.set_input_array(x, 0, row * row_bytes);
++          compute_encoder.set_output_array(out, 2, row * row_bytes);
++        });
+   }
+ }
+ 
+@@ -171,37 +168,41 @@ void RMSNormVJP::eval_gpu(
+   {
+     auto kernel = d.get_kernel(op_name, hash_name, func_consts);
+ 
+-    MTL::Size grid_dims, group_dims;
+-    if (axis_size <= looped_limit) {
+-      size_t threadgroup_needed = (axis_size + n_reads - 1) / n_reads;
+-      size_t simds_needed = (threadgroup_needed + simd_size - 1) / simd_size;
+-      size_t threadgroup_size = simd_size * simds_needed;
+-      assert(threadgroup_size <= kernel->maxTotalThreadsPerThreadgroup());
+-      size_t n_threads = n_groups * threadgroup_size;
+-      grid_dims = MTL::Size(n_threads, 1, 1);
+-      group_dims = MTL::Size(threadgroup_size, 1, 1);
+-    } else {
+-      size_t threadgroup_size = kernel->maxTotalThreadsPerThreadgroup();
+-      size_t n_threads = n_rows * threadgroup_size;
+-      grid_dims = MTL::Size(n_threads, 1, 1);
+-      group_dims = MTL::Size(threadgroup_size, 1, 1);
+-    }
+-
+     uint32_t w_stride = (w.ndim() == 1) ? w.strides()[0] : 0;
+     compute_encoder.set_compute_pipeline_state(kernel);
+-    compute_encoder.set_input_array(x, 0);
+     compute_encoder.set_input_array(w, 1);
+-    compute_encoder.set_input_array(g, 2);
+-    compute_encoder.set_output_array(gx, 3);
+-    compute_encoder.set_output_array(gw_temp, 4);
+     compute_encoder.set_bytes(eps_, 5);
+     compute_encoder.set_bytes(axis_size, 6);
+     compute_encoder.set_bytes(w_stride, 7);
+     if (axis_size <= looped_limit) {
++      size_t threadgroup_needed = (axis_size + n_reads - 1) / n_reads;
++      size_t simds_needed = (threadgroup_needed + simd_size - 1) / simd_size;
++      size_t threadgroup_size = simd_size * simds_needed;
++      assert(threadgroup_size <= kernel->maxTotalThreadsPerThreadgroup());
++      // At most target_groups threadgroups, so the grid always fits.
++      compute_encoder.set_input_array(x, 0);
++      compute_encoder.set_input_array(g, 2);
++      compute_encoder.set_output_array(gx, 3);
++      compute_encoder.set_output_array(gw_temp, 4);
+       compute_encoder.set_bytes(static_cast<uint32_t>(n_rows), 8);
+       compute_encoder.set_bytes(rows_per_group, 9);
++      compute_encoder.dispatch_threads(
++          MTL::Size(n_groups * threadgroup_size, 1, 1),
++          MTL::Size(threadgroup_size, 1, 1));
++    } else {
++      size_t threadgroup_size = kernel->maxTotalThreadsPerThreadgroup();
++      auto offset = [axis_size](const array& a, int64_t row) {
++        return row * axis_size * a.itemsize();
++      };
++      dispatch_threadgroups_in_slices(
++          compute_encoder, n_rows, threadgroup_size, [&](int64_t row) {
++            compute_encoder.set_input_array(x, 0, offset(x, row));
++            compute_encoder.set_input_array(g, 2, offset(g, row));
++            compute_encoder.set_output_array(gx, 3, offset(gx, row));
++            compute_encoder.set_output_array(
++                gw_temp, 4, has_w ? offset(gw_temp, row) : 0);
++          });
+     }
+-    compute_encoder.dispatch_threads(grid_dims, group_dims);
+   }
+ 
+   if (has_w) {
+@@ -253,7 +254,7 @@ void LayerNorm::eval_gpu(
+   const array& b = inputs[2];
+ 
+   auto axis_size = static_cast<uint32_t>(x.shape().back());
+-  int n_rows = x.data_size() / axis_size;
++  int64_t n_rows = x.data_size() / axis_size;
+ 
+   int simd_size = 32;
+   int n_reads = 8;
+@@ -268,11 +269,11 @@ void LayerNorm::eval_gpu(
+   {
+     auto kernel = d.get_kernel(op_name);
+ 
+-    MTL::Size grid_dims, group_dims;
++    size_t threadgroup_size;
+     if (axis_size <= looped_limit) {
+       size_t threadgroup_needed = (axis_size + n_reads - 1) / n_reads;
+       size_t simds_needed = (threadgroup_needed + simd_size - 1) / simd_size;
+-      size_t threadgroup_size = simd_size * simds_needed;
++      threadgroup_size = simd_size * simds_needed;
+       if (threadgroup_size > kernel->maxTotalThreadsPerThreadgroup()) {
+         std::ostringstream msg;
+         msg << "[layer_norm] Threadgroup size " << threadgroup_size
+@@ -280,28 +281,25 @@ void LayerNorm::eval_gpu(
+             << kernel->maxTotalThreadsPerThreadgroup();
+         throw std::runtime_error(msg.str());
+       }
+-      size_t n_threads = n_rows * threadgroup_size;
+-      grid_dims = MTL::Size(n_threads, 1, 1);
+-      group_dims = MTL::Size(threadgroup_size, 1, 1);
+     } else {
+-      size_t threadgroup_size = kernel->maxTotalThreadsPerThreadgroup();
+-      size_t n_threads = n_rows * threadgroup_size;
+-      grid_dims = MTL::Size(n_threads, 1, 1);
+-      group_dims = MTL::Size(threadgroup_size, 1, 1);
++      threadgroup_size = kernel->maxTotalThreadsPerThreadgroup();
+     }
+ 
+     uint32_t w_stride = (w.ndim() == 1) ? w.strides()[0] : 0;
+     uint32_t b_stride = (b.ndim() == 1) ? b.strides()[0] : 0;
+     compute_encoder.set_compute_pipeline_state(kernel);
+-    compute_encoder.set_input_array(x, 0);
+     compute_encoder.set_input_array(w, 1);
+     compute_encoder.set_input_array(b, 2);
+-    compute_encoder.set_output_array(out, 3);
+     compute_encoder.set_bytes(eps_, 4);
+     compute_encoder.set_bytes(axis_size, 5);
+     compute_encoder.set_bytes(w_stride, 6);
+     compute_encoder.set_bytes(b_stride, 7);
+-    compute_encoder.dispatch_threads(grid_dims, group_dims);
++    const int64_t row_bytes = int64_t(axis_size) * x.itemsize();
++    dispatch_threadgroups_in_slices(
++        compute_encoder, n_rows, threadgroup_size, [&](int64_t row) {
++          compute_encoder.set_input_array(x, 0, row * row_bytes);
++          compute_encoder.set_output_array(out, 3, row * row_bytes);
++        });
+   }
+ }
+ 
+@@ -394,11 +392,11 @@ void LayerNormVJP::eval_gpu(
+   {
+     auto kernel = d.get_kernel(op_name, hash_name, func_consts);
+ 
+-    MTL::Size grid_dims, group_dims;
++    size_t threadgroup_size;
+     if (axis_size <= looped_limit) {
+       size_t threadgroup_needed = (axis_size + n_reads - 1) / n_reads;
+       size_t simds_needed = (threadgroup_needed + simd_size - 1) / simd_size;
+-      size_t threadgroup_size = simd_size * simds_needed;
++      threadgroup_size = simd_size * simds_needed;
+       if (threadgroup_size > kernel->maxTotalThreadsPerThreadgroup()) {
+         std::ostringstream msg;
+         msg << "[vjp_layer_norm] Threadgroup size " << threadgroup_size
+@@ -406,27 +404,27 @@ void LayerNormVJP::eval_gpu(
+             << kernel->maxTotalThreadsPerThreadgroup();
+         throw std::runtime_error(msg.str());
+       }
+-      size_t n_threads = n_rows * threadgroup_size;
+-      grid_dims = MTL::Size(n_threads, 1, 1);
+-      group_dims = MTL::Size(threadgroup_size, 1, 1);
+     } else {
+-      size_t threadgroup_size = kernel->maxTotalThreadsPerThreadgroup();
+-      size_t n_threads = n_rows * threadgroup_size;
+-      grid_dims = MTL::Size(n_threads, 1, 1);
+-      group_dims = MTL::Size(threadgroup_size, 1, 1);
++      threadgroup_size = kernel->maxTotalThreadsPerThreadgroup();
+     }
+ 
+     uint32_t w_stride = (w.ndim() == 1) ? w.strides()[0] : 0;
+     compute_encoder.set_compute_pipeline_state(kernel);
+-    compute_encoder.set_input_array(x, 0);
+     compute_encoder.set_input_array(w, 1);
+-    compute_encoder.set_input_array(g, 2);
+-    compute_encoder.set_output_array(gx, 3);
+-    compute_encoder.set_output_array(gw_temp, 4);
+     compute_encoder.set_bytes(eps_, 5);
+     compute_encoder.set_bytes(axis_size, 6);
+     compute_encoder.set_bytes(w_stride, 7);
+-    compute_encoder.dispatch_threads(grid_dims, group_dims);
++    auto offset = [axis_size](const array& a, int64_t row) {
++      return row * axis_size * a.itemsize();
++    };
++    dispatch_threadgroups_in_slices(
++        compute_encoder, n_rows, threadgroup_size, [&](int64_t row) {
++          compute_encoder.set_input_array(x, 0, offset(x, row));
++          compute_encoder.set_input_array(g, 2, offset(g, row));
++          compute_encoder.set_output_array(gx, 3, offset(gx, row));
++          compute_encoder.set_output_array(
++              gw_temp, 4, has_w ? offset(gw_temp, row) : 0);
++        });
+   }
+ 
+   if (has_w) {
+diff --git a/mlx/backend/metal/reduce.cpp b/mlx/backend/metal/reduce.cpp
+index 5d9f6d43c..c87a79caa 100644
+--- a/mlx/backend/metal/reduce.cpp
++++ b/mlx/backend/metal/reduce.cpp
+@@ -242,27 +242,6 @@ inline auto output_grid_for_col_reduce(
+   return get_2d_grid_dims(out_shape, out_strides);
+ }
+ 
+-// Metal silently truncates a grid dimension past UINT32_MAX threads, so a
+-// column reduction too wide for one dispatch is split into several, each
+-// covering the BN-wide column blocks starting at column_offset.
+-inline void dispatch_col_reduce(
+-    CommandEncoder& compute_encoder,
+-    int64_t n_columns,
+-    int BN,
+-    int threadgroup_size,
+-    size_t grid_y,
+-    size_t grid_z) {
+-  const int64_t n_blocks = (n_columns + BN - 1) / BN;
+-  const int64_t max_blocks = UINT32_MAX / threadgroup_size;
+-  const MTL::Size group_dims(threadgroup_size, 1, 1);
+-  for (int64_t start = 0; start < n_blocks; start += max_blocks) {
+-    const int64_t blocks = std::min(max_blocks, n_blocks - start);
+-    compute_encoder.set_bytes(start * BN, 11);
+-    compute_encoder.dispatch_threads(
+-        MTL::Size(threadgroup_size * blocks, grid_y, grid_z), group_dims);
+-  }
+-}
+-
+ std::pair<Dtype, Dtype> remap_reduce_types(
+     const array& in,
+     const std::string& op_name) {
+@@ -774,7 +753,11 @@ void strided_reduce_longcolumn(
+   compute_encoder.set_input_array(intermediate, 0);
+   compute_encoder.set_output_array(out, 1);
+   second_args.encode(compute_encoder);
+-  dispatch_col_reduce(compute_encoder, out.size(), BN, threadgroup_size, 1, 1);
++  dispatch_threadgroups_in_slices(
++      compute_encoder,
++      (out.size() + BN - 1) / BN,
++      threadgroup_size,
++      [&](int64_t block) { compute_encoder.set_bytes(block * BN, 11); });
+ }
+ 
+ void strided_reduce_looped(
+@@ -834,11 +817,11 @@ void strided_reduce_looped(
+   compute_encoder.set_input_array(in, 0);
+   compute_encoder.set_output_array(out, 1);
+   args.encode(compute_encoder);
+-  dispatch_col_reduce(
++  dispatch_threadgroups_in_slices(
+       compute_encoder,
+-      args.reduction_stride,
+-      BN,
++      (args.reduction_stride + BN - 1) / BN,
+       threadgroup_size,
++      [&](int64_t block) { compute_encoder.set_bytes(block * BN, 11); },
+       out_grid_size.width,
+       out_grid_size.height);
+ }
+@@ -913,11 +896,11 @@ void strided_reduce_2pass(
+   compute_encoder.set_output_array(intermediate, 1);
+   args.encode(compute_encoder);
+   compute_encoder.set_bytes(out_size, 12);
+-  dispatch_col_reduce(
++  dispatch_threadgroups_in_slices(
+       compute_encoder,
+-      args.reduction_stride,
+-      BN,
++      (args.reduction_stride + BN - 1) / BN,
+       threadgroup_size,
++      [&](int64_t block) { compute_encoder.set_bytes(block * BN, 11); },
+       out_grid_size.width * outer_blocks,
+       out_grid_size.height);
+ 
+@@ -951,7 +934,11 @@ void strided_reduce_2pass(
+   compute_encoder.set_input_array(intermediate, 0);
+   compute_encoder.set_output_array(out, 1);
+   second_args.encode(compute_encoder);
+-  dispatch_col_reduce(compute_encoder, out.size(), BN, threadgroup_size, 1, 1);
++  dispatch_threadgroups_in_slices(
++      compute_encoder,
++      (out.size() + BN - 1) / BN,
++      threadgroup_size,
++      [&](int64_t block) { compute_encoder.set_bytes(block * BN, 11); });
+ }
+ 
+ void strided_reduce_general_dispatch(
+diff --git a/mlx/backend/metal/softmax.cpp b/mlx/backend/metal/softmax.cpp
+index f455cf2d1..1abdaec42 100644
+--- a/mlx/backend/metal/softmax.cpp
++++ b/mlx/backend/metal/softmax.cpp
+@@ -44,7 +44,7 @@ void Softmax::eval_gpu(const std::vector<array>& inputs, array& out) {
+   const array in = set_output(inputs[0]);
+ 
+   int axis_size = in.shape().back();
+-  int n_rows = in.data_size() / axis_size;
++  int64_t n_rows = in.data_size() / axis_size;
+ 
+   const int simd_size = 32;
+   const int n_reads = SOFTMAX_N_READS;
+@@ -60,27 +60,24 @@ void Softmax::eval_gpu(const std::vector<array>& inputs, array& out) {
+   auto kernel = get_softmax_kernel(d, kernel_name, precise_, out);
+   auto& compute_encoder = metal::get_command_encoder(s);
+   {
+-    MTL::Size grid_dims, group_dims;
++    size_t threadgroup_size;
+     if (axis_size <= looped_limit) {
+       size_t threadgroup_needed = (axis_size + n_reads - 1) / n_reads;
+       size_t simds_needed = (threadgroup_needed + simd_size - 1) / simd_size;
+-      size_t threadgroup_size = simd_size * simds_needed;
++      threadgroup_size = simd_size * simds_needed;
+       assert(threadgroup_size <= kernel->maxTotalThreadsPerThreadgroup());
+-      size_t n_threads = n_rows * threadgroup_size;
+-      grid_dims = MTL::Size(n_threads, 1, 1);
+-      group_dims = MTL::Size(threadgroup_size, 1, 1);
+     } else {
+-      size_t threadgroup_size = kernel->maxTotalThreadsPerThreadgroup();
+-      size_t n_threads = n_rows * threadgroup_size;
+-      grid_dims = MTL::Size(n_threads, 1, 1);
+-      group_dims = MTL::Size(threadgroup_size, 1, 1);
++      threadgroup_size = kernel->maxTotalThreadsPerThreadgroup();
+     }
+ 
+     compute_encoder.set_compute_pipeline_state(kernel);
+-    compute_encoder.set_input_array(in, 0);
+-    compute_encoder.set_output_array(out, 1);
+     compute_encoder.set_bytes(axis_size, 2);
+-    compute_encoder.dispatch_threads(grid_dims, group_dims);
++    const int64_t row_bytes = int64_t(axis_size) * out.itemsize();
++    dispatch_threadgroups_in_slices(
++        compute_encoder, n_rows, threadgroup_size, [&](int64_t row) {
++          compute_encoder.set_input_array(in, 0, row * row_bytes);
++          compute_encoder.set_output_array(out, 1, row * row_bytes);
++        });
+   }
+ }
+ 
+diff --git a/mlx/backend/metal/utils.h b/mlx/backend/metal/utils.h
+index c4cef8cb6..01ba9b73b 100644
+--- a/mlx/backend/metal/utils.h
++++ b/mlx/backend/metal/utils.h
+@@ -2,6 +2,7 @@
+ 
+ #pragma once
+ 
++#include <algorithm>
+ #include <type_traits>
+ 
+ #include "mlx/array.h"
+@@ -19,6 +20,31 @@ MTL::Size get_2d_grid_dims(const Shape& shape, const Strides& strides);
+ MTL::Size
+ get_2d_grid_dims(const Shape& shape, const Strides& strides, size_t divisor);
+ 
++// Metal silently truncates a grid dimension past UINT32_MAX threads, so a
++// launch of n_groups threadgroups along x is split into several dispatches
++// that each fit. bind(first_group) is called before every dispatch to set
++// whatever that slice needs, such as buffer offsets or a starting index. The
++// slice size is kept a multiple of 16 groups so buffer offsets stay aligned.
++// grid_y and grid_z are passed through unchanged to every dispatch.
++template <typename F>
++void dispatch_threadgroups_in_slices(
++    metal::CommandEncoder& compute_encoder,
++    int64_t n_groups,
++    size_t group_size,
++    F&& bind,
++    size_t grid_y = 1,
++    size_t grid_z = 1) {
++  const int64_t max_groups =
++      static_cast<int64_t>(UINT32_MAX / group_size) & ~int64_t(15);
++  const MTL::Size group_dims(group_size, 1, 1);
++  for (int64_t start = 0; start < n_groups; start += max_groups) {
++    const int64_t groups = std::min(max_groups, n_groups - start);
++    bind(start);
++    compute_encoder.dispatch_threads(
++        MTL::Size(groups * group_size, grid_y, grid_z), group_dims);
++  }
++}
++
+ inline NS::String* make_string(std::ostringstream& os) {
+   std::string string = os.str();
+   return NS::String::string(string.c_str(), NS::UTF8StringEncoding);
+
+From 2c8c1eb5a2eb7deb4ed59a09fc18f78772c25c02 Mon Sep 17 00:00:00 2001
+From: Oleg Eterevsky <oleg@eterevsky.com>
+Date: Sat, 7 Nov 2026 12:00:00 +0100
+Subject: [PATCH 2/2] Test softmax, logsumexp and the fast norms past a
+ 2^32-thread grid
+
+Fork test for the #4717 backport, which came without one. A
+(2**27 + 64, 4) float32 array (2 GB) launches (2**27 + 64) * 32 threads,
+2**32 + 2048: before the fix only its first 64 rows were written. Check
+rows 0, 2**26 and the last one of fast::rms_norm, fast::layer_norm,
+softmax and logsumexp against references computed on those rows.
+
+The two VJPs launch one threadgroup per row as well (and RMSNormVJP's
+slicing is this backport's own adaptation), so the norm test also checks
+their input gradient at rows on both sides of the slice boundaries
+(0, 63, 64, 4095, 2**26, 2**27, last) against the VJP of those rows
+alone, and the weight/bias gradients, sums over every row, against plain
+ops (relative error below 1e-4; unfixed the input gradient is wrong from
+row 64 on and the weight gradient is off by ~1.0).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ python/tests/test_fast.py | 61 +++++++++++++++++++++++++++++++++++++++
+ python/tests/test_ops.py  | 24 +++++++++++++++
+ 2 files changed, 85 insertions(+)
+
+diff --git a/python/tests/test_fast.py b/python/tests/test_fast.py
+index dfdcc1824..47d661b44 100644
+--- a/python/tests/test_fast.py
++++ b/python/tests/test_fast.py
+@@ -837,6 +837,67 @@ class TestFast(mlx_tests.MLXTestCase):
+         self.assertLess(mx.abs(gw1 - gw2).max() / mx.abs(gw1).mean(), 1e-5)
+         self.assertLess(mx.abs(gb1 - gb2).max() / mx.abs(gb1).mean(), 1e-5)
+ 
++    @unittest.skipIf("CI" in os.environ, "Allocates too much memory for CI")
++    def test_norm_rows_past_32bit_grid(self):
++        # One 32-thread threadgroup per row of 4: past 2**27 rows the launch
++        # has more than 2**32 threads, a grid Metal truncates silently, so
++        # only the first rows were normalized.
++        rows, dims = 2**27 + 64, 4
++        x = (mx.arange(rows * dims, dtype=mx.uint32) % 29).astype(mx.float32)
++        x = (x / 5.0 - 2.0).reshape(rows, dims)
++        w = mx.array([0.5, 0.75, 1.0, 1.25])
++        b = mx.array([-0.1, 0.0, 0.1, 0.2])
++        picks = mx.array([0, 2**26, rows - 1])
++        xs = x[picks]
++        for name, fast, ref in (
++            ("rms_norm", mx.fast.rms_norm(x, w, 1e-5), rms_norm(xs, w, 1e-5)),
++            (
++                "layer_norm",
++                mx.fast.layer_norm(x, w, b, 1e-5),
++                layer_norm(xs, w, b, 1e-5),
++            ),
++        ):
++            with self.subTest(name=name):
++                self.assertTrue(mx.allclose(fast[picks], ref, atol=1e-5).item())
++        del fast, ref
++
++        # The VJPs launch one threadgroup per row too. Check the input
++        # gradient at rows on both sides of the slice boundaries against the
++        # VJP of those rows alone, and the weight/bias gradients (sums over
++        # every row) against plain ops.
++        g = (mx.arange(rows * dims, dtype=mx.uint32) % 31).astype(mx.float32)
++        g = (g / 7.0 - 1.0).reshape(rows, dims)
++        picks = mx.array([0, 63, 64, 4095, 2**26, 2**27, rows - 1])
++        xs, gs = x[picks], g[picks]
++
++        def rms(x, w):
++            return mx.fast.rms_norm(x, w, 1e-5)
++
++        def ln(x, w, b):
++            return mx.fast.layer_norm(x, w, b, 1e-5)
++
++        for name in ("rms_norm", "layer_norm"):
++            with self.subTest(name=name + " vjp"):
++                if name == "rms_norm":
++                    _, grads = mx.vjp(rms, [x, w], [g])
++                    _, small = mx.vjp(rms, [xs, w], [gs])
++                    n = x * mx.rsqrt(mx.mean(x * x, axis=-1, keepdims=True) + 1e-5)
++                    refs = [mx.sum(g * n, axis=0)]
++                else:
++                    _, grads = mx.vjp(ln, [x, w, b], [g])
++                    _, small = mx.vjp(ln, [xs, w, b], [gs])
++                    mu = mx.mean(x, axis=-1, keepdims=True)
++                    var = mx.var(x, axis=-1, keepdims=True)
++                    n = (x - mu) * mx.rsqrt(var + 1e-5)
++                    refs = [mx.sum(g * n, axis=0), mx.sum(g, axis=0)]
++                self.assertTrue(
++                    mx.allclose(grads[0][picks], small[0], atol=1e-5).item()
++                )
++                for got, ref in zip(grads[1:], refs):
++                    err = mx.max(mx.abs(got - ref)) / mx.max(mx.abs(ref))
++                    self.assertLess(err.item(), 1e-4)
++                del grads, small, refs, n
++
+     def test_fast_transforms(self):
+         x = mx.random.uniform(shape=(2, 2, 8))
+ 
+diff --git a/python/tests/test_ops.py b/python/tests/test_ops.py
+index 1d6542955..f1a0648f0 100644
+--- a/python/tests/test_ops.py
++++ b/python/tests/test_ops.py
+@@ -2403,6 +2403,30 @@ class TestOps(mlx_tests.MLXTestCase):
+         with self.assertRaises(ValueError):
+             mx.softmax(mx.array(1.0), axis=-1)
+ 
++    @unittest.skipIf("CI" in os.environ, "Allocates too much memory for CI")
++    def test_softmax_logsumexp_rows_past_32bit_grid(self):
++        # One 32-thread threadgroup per row of 4: past 2**27 rows the launch
++        # has more than 2**32 threads, a grid Metal truncates silently, so
++        # only the first rows were reduced.
++        rows, dims = 2**27 + 64, 4
++        x = (mx.arange(rows * dims, dtype=mx.uint32) % 29).astype(mx.float32)
++        x = (x / 5.0 - 2.0).reshape(rows, dims)
++        picks = mx.array([0, 2**26, rows - 1])
++        xs = np.array(x[picks])
++        e = np.exp(xs - xs.max(axis=-1, keepdims=True))
++        expected = {
++            "softmax": e / e.sum(axis=-1, keepdims=True),
++            "logsumexp": np.log(np.exp(xs).sum(axis=-1)),
++        }
++        for name, y in (
++            ("softmax", mx.softmax(x, axis=-1)),
++            ("logsumexp", mx.logsumexp(x, axis=-1)),
++        ):
++            with self.subTest(name=name):
++                self.assertTrue(
++                    np.allclose(np.array(y[picks]), expected[name], atol=1e-5)
++                )
++
+     def test_concatenate(self):
+         a_npy = np.random.randn(32, 32, 32)
+         b_npy = np.random.randn(32, 32, 32)

@@ -73,9 +73,10 @@ class MetalDeviceDescription final : public xla::PjRtDeviceDescription {
 // The client still exposes TWO spaces -- "device" and "pinned_host" -- because
 // the kind is something jax asks about and reports back to the user, and one
 // space meant every host placement was silently answered with "device".  They
-// name the same pool, so a copy between them is the identity and no allocation
-// differs; what differs is that the plugin now says which one a buffer is on
-// rather than assuming the question away.
+// name the same pool, so no allocation differs by space; what differs is that
+// the plugin says which one a buffer is on rather than assuming the question
+// away.  A copy between them is still a real copy (a fresh buffer, as XLA:CPU
+// makes on every such route): `MetalBuffer::CopyToMemorySpace`, since bf13bed.
 class MetalMemorySpace final : public xla::PjRtMemorySpace {
  public:
   MetalMemorySpace(xla::PjRtClient* client, int id, absl::string_view kind,

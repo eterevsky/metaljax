@@ -123,9 +123,12 @@ mx::array sort_key(const mx::array& x, int64_t kind) {
   }
 }
 
-// ops/sort.py `_argsort`: mx::argsort reads the WRONG elements from a
-// non-contiguous input (MLX 0.32), and jax lowers a non-last-axis sort as
-// transpose -> sort -> transpose, so the operand is routinely a strided view.
+// ops/sort.py `_argsort`: mx::argsort read the WRONG elements from a
+// non-contiguous input (MLX 0.32), and the operand is routinely a strided
+// view (a slice or a transpose that lowered to one), so it sorts a
+// contiguous copy.  A non-last-axis sort is NOT a transposed sort: jax emits
+// stablehlo.sort with that dimension, and MLX sorts the axis in place at a
+// stride of the later dims' product (64-bit in the fork since 0029).
 mx::array stable_argsort(const mx::array& key, int axis) {
   return mx::argsort(mx::contiguous(key), axis);
 }

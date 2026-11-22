@@ -422,14 +422,17 @@ class Out {
                                                           : mx::int32);
     if (total_ > 0) {
       const size_t nbytes = static_cast<size_t>(total_) * src_.size();
-      mx::allocator::Buffer buf = mx::allocator::malloc(nbytes);
-      if (buf.ptr() == nullptr)
+      // MLX >= v0.32.4 (#4634): `malloc` returns the owning
+      // `allocator::Data`, which the array takes over (the buffer goes back
+      // to MLX's pool when the last array holding it is released).
+      mx::allocator::Data data = mx::allocator::malloc(nbytes);
+      if (data.buffer().ptr() == nullptr)
         throw std::runtime_error(
             "metaljax: host linalg could not allocate a result");
       mx::Shape shp;
       for (int64_t d : spec_.shape)
         shp.push_back(static_cast<mx::ShapeElem>(d));
-      arr_ = mx::array(buf, std::move(shp), src_);
+      arr_ = mx::array(std::move(data), std::move(shp), src_);
       // Resolved ONCE: `data<T>()` asks the Metal buffer for its contents
       // (an Objective-C message) on every call, which the batch loops below
       // would otherwise pay per item -- measured 2x on 65536 4x4 choleskys.

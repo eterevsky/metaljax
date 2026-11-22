@@ -1,0 +1,33 @@
+01 temporary-fence-tracking         base=v0.32.4                              head=b5a9f8f75 commits=1 sha256=b68334c19cfa5233
+02 gemv-occupancy                   base=v0.32.4                              head=301dd0d9d commits=1 sha256=917353ad84fffb3a
+03 dispatch-counter                 base=v0.32.4                              head=27c21b7f2 commits=1 sha256=358c040a2010e61f
+04 donate-through-stream-pins       base=fix-0.32.4/dispatch-counter          head=93adc0d8a commits=2 sha256=fb4c1ae027e6a4ef
+05 skip-empty-finalize              base=fix-0.32.4/donate-through-stream-pins head=f0e742f82 commits=1 sha256=628df154f5fc98c9
+06 transient-byte-cadence           base=v0.32.4                              head=c848cfe56 commits=1 sha256=25a19696ff6c68d3
+07 scan-nan-propagation             base=v0.32.4                              head=1a3067038 commits=1 sha256=d021ff4aa5fe45c2
+08 scan-grid-rows                   base=v0.32.4                              head=134b4dd1d commits=2 sha256=3f1cbda7a0770964
+09 view-misaligned-offset           base=v0.32.4                              head=fe81911b2 commits=1 sha256=e7d78bff6ab05643
+10 fft-four-step-large              base=v0.32.4                              head=9e214619b commits=1 sha256=bfbcea4c779b6caa
+11 concatenate-large-offsets        base=v0.32.4                              head=a22263bec commits=1 sha256=c54470aee7d3faab
+12 pad-large-offsets                base=v0.32.4                              head=09426507a commits=1 sha256=b4c2ce19b6366314
+13 fft-partial-threadgroup-bounds   base=v0.32.4                              head=a22dbc714 commits=1 sha256=98bdcba86bc419b9
+14 reduce-dispatch-grid-overflow    base=v0.32.4                              head=2425cfe7e commits=1 sha256=ed9af9944a3c910a
+15 norm-softmax-grid-slices         base=v0.32.4                              head=2c8c1eb5a commits=2 sha256=c9465c097d834927
+16 irfft-bluestein-dc               base=v0.32.4                              head=9b6c07745 commits=1 sha256=6c09276e18dd9ce3
+17 sort-partition-stride            base=v0.32.4                              head=ac36cd6f5 commits=1 sha256=007ee89636f4a5d6
+18 reduce-large-offsets             base=v0.32.4                              head=857010d3f commits=1 sha256=5bb04a422447e6c3
+19 gather-scatter-data-size         base=v0.32.4                              head=11b3bb64c commits=1 sha256=6a31e51357977ba0
+20 conv-bounds-int-overflow         base=v0.32.4                              head=525124210 commits=1 sha256=b1f0bb56fd0798b7
+21 layer-norm-fill-loop             base=v0.32.4                              head=0145bb569 commits=1 sha256=89491023a1739746
+22 sort-signed-offsets              base=v0.32.4                              head=3618959af commits=2 sha256=cd0fdce8d0fc14b0
+23 sort-axis-64bit-index            base=v0.32.4                              head=f9cc23116 commits=1 sha256=cb967ec99fe7da0b
+24 compiled-large-index-inputs      base=v0.32.4                              head=3762a08ee commits=1 sha256=ce919ee3a29a11b4
+25 complex-hypot                    base=v0.32.4                              head=0b5a02549 commits=1 sha256=2c6dd21f6cc758a4
+26 complex-power-zero-base          base=v0.32.4                              head=3b95a0c6e commits=1 sha256=767f4e1732dc7ba2
+27 sort-row-count                   base=v0.32.4                              head=964680494 commits=1 sha256=4393ca035904e4b6
+28 view-contiguity-flags            base=v0.32.4                              head=773beddc0 commits=1 sha256=c4eff017e0a9639b
+29 eval-exception-cleanup           base=v0.32.4                              head=1fe34e50d commits=1 sha256=8d98b86505d2ea90
+30 command-buffer-error-persistence base=v0.32.4                              head=fee94f88b commits=1 sha256=2ba220d53c081495
+31 compiled-constant-names          base=v0.32.4                              head=0d6cb50ab commits=1 sha256=ed948584f2e58416
+git am check: 31/31 patches apply on their own base and reproduce the branch tree
+integration: vendor/0.32.4 = d5cc882a2aa680aa6e441852b25cc0ac26b0e81d tree 7f35b83e4164cd049eaccd892be468089849734a; merge-commit unions (test files only) at 26 complex-power-zero-base (after 25's test) and 28 view-contiguity-flags (after 09's test)

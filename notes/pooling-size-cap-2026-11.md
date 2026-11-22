@@ -637,3 +637,67 @@ output dimension): a single huge window per output (e.g. a 1-D window over
 10^8 elements with a GENERIC body) is not split further.  No monoid or jax
 pooling select reaches the materializing arm at all past a window
 dimension of 64 for the selects, never for the monoids.
+
+## On the v0.32.4 MLX: the materializing selects made XLA-exact (2026-11-21)
+
+Found while porting this change onto the rebased MLX (the port stage on main
+2213e9a; logs `~/.cache/metaljax-bench/logs/jax0120/revendor/`).  The folds
+do not use an arg reduction, and their tests pass unchanged on the new MLX
+(maximum / minimum, the max / min / sum / prod reductions, where, the
+comparisons, strided slices and offset `as_strided` views kept their
+semantics from v0.32.0 to v0.32.4: only `thread` qualifiers and `cast_to`
+casts changed in those kernels; `test_eager_one_piece_is_the_fold_bitwise`
+and the strict xfails hold as they were).
+
+The MATERIALIZING arms of the two selects (fold 0: a select with a window
+dimension past 64, or every fold turned off) were an argmax / argmin over
+the window copy.  Through MLX v0.32.2 a NaN never won those; v0.32.3 (#4291)
+made the first NaN win, and the port mapped NaN to the losing extreme to keep
+the old rule.  Neither rule is XLA's loop: XLA selects the first element and
+replaces the selection wherever GE (LE) does not hold, so a NaN takes the
+selection and the element after it takes it back.  Forced onto these arms
+(`METALJAX_WINDOW_FOLD_MAX=0`), this file's NaN-exactness tests FAILED on
+BEFORE (merge16, the v0.32.0 build) and on the first rebased arm alike: the
+3x3/2 VJP counts 1005 / 894 of 7680 wrong (SAME / VALID), the 3x3/2 VALID
+JVP 598 of 1792 tangents.  A 65-wide window reaches these arms under the
+default knobs: BEFORE 500 / 460 of 4800 VJP counts wrong (SAME / VALID),
+489 of 576 JVP tangents on NaN data, and on ordered data 4 of 576 where a
+window is all -inf (the
+init pair comes first in XLA's loop and keeps the selection on a tie; the
+argmax returned the window's first element instead).
+
+Now (`ops_reduce.cc` `select_arg`): the winner is the first maximum of the
+elements after the window's last NaN, or that NaN when it ends the window --
+XLA's loop in closed form; select_and_gather_add's arm also pads its keys
+with `select_loser` (as the fold does) and lets the inits keep the selection
+where GE / LE holds and the window holds no NaN.  New tests
+(`test_selects_on_the_materializing_arm_are_xla_exact`,
+`test_wide_window_maxpool_{vjp_nan,jvp}_is_xla_exact`): all fail on BEFORE,
+pass on R7.  Under `METALJAX_WINDOW_FOLD_MAX=0` the two "separable differs"
+strict xfails XPASS (there is no separable fold then; the tests are written
+for the default knobs, where they still xfail).  The JVP's
+NaN-followed-by-holes difference stays: the materializing arm reads holes
+the fold's way.  Cost, on these arms only (a window dimension past 64, or the
+folds forced off): per window element an isnan, two selects, a compare, an
+equality and an and, plus two reductions (the last NaN's position, the best
+after it) ahead of the argmax.  Measured with the arms forced
+(`METALJAX_WINDOW_FOLD_MAX=0`), 5 paired reps, medians of R7 / BEFORE ms
+and of the per-rep ratios: stem_max (3x3/2, 32x112x112x64) grad 102.97 /
+98.59, 1.04x, jvp 1.04x; glob7_max (7x7 over 64x7x7x2048) grad 2.06 / 1.65,
+1.24x, jvp 1.79 / 1.26, 1.43x (`revendor/perf/materializing.jsonl`).  The folds, which every jax
+pooling select up to a 64-wide window takes, are untouched.  Under the
+DEFAULT knobs the arms run for every select with a window dimension past
+64, and there the cost is larger (review 1 of the rebase,
+`revendor/review1-regression/perf/wide.jsonl`, `wide-table.txt`; 5 paired
+reps, min ratio with the median ratio in brackets): a global 112x112 max
+pool as a `reduce_window` over 8x112x112x64, JVP 1.99x (1.95x; 0.48 ->
+0.96 ms), gradient 1.26x (1.28x), with NaNs in the data 1.28x; a 1-D window
+128 stride 64 over 32x4096x128, JVP 1.67x (1.73x; 3.50 -> 5.87 ms),
+gradient 1.35x (1.32x).  Letting the fold take those windows
+(`METALJAX_WINDOW_FOLD_MAX=256`) makes both arms equal (w128 JVP 2.33 /
+2.35 ms), so the difference is the arm's closed form: three reductions and
+the gather arm's any-NaN over the materialized windows where BEFORE ran one
+argmax.  A small generated kernel running XLA's sequential loop per window
+(one thread per window, the way msl.cc's `mj_seqfold_` runs a sequential
+sum) would be the cheaper exact form; it is a follow-up, not part of the
+rebase.

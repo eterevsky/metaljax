@@ -1752,9 +1752,16 @@ def test_the_holder_table_is_linear_in_the_pieces():
     as METALJAX_TIMING's `contig` phase (the materialization check, the
     table and the copies) against a 3,000-output program that needs no
     table; with one overlapping view among the pieces only that stretch of
-    two runs the largest-first pass (logs/jax0120/viewalias/r4/timing-*)."""
+    two runs the largest-first pass (logs/jax0120/viewalias/r4/timing-*).
+
+    The child runs at the plugin's own command-buffer cadence: how many of
+    the computed outputs need a check depends on where the buffers split, so
+    an MLX_MAX_OPS_PER_BUFFER / MLX_MAX_MB_PER_BUFFER override (a cadence
+    sweep) moved `checked` past its bound without touching the table."""
     env = dict(os.environ, JAX_PLATFORMS="metal", METALJAX_DEBUG="1",
                METALJAX_TIMING="1")
+    env.pop("MLX_MAX_OPS_PER_BUFFER", None)
+    env.pop("MLX_MAX_MB_PER_BUFFER", None)
     proc = subprocess.run([sys.executable, "-c", _TIMING_CHILD], env=env,
                           capture_output=True, text=True, timeout=600)
     assert proc.returncode == 0, proc.stderr[-2000:]

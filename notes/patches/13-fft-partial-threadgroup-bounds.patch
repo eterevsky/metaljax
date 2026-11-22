@@ -1,0 +1,112 @@
+From a22dbc714fb6768fea6364116587f16d89221f25 Mon Sep 17 00:00:00 2001
+From: Vignesh M <83505669+kinetrix@users.noreply.github.com>
+Date: Fri, 23 Oct 2026 19:01:57 -0400
+Subject: [PATCH] Fix FFT read/write past buffer end in partial threadgroups
+ (#4740)
+
+(cherry picked from commit 56c2bf9236d929097f61e2c6e55be4e4bb6da249)
+---
+ mlx/backend/metal/kernels/fft/readwrite.h | 13 ++++---
+ python/tests/test_fft.py                  | 41 +++++++++++++++++++++++
+ 2 files changed, 50 insertions(+), 4 deletions(-)
+
+diff --git a/mlx/backend/metal/kernels/fft/readwrite.h b/mlx/backend/metal/kernels/fft/readwrite.h
+index 86ba7df1f..8949c9cab 100644
+--- a/mlx/backend/metal/kernels/fft/readwrite.h
++++ b/mlx/backend/metal/kernels/fft/readwrite.h
+@@ -148,9 +148,12 @@ struct ReadWriter {
+   METAL_FUNC void load(scalar_T scale) const thread {
+     size_t batch_idx = size_t(elem.x * grid.y) * n;
+     short tg_idx = elem.y * grid.z + elem.z;
++    // The last threadgroup can hold fewer than grid.y rows, so bound the copy
++    // by the rows actually present rather than the full tile.
++    short tile_size = (threads_per_tg / grid.z) * n;
+     // Keep each thread's sequential access at 128 bits where possible.
+     constexpr int read_width = 16 / sizeof(in_T);
+-    short max_full_index = grid.y * n - read_width;
++    short max_full_index = tile_size - read_width;
+     short full_width_reads = elems_per_thread / read_width;
+     for (short e = 0; e < full_width_reads; e++) {
+       short index = read_width * tg_idx + read_width * threads_per_tg * e;
+@@ -160,7 +163,7 @@ struct ReadWriter {
+         buf[index + r] = post_in(in[batch_idx + index + r]) * scale;
+       }
+     }
+-    short max_index = grid.y * n - 1;
++    short max_index = tile_size - 1;
+     for (short r = 0; r < elems_per_thread % read_width; r++) {
+       short index = tg_idx + r * threads_per_tg +
+           read_width * threads_per_tg * full_width_reads;
+@@ -176,8 +179,10 @@ struct ReadWriter {
+   METAL_FUNC void write() const thread {
+     size_t batch_idx = size_t(elem.x * grid.y) * n;
+     short tg_idx = elem.y * grid.z + elem.z;
++    // See load(): bound the copy by the rows present in this threadgroup.
++    short tile_size = (threads_per_tg / grid.z) * n;
+     constexpr int read_width = 16 / sizeof(out_T);
+-    short max_full_index = grid.y * n - read_width;
++    short max_full_index = tile_size - read_width;
+     short full_width_reads = elems_per_thread / read_width;
+     for (short e = 0; e < full_width_reads; e++) {
+       short index = read_width * tg_idx + read_width * threads_per_tg * e;
+@@ -187,7 +192,7 @@ struct ReadWriter {
+         out[batch_idx + index + r] = pre_out(buf[index + r]);
+       }
+     }
+-    short max_index = grid.y * n - 1;
++    short max_index = tile_size - 1;
+     for (short r = 0; r < elems_per_thread % read_width; r++) {
+       short index = tg_idx + r * threads_per_tg +
+           read_width * threads_per_tg * full_width_reads;
+diff --git a/python/tests/test_fft.py b/python/tests/test_fft.py
+index 0e410c7c5..0c585c635 100644
+--- a/python/tests/test_fft.py
++++ b/python/tests/test_fft.py
+@@ -200,6 +200,47 @@ class TestFFT(mlx_tests.MLXTestCase):
+                         mx.allclose(output, expected, atol=atol, rtol=1e-4).item()
+                     )
+ 
++    @unittest.skipIf(not mx.metal.is_available(), "Metal is not available")
++    def test_fft_partial_threadgroup_bounds(self):
++        # When the batch does not fill the last threadgroup, the GPU FFT must
++        # not read or write past the end of its input or output buffers.
++        # Allocating and freeing a buffer of the output size right before the
++        # FFT lets the output reuse it, with `victim` placed right behind it.
++        # Clearing the cache first keeps buffers left by earlier tests from
++        # changing that placement.
++        rng = np.random.default_rng(0)
++        cases = (
++            (mx.fft.fft, (5, 41)),
++            (mx.fft.ifft, (5, 41)),
++        )
++        expected = np.arange(1000, 1441, dtype=np.int32)
++        for transform, shape in cases:
++            with (
++                self.subTest(transform=transform.__name__, shape=shape),
++                mx.stream(mx.gpu),
++            ):
++                x_np = (
++                    rng.standard_normal(shape) + 1j * rng.standard_normal(shape)
++                ).astype(np.complex64)
++                x = mx.array(x_np)
++                mx.eval(x)
++                outputs = []
++                for _ in range(10):
++                    mx.clear_cache()
++                    hole = mx.zeros(shape, mx.complex64)
++                    mx.eval(hole)
++                    victim = mx.array(expected)
++                    mx.eval(victim)
++                    del hole
++                    y = transform(x)
++                    mx.eval(y)
++                    outputs.append(y)
++                    np.testing.assert_array_equal(np.array(victim), expected)
++                np_transform = getattr(np.fft, transform.__name__)
++                np.testing.assert_allclose(
++                    np.array(outputs[-1]), np_transform(x_np), atol=1e-3, rtol=1e-4
++                )
++
+     @unittest.skip("Too slow for CI but useful for local testing.")
+     def test_fft_exhaustive(self):
+         nums = range(2, 4097)

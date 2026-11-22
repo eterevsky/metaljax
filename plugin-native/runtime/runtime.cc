@@ -200,8 +200,9 @@ void flush_eval(const std::vector<mx::array>& arrays, bool hard) {
 void trim_cache(int64_t bytes) {
   if (bytes < 0) return;
   const size_t prev = mx::set_cache_limit(static_cast<size_t>(bytes));
-  mx::allocator::Buffer poke = mx::allocator::malloc(1);
-  mx::allocator::free(poke);
+  // An owned allocator::Data frees through the allocator when it dies
+  // (MLX 0.32.4, #4634: malloc returns the owning record, free is gone).
+  { mx::allocator::Data poke = mx::allocator::malloc(1); }
   mx::set_cache_limit(prev);
 }
 

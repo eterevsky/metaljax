@@ -63,7 +63,7 @@ otherwise; evidence paths are at the end.
 | optimized-HLO text | 1 | `compiled.as_text()` shows un-inlined calls | wontfix ruling 2026-07-31 |
 | buffer_callback | 1 | `jax.experimental.buffer_callback` raises (jax-side platform list) | approved; needs upstream |
 | `solve` inside shard_map | 1 | `jnp.linalg.solve` / `inv` / `slogdet` of an operand that varies over a mesh axis raises TypeError | on the 0.11.0 list; no specific ruling |
-| sparse BCOO, MLX fusion bug #8 | 2 | **silent wrong values** (see 3.2) | tracked-open since 2026-08-05; no fork branch |
+| sparse BCOO, MLX fusion bug #8 | 2 | **silent wrong values** (see 3.2) | tracked-open since 2026-08-05; **fixed 2026-11-12** by MLX fork branch 31 (`notes/mlx-fusion-bug8-2026-11.md`); both pass on arm R5 |
 
 11 of the 129 fail the same way on CPU; 118 are caused by metaljax.
 
@@ -118,7 +118,7 @@ fixes are held outside main because they fail on the shipped MLX: `test_cumulati
 
 | Bug | Reach | Status |
 |---|---|---|
-| MLX fusion bug #8: after one specific earlier op in the process, a plain f32 `zeros((22,5)).at[r,c].add(u)` drops ~25 % of its elements | narrow known trigger, mechanism unexplained; `no_fuse` cures it | open, no fork branch; a standalone repro now exists |
+| MLX fusion bug #8: after one specific earlier op in the process, a plain f32 `zeros((22,5)).at[r,c].add(u)` drops ~25 % of its elements | narrow known trigger, mechanism unexplained; `no_fuse` cures it | **fixed 2026-11-12**: fused kernels with colliding names (constants written without separators), MLX fork branch 31 `compiled-constant-names`; `notes/mlx-fusion-bug8-2026-11.md` |
 | quantized f16 int4 matmul returns NaN where CPU gives 0 | prefill-shaped int4 layers whose partial sums overflow f16 | fixed upstream in v0.32.4; arrives with the MLX update |
 | complex `0 ** 0.0` is 0 (CPU: 1) | `jnp.power(z, 0.0)`, `z ** 0j`, `jnp.vander` on complex input holding 0; `z ** 0` with an integer exponent is right | needs a fork fix; planned with the MLX update |
 | `x * mask.astype(float32)` gives NaN where CPU gives 0 for a masked NaN/inf | masked-loss pattern under jit. Metal does plain IEEE arithmetic; CPU's 0 comes from XLA's simplifier, and CPU eager also gives NaN | algsimp, paused |
@@ -260,11 +260,11 @@ Still open:
 
 | Item | Closes | State |
 |---|---|---|
-| MLX update to v0.32.4 + re-vendor | all of 3.1, the quantized-matmul NaN, complex 0**0 (with a fork fix); ~1,200 held tests land | port phase started 2026-11-11; gates after it |
+| MLX update to v0.32.4 + re-vendor | all of 3.1, the quantized-matmul NaN, complex 0**0 (with a fork fix); ~1,200 held tests land | port re-applied onto main 2213e9a and validated 2026-11-21 (arm R7: tests/ 5900 passed / 134 xfailed, 607 tests that fail on the shipped MLX pass: 588 held, 9 bug-#8 tests, 10 new this round; pinned suite 126 failing, the two bug-#8 sparse ids fixed, none new; perf within 3 % of BEFORE except integer `//` / `%` 1.17-1.20x (int_safe_div), scatter_add 1.02-1.05x, threefry_loop 0.95-0.97x; the XLA-exact select on the materializing pooling arms (a window dimension past 64 under the default knobs) costs max-pool JVP up to 2.0x and gradients 1.26-1.35x there; a cold process (kernels not in the OS Metal cache) pays +2.5-2.8 s per 240 jit programs against +0.9-1.6 s on the v0.32.0 build, equal once warm; notes/mlx-vendoring-plan.md section 7); re-vendor next, gates after it |
 | intwrap | signed-overflow comparisons | deferred past 0.12.0 (section 7, answer 7) |
 | algsimp | `x * mask` and the other XLA simplifier folds | deferred past 0.12.0; the `x * mask` rule first (section 7, answer 7) |
 | stagepool | out-of-memory near the limit | queued |
-| MLX fusion bug #8 | the 2 sparse failures and the scatter-add risk | no item; check after the MLX update |
+| MLX fusion bug #8 | the 2 sparse failures and the scatter-add risk | fixed 2026-11-12 (fork branch 31, arm R5) |
 | `j012-pool`, `j012-lu`, `j012-ctan` | the pooling cap; `solve` / `inv` speed and the shard_map failure; complex `tan` / `tanh` | all three on main 2026-11-12 (notes/pooling-size-cap-2026-11.md, host-lu-2026-11.md, complex-tan-2026-11.md) |
 | Deferred past 0.12.0 (section 7, answer 5) | duplicate-index set, compilation cache, `geqp3`, `spsolve`, uint32 slice starts, XlaTransform, `sqrtm` | no items |
 | Release steps | gate tooling still names jax 0.11.2; whitelist file to build and vet; README is stale; candidate, A/B battery, gate, wheel | after the fixes |

@@ -1,0 +1,197 @@
+From fe81911b20b0dd43c2dcb333dfe839c6f3ddc7ed Mon Sep 17 00:00:00 2001
+From: Oleg Eterevsky <oleg@eterevsky.com>
+Date: Wed, 11 Nov 2026 23:21:36 +0100
+Subject: [PATCH] Copy a view whose byte offset is misaligned for its new type,
+ on the CPU too
+
+#4585 (v0.32.4) stopped View::eval_gpu from sharing its input's buffer
+when the input's byte offset is not a multiple of the output item size.
+View::eval_cpu still shares it, so a uint8 slice starting at byte 1 viewed
+as uint32 on the CPU stream becomes an array at byte offset 1.  Host reads
+are right (raw_ptr() + offset), but on unified memory GPU kernels read
+CPU-stream arrays in place: they bind the buffer at the array's byte
+offset and address it as the new type, and on an M5 Max they read the
+aligned-down address (a uint32 view at byte 1, 2 or 3 reads the word at
+byte 0).  So a view made on the CPU stream and read on the GPU is misread,
+and C++ code on the CPU side gets a misaligned pointer.  On v0.32.4,
+test_view_misaligned_offset reports 74 misread views, all made on the CPU.
+
+View::eval_cpu now shares only when in.offset() % obytes == 0, as
+eval_gpu does; otherwise it takes the existing copy branch, which copies
+the input (read as its own, aligned, type) into a fresh buffer and views
+that.  Every other buffer-sharing primitive offsets by whole elements of
+its own type, so View was the only producer.
+
+Before #4585 the copy branch only saw non-row-contiguous inputs; the
+misaligned ones it now also gets (on both backends) are row contiguous, so
+they are copied as one block (CopyType::Vector: 1.37 vs 1.93 ms per
+256 MB on the GPU, 3.9 vs 63.7 ms on the CPU, against a General copy;
+measured on v0.32.0).  Inputs that reached the branch before keep the
+General copy, and aligned views are untouched: still zero-copy.
+
+test_view_misaligned_offset: int16, bfloat16, uint32, float32, int64 and
+complex64 views of uint8 at every offset 0..2*itemsize, 2-D and 3-D row
+contiguous reshapes of a misaligned slice, an empty misaligned slice, bool
+slices (which the CPU copies through a uint8 alias), and float16 slices at
+odd element offsets holding -0, denormals, inf and signaling and quiet NaN
+payloads, compared as bits; each view made on each device and read in a
+kernel on each device.  It collects every misread and fails once with the
+list.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ mlx/backend/cpu/primitives.cpp | 17 ++++++--
+ mlx/backend/gpu/primitives.cpp |  8 +++-
+ python/tests/test_ops.py       | 76 ++++++++++++++++++++++++++++++++++
+ 3 files changed, 96 insertions(+), 5 deletions(-)
+
+diff --git a/mlx/backend/cpu/primitives.cpp b/mlx/backend/cpu/primitives.cpp
+index d2f5481b9..8bcced947 100644
+--- a/mlx/backend/cpu/primitives.cpp
++++ b/mlx/backend/cpu/primitives.cpp
+@@ -380,8 +380,12 @@ void View::eval_cpu(const std::vector<array>& inputs, array& out) {
+   // - type size is the same
+   // - type size is smaller and the last axis is contiguous
+   // - the entire array is row contiguous
+-  if (ibytes == obytes || (obytes < ibytes && in.strides().back() == 1) ||
+-      in.flags().row_contiguous) {
++  // and the byte offset is a multiple of the output type size: the result
++  // must be addressable as the output type, here and by GPU kernels that
++  // read it in place (they bind the buffer at the array's byte offset).
++  if (in.offset() % obytes == 0 &&
++      (ibytes == obytes || (obytes < ibytes && in.strides().back() == 1) ||
++       in.flags().row_contiguous)) {
+     auto strides = in.strides();
+     for (int i = 0; i < static_cast<int>(strides.size()) - 1; ++i) {
+       strides[i] *= ibytes;
+@@ -402,15 +406,20 @@ void View::eval_cpu(const std::vector<array>& inputs, array& out) {
+     out.copy_shared_buffer(
+         in, strides, flags, in.data_size() * ibytes / obytes);
+   } else {
++    // Only a misaligned offset sends a row contiguous input here: copy it as
++    // one contiguous block (copy_vector copies in.data_size() elements, and
++    // a row contiguous input has data_size() == size()).
++    auto ctype =
++        in.flags().row_contiguous ? CopyType::Vector : CopyType::General;
+     auto tmp = array(
+         in.shape(), in.dtype() == bool_ ? uint8 : in.dtype(), nullptr, {});
+     tmp.set_data(allocator::malloc(tmp.nbytes()));
+     if (in.dtype() == bool_) {
+       auto in_tmp = array(in.shape(), uint8, nullptr, {});
+       in_tmp.copy_shared_buffer(in);
+-      copy_cpu_inplace(in_tmp, tmp, CopyType::General, stream());
++      copy_cpu_inplace(in_tmp, tmp, ctype, stream());
+     } else {
+-      copy_cpu_inplace(in, tmp, CopyType::General, stream());
++      copy_cpu_inplace(in, tmp, ctype, stream());
+     }
+ 
+     auto flags = out.flags();
+diff --git a/mlx/backend/gpu/primitives.cpp b/mlx/backend/gpu/primitives.cpp
+index bf17029ff..e1301738b 100644
+--- a/mlx/backend/gpu/primitives.cpp
++++ b/mlx/backend/gpu/primitives.cpp
+@@ -270,9 +270,15 @@ void View::eval_gpu(const std::vector<array>& inputs, array& out) {
+     out.copy_shared_buffer(
+         in, strides, flags, in.data_size() * ibytes / obytes);
+   } else {
++    // Only a misaligned offset sends a row contiguous input here: copy it as
++    // one contiguous block.
+     auto tmp = array(in.shape(), in.dtype(), nullptr, {});
+     tmp.set_data(allocator::malloc(tmp.nbytes()));
+-    copy_gpu_inplace(in, tmp, CopyType::General, stream());
++    copy_gpu_inplace(
++        in,
++        tmp,
++        in.flags().row_contiguous ? CopyType::Vector : CopyType::General,
++        stream());
+ 
+     auto flags = out.flags();
+     flags.contiguous = true;
+diff --git a/python/tests/test_ops.py b/python/tests/test_ops.py
+index 1d6542955..046de3087 100644
+--- a/python/tests/test_ops.py
++++ b/python/tests/test_ops.py
+@@ -4258,6 +4258,82 @@ class TestOps(mlx_tests.MLXTestCase):
+         expected = expected + np.arange(8, dtype=np.int16).reshape(2, 4).T
+         self.assertTrue(np.array_equal(a + b, expected))
+ 
++    def test_view_misaligned_offset(self):
++        # A view whose byte offset is not a multiple of the new item size
++        # (e.g. a uint8 slice starting at an odd byte) must not share its
++        # input's buffer: kernels bind the buffer at the view's byte offset
++        # and address it as the new type, so a shared misaligned view is read
++        # at the wrong address. Read every view in a kernel on every device,
++        # with the view itself made on every device: an array made on the CPU
++        # stream is read in place by GPU kernels too.
++        devices = [mx.cpu]
++        if mx.metal.is_available():
++            devices.append(mx.gpu)
++        uints = {
++            2: (mx.uint16, np.uint16),
++            4: (mx.uint32, np.uint32),
++            8: (mx.uint64, np.uint64),
++        }
++        failures = []
++
++        def check(name, x_np, x, t):
++            # x holds x_np's elements, at whatever offset its slice gives it.
++            dt = getattr(mx, t)
++            ut, ut_np = uints[dt.size]
++            # Compare bits, not values: a copy must keep NaN payloads and -0.
++            expected = np.ascontiguousarray(x_np).view(ut_np)
++            for view_dev, read_dev in product(devices, devices):
++                v = mx.view(x, dt, stream=view_dev)
++                # The same-width view keeps v's offset; the add reads it.
++                u = mx.view(v, ut, stream=read_dev)
++                out = mx.add(u, mx.array(0, ut), stream=read_dev)
++                if not np.array_equal(out, expected):
++                    failures.append(
++                        f"{name} as {t}, view on {view_dev}, read on {read_dev}"
++                    )
++
++        # uint8 slices at every byte offset
++        a_np = (np.arange(256) * 37 % 251).astype(np.uint8)
++        a = mx.array(a_np)
++        for t in ["int16", "bfloat16", "uint32", "float32", "int64", "complex64"]:
++            size = getattr(mx, t).size
++            for s in range(2 * size + 1):
++                e = s + 8 * size
++                check(f"uint8[{s}:{e}]", a_np[s:e], a[s:e], t)
++
++        # Row contiguous 2-D and 3-D sources: a reshaped slice keeps its offset
++        for t in ["int16", "uint32", "int64"]:
++            for s in range(getattr(mx, t).size + 1):
++                for shape in [(8, 16), (2, 4, 16)]:
++                    x_np = a_np[s : s + 128].reshape(shape)
++                    x = a[s : s + 128].reshape(shape)
++                    check(f"uint8[{s}:{s + 128}].reshape{shape}", x_np, x, t)
++
++        # An empty slice at a misaligned offset
++        for t in ["int16", "uint32", "int64"]:
++            check("uint8[1:1]", a_np[1:1], a[1:1], t)
++
++        # bool slices (the CPU copies them through a uint8 alias)
++        b_np = a_np % 2 == 1
++        b = mx.array(b_np)
++        for t in ["int16", "uint32", "int64"]:
++            size = getattr(mx, t).size
++            for s in range(size + 1):
++                e = s + 8 * size
++                check(f"bool[{s}:{e}]", b_np[s:e], b[s:e], t)
++
++        # float16 slices at odd element offsets: the copy must keep the bits of
++        # -0, denormals, infinity, and signaling and quiet NaNs with payloads
++        h_bits = [0x8000, 0x0001, 0x83FF, 0x7C00, 0x7C01, 0x7D55, 0x7FFF, 0xFE01]
++        h_np = np.array(h_bits * 4, dtype=np.uint16)
++        h = mx.view(mx.array(h_np), mx.float16)
++        for t in ["float32", "uint32"]:
++            for s in range(4):
++                check(f"float16[{s}:{s + 16}]", h_np[s : s + 16], h[s : s + 16], t)
++
++        if failures:
++            self.fail(f"{len(failures)} misread views:\n" + "\n".join(failures))
++
+     def _hadamard(self, N):
+         # Matches scipy.linalg.hadamard
+         H = np.array([[1]], dtype=np.int64)

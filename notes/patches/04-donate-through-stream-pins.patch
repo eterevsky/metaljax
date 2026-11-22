@@ -1,0 +1,849 @@
+From d43dd0d87e06c84c87984b3e1c7f15aec8bb2be3 Mon Sep 17 00:00:00 2001
+From: Oleg Eterevsky <oleg@eterevsky.com>
+Date: Sun, 6 Sep 2026 10:29:33 +0200
+Subject: [PATCH 1/2] Donate a slice update's operand through the stream's own
+ command-buffer pins
+
+`SliceUpdate` and `DynamicSliceUpdate` copy their whole operand into the
+output before writing the window unless the operand is donatable.  On the
+Metal backend an operand that any kernel of a still-live command buffer
+read is never donatable: `gpu::eval` keeps a `shared_ptr<Data>` on every
+input of every primitive it encodes until the buffer completes, so
+`array::is_donatable()` -- a use-count test -- sees a second holder.  For
+a decode loop's KV cache (read by the layer's attention, then written by
+the next layer's update, then read by the next token's attention) that
+is every update: an 8 KiB write costs a 20 MiB copy, every time.
+
+Those pins keep the buffer ALIVE while the GPU may still read it; on the
+stream that encoded the reads they are not an observer of its contents,
+because a kernel encoded later on the same stream is ordered after them:
+within an encoder by the write-after-read barrier `register_output_array`
+already inserts, across encoders by a fence.  This patch lets the two
+slice updates donate through such pins, and makes that ordering explicit:
+
+* `allocator::Data` (which `array::Data` is) gains a 64-bit pin word
+  (count, count from the open encoder generation, the generation, the
+  stream), maintained by compare-and-swap from `detail::pin_data` /
+  `unpin_data`.
+* `array::is_donatable(bool through_stream_pins)`: with the flag, a
+  buffer whose extra holders are exactly the pins of the calling
+  stream is donatable; the strict `is_donatable()` is unchanged, and so
+  is every primitive that calls it.  Both require an owned buffer
+  (`Data::is_owned()`): a zero-copy wrap of foreign memory is never
+  donated, through pins or not.  Pins from another stream, or from
+  more encoders than the word counts, keep the strict answer.
+* `gpu::eval` sets a per-thread eval context (stream, encoder generation)
+  around `eval_gpu` (reset by a scope guard, so a throwing primitive
+  leaves the strict test behind), and pins through the encoder (`CommandEncoder::pin`,
+  one pin per encoder per buffer, one completion handler per command
+  buffer instead of one per primitive).  The handler releases the pins
+  BEFORE the scheduler's and the dispatch accounting's completion
+  notices.
+* A donation that saw through pins of encoders that have already ended
+  marks the encoder, and `end_encoding` then waits on the fence of every
+  encoder still in flight -- fence waits apply to the whole compute pass,
+  so the pass runs after everything committed ahead of it.  Paid only by
+  an encoder that donated that way.
+* `SliceUpdate::eval_gpu` (Metal) and `DynamicSliceUpdate::eval_gpu`
+  (gpu) donate a row-contiguous, same-dtype operand through the pins.
+  `metal::dispatch_stats()` reports how many did and how many copied.
+
+The CUDA backend never sets the eval context, so `is_donatable(true)` is
+the strict test there and nothing changes.
+
+Port notes (v0.32.0 -> v0.32.4).  #4634 replaced `array::Data` with
+`using Data = allocator::Data` (the allocator owns what it mallocs, a
+foreign buffer carries a deleter, `is_donatable()` requires
+`is_owned()`).  The pin word moves into `allocator::Data`: pins are per
+BUFFER -- every array that shares the storage (views, donated outputs)
+holds the same Data -- and Data is the per-buffer ownership record, so
+it is the one place a holder count can sit next to the use count it
+explains.  A side table keyed by the Data pointer would cost a lookup on
+every pin and a lifetime protocol of its own.  The word is 8 bytes per
+buffer, untouched by the CUDA backend.  Data's move constructor leaves
+the new object unpinned: a Data is moved only on its way into the
+shared_ptr arrays hold, before anything can pin it.
+
+#4689 added `end_encoding(wait_in_flight)` (used by `Fence::wait`), which
+waits on the fences still mapped in `prev_ce_outputs_`.  It does not
+replace the in-flight list here: that map is keyed by OUTPUT buffer, so
+an encoder that read the donated buffer and whose outputs have all been
+superseded by later writers is no longer in it, while
+`inflight_fences_` holds every encoder that has ended and whose command
+buffer has not completed.  The two waits share `waiting_on`, so a fence
+both name is waited on once.
+
+The holder count is read before the pin word, with an acquire fence
+between them: shared_ptr::use_count() is a relaxed load, and arm64 may
+satisfy it after the later acquire load of the word, which would undo the
+order the equality relies on.  The word keeps the stream index in 16
+signed bits; stream indices are global and never reused, so a pin from a
+stream past INT16_MAX is recorded as mixed (the strict test) instead of
+wrapping onto another stream's index, and an eval on such a stream never
+donates through pins.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ mlx/allocator.h                |  34 ++++++++
+ mlx/array.cpp                  | 147 +++++++++++++++++++++++++++++++++
+ mlx/array.h                    |  43 ++++++++++
+ mlx/backend/gpu/primitives.cpp |  26 ++++--
+ mlx/backend/metal/device.cpp   |  81 +++++++++++++++++-
+ mlx/backend/metal/device.h     |  35 ++++++++
+ mlx/backend/metal/eval.cpp     |  53 ++++++++----
+ mlx/backend/metal/indexing.cpp |  21 ++++-
+ mlx/backend/metal/metal.h      |   4 +
+ 9 files changed, 419 insertions(+), 25 deletions(-)
+
+diff --git a/mlx/allocator.h b/mlx/allocator.h
+index 6ef859945..e08515839 100644
+--- a/mlx/allocator.h
++++ b/mlx/allocator.h
+@@ -2,6 +2,8 @@
+ 
+ #pragma once
+ 
++#include <atomic>
++#include <cstdint>
+ #include <cstdlib>
+ #include <functional>
+ #include <utility>
+@@ -70,6 +72,9 @@ class Data {
+   Data(Buffer buffer, Deleter d) : buffer_(buffer), deleter_(std::move(d)) {}
+   Data(const Data& other) = delete;
+   Data& operator=(const Data& other) = delete;
++  // A Data is moved only on its way into the shared_ptr that arrays hold
++  // (array::set_data), before any backend can have pinned it, so the moved-to
++  // object starts with no pins.
+   Data(Data&& other) noexcept
+       : buffer_(std::exchange(other.buffer_, Buffer(nullptr))),
+         deleter_(std::exchange(other.deleter_, nullptr)),
+@@ -91,10 +96,39 @@ class Data {
+     return owned_;
+   }
+ 
++  // Pins: the references the Metal backend's command buffers hold on this
++  // buffer until the GPU is done with it (backend/metal/eval.cpp pins every
++  // input of every primitive it encodes; the completion handler releases
++  // them).  A pin keeps the buffer ALIVE, but on the stream that encoded
++  // the read it is not an observer of the buffer's CONTENTS: a kernel
++  // encoded later on the same stream runs after the reads it pins (the
++  // encoder orders a write after the reads of the same buffer, and a
++  // later encoder waits on the fences of the ones still in flight).  So
++  // `array::is_donatable(/*through_stream_pins=*/true)` may see through
++  // them.  The word lives here, with the buffer's ownership, because pins
++  // are per BUFFER: every array sharing it (views, donated outputs) holds
++  // the same Data.
++  //
++  // One 64-bit word, changed only by compare-and-swap (the eval thread
++  // pins, a completion thread unpins; see detail::pin_data in array.h):
++  //   bits  0..7   pins        pins outstanding (one per encoder that read it)
++  //   bits  8..15  gen_pins    ...of which from encoder generation `gen`
++  //   bits 16..47  gen         the encoder generation of the latest pin
++  //   bits 48..63  stream      int16: -1 none, -2 several streams, else
++  //                            the stream index every pin came from
++  static constexpr uint64_t kNoPins = 0xFFFF000000000000ull; // stream -1
++  std::atomic<uint64_t>& pins() {
++    return pins_;
++  }
++  const std::atomic<uint64_t>& pins() const {
++    return pins_;
++  }
++
+  private:
+   Buffer buffer_;
+   Deleter deleter_;
+   bool owned_{false};
++  std::atomic<uint64_t> pins_{kNoPins};
+ 
+   explicit Data(Buffer buffer) : buffer_(buffer), owned_(true) {}
+   friend Data malloc(size_t size);
+diff --git a/mlx/array.cpp b/mlx/array.cpp
+index cf49a0fe5..1cee580b1 100644
+--- a/mlx/array.cpp
++++ b/mlx/array.cpp
+@@ -1,4 +1,7 @@
+ // Copyright © 2023-2024 Apple Inc.
++#include <algorithm>
++#include <atomic>
++#include <cstdint>
+ #include <functional>
+ #include <unordered_map>
+ 
+@@ -10,6 +13,150 @@
+ 
+ namespace mlx::core {
+ 
++namespace detail {
++
++EvalContext& eval_context() {
++  static thread_local EvalContext ctx;
++  return ctx;
++}
++
++DonationCounters& donation_counters() {
++  // Immortal: a completion handler may still count after static
++  // destruction has begun.
++  static DonationCounters* counters = new DonationCounters();
++  return *counters;
++}
++
++namespace {
++
++// The layout of `allocator::Data::pins()` (allocator.h).
++constexpr uint64_t kPinsMask = 0xFFull;
++constexpr int kGenPinsShift = 8;
++constexpr uint64_t kGenPinsMask = 0xFFull << kGenPinsShift;
++constexpr int kGenShift = 16;
++constexpr uint64_t kGenMask = 0xFFFFFFFFull << kGenShift;
++constexpr int kStreamShift = 48;
++constexpr int64_t kStreamNone = -1;
++constexpr int64_t kStreamMixed = -2;
++// The word keeps the stream index in 16 signed bits.  Stream indices are
++// global and never reused, so a long-lived process can outgrow them; a pin
++// from such a stream is recorded as kStreamMixed (the strict test), never
++// truncated onto another stream's index.
++constexpr int64_t kStreamMax = INT16_MAX;
++
++inline int64_t pins_stream(uint64_t w) {
++  return static_cast<int16_t>(static_cast<uint16_t>(w >> kStreamShift));
++}
++inline uint64_t pack(int64_t stream, uint32_t gen, uint32_t gen_pins,
++                     uint32_t pins) {
++  return (static_cast<uint64_t>(static_cast<uint16_t>(static_cast<int16_t>(stream)))
++          << kStreamShift) |
++      (static_cast<uint64_t>(gen) << kGenShift) |
++      (static_cast<uint64_t>(gen_pins & 0xFF) << kGenPinsShift) |
++      static_cast<uint64_t>(pins & 0xFF);
++}
++
++} // namespace
++
++void pin_data(std::atomic<uint64_t>& pins, int stream, uint32_t gen) {
++  uint64_t old = pins.load(std::memory_order_relaxed);
++  for (;;) {
++    const uint32_t n = static_cast<uint32_t>(old & kPinsMask);
++    const uint32_t ng = static_cast<uint32_t>((old & kGenPinsMask) >> kGenPinsShift);
++    const uint32_t g = static_cast<uint32_t>((old & kGenMask) >> kGenShift);
++    const int64_t s = pins_stream(old);
++    uint64_t next;
++    if (stream < 0 || stream > kStreamMax) {
++      next = pack(kStreamMixed, 0, 0, std::min<uint32_t>(n + 1, 255));
++    } else if (n == 0) {
++      next = pack(stream, gen, 1, 1);
++    } else if (n >= 255 || s == kStreamMixed || s != stream) {
++      // Several streams, or more encoders than the word can count: the
++      // strict test from here on until every pin is gone.
++      next = pack(kStreamMixed, 0, 0, std::min<uint32_t>(n + 1, 255));
++    } else if (g == gen) {
++      next = pack(stream, gen, ng + 1, n + 1);
++    } else {
++      next = pack(stream, gen, 1, n + 1);
++    }
++    if (pins.compare_exchange_weak(
++            old, next, std::memory_order_release, std::memory_order_relaxed)) {
++      return;
++    }
++  }
++}
++
++void unpin_data(std::atomic<uint64_t>& pins) {
++  uint64_t old = pins.load(std::memory_order_relaxed);
++  for (;;) {
++    const uint32_t n = static_cast<uint32_t>(old & kPinsMask);
++    uint64_t next;
++    if (n <= 1) {
++      next = allocator::Data::kNoPins;
++    } else {
++      // A pin that completes belongs to an encoder that has ended, never
++      // to the open generation, so only the total moves.  (When the word
++      // saturated at 255 the count is a floor; it still reaches zero,
++      // because every pin that was counted is released.)
++      next = (old & ~kPinsMask) | static_cast<uint64_t>(n - 1);
++    }
++    if (pins.compare_exchange_weak(
++            old, next, std::memory_order_release, std::memory_order_relaxed)) {
++      return;
++    }
++  }
++}
++
++} // namespace detail
++
++bool array::is_donatable(bool through_stream_pins) const {
++  if (array_desc_.use_count() != 1) {
++    return false;
++  }
++  const long holders = array_desc_->data.use_count();
++  // As in the strict test: an empty array, or a buffer the allocator does not
++  // own (a zero-copy wrap of foreign memory), is never donatable.
++  if (holders == 0 || !array_desc_->data->is_owned()) {
++    return false;
++  }
++  if (holders == 1) {
++    return true;
++  }
++  if (!through_stream_pins) {
++    return false;
++  }
++  const detail::EvalContext& ctx = detail::eval_context();
++  if (ctx.stream < 0 || ctx.stream > detail::kStreamMax) {
++    return false;
++  }
++  // The holder count is read first (above), the word second.  A pin is
++  // released (unpin) BEFORE its shared_ptr<Data> is dropped, and taken AFTER
++  // it is copied, so with the reads in this order any skew between them only
++  // ever makes the equality below fail.  use_count() is a relaxed
++  // load, which arm64 may satisfy after a later acquire load; the fence keeps
++  // it first.
++  std::atomic_thread_fence(std::memory_order_acquire);
++  const uint64_t w =
++      array_desc_->data->pins().load(std::memory_order_acquire);
++  if (detail::pins_stream(w) != ctx.stream) {
++    return false;
++  }
++  const long pins = static_cast<long>(w & detail::kPinsMask);
++  if (holders != 1 + pins) {
++    return false; // a view, a temporary, another array: a real observer
++  }
++  const uint32_t g = static_cast<uint32_t>((w & detail::kGenMask) >> detail::kGenShift);
++  const long open = (g == ctx.gen)
++      ? static_cast<long>((w & detail::kGenPinsMask) >> detail::kGenPinsShift)
++      : 0;
++  if (pins > open) {
++    // Some of those reads were encoded by encoders that have ended (still
++    // in flight, or done): the backend must order this encoder after them.
++    detail::eval_context().inflight_donation = true;
++  }
++  return true;
++}
++
+ array::array(const std::complex<float>& val, Dtype dtype /* = complex64 */)
+     : array_desc_(std::make_shared<ArrayDesc>(Shape{}, dtype)) {
+   auto cval = static_cast<complex64_t>(val);
+diff --git a/mlx/array.h b/mlx/array.h
+index fd71104bc..9237996aa 100644
+--- a/mlx/array.h
++++ b/mlx/array.h
+@@ -2,6 +2,7 @@
+ #pragma once
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cstdint>
+ #include <functional>
+ #include <memory>
+@@ -19,6 +20,40 @@ namespace mlx::core {
+ // Forward declaration
+ class Primitive;
+ 
++namespace detail {
++
++// The Metal backend's per-thread eval context: which stream the calling
++// thread is encoding on and which encoder generation is open there
++// (backend/metal/eval.cpp sets it around a primitive's eval_gpu).  `stream`
++// is -1 outside an eval, which makes `array::is_donatable(true)` the strict
++// test.  `inflight_donation` is set by a donation that saw through the pins
++// of encoders that have already ended; the backend reads it back to order
++// the encoder after them.
++struct EvalContext {
++  int stream = -1;
++  uint32_t gen = 0;
++  bool inflight_donation = false;
++};
++MLX_API EvalContext& eval_context();
++
++// How often a slice update wrote into its operand's buffer versus copying
++// it first (diagnostic; read by metal::dispatch_stats()).
++struct DonationCounters {
++  std::atomic<uint64_t> slice_update_donated{0};
++  std::atomic<uint64_t> slice_update_copied{0};
++};
++MLX_API DonationCounters& donation_counters();
++
++// Pin bookkeeping over `allocator::Data::pins()` (backend/metal/device.cpp
++// calls these; here so the word's layout has one owner).  `pin_data` records
++// one more outstanding read of the buffer by encoder generation `gen` of
++// `stream`; `unpin_data` releases one.  Overflow and a second stream both
++// saturate into the "several streams" state, which is the strict one.
++MLX_API void pin_data(std::atomic<uint64_t>& pins, int stream, uint32_t gen);
++MLX_API void unpin_data(std::atomic<uint64_t>& pins);
++
++} // namespace detail
++
+ using ShapeElem = int32_t;
+ using Shape = SmallVector<ShapeElem>;
+ using Strides = SmallVector<int64_t>;
+@@ -286,6 +321,14 @@ class MLX_API array {
+         (array_desc_->data.use_count() == 1) && array_desc_->data->is_owned();
+   }
+ 
++  /** The same question, but a buffer whose only other holders are the pins
++   * of command buffers on the CALLING stream (see `allocator::Data::pins`)
++   * is still donatable.  Only meaningful inside a primitive's `eval_gpu` on the Metal
++   * backend, where the eval context names the stream; anywhere else it is
++   * the strict test above.  A primitive that donates through pins from
++   * encoders still in flight is ordered after them by the backend. */
++  bool is_donatable(bool through_stream_pins) const;
++
+   /** The array's siblings. */
+   const std::vector<array>& siblings() const {
+     return array_desc_->siblings;
+diff --git a/mlx/backend/gpu/primitives.cpp b/mlx/backend/gpu/primitives.cpp
+index bf17029ff..530648656 100644
+--- a/mlx/backend/gpu/primitives.cpp
++++ b/mlx/backend/gpu/primitives.cpp
+@@ -125,12 +125,28 @@ void DynamicSliceUpdate::eval_gpu(
+     return;
+   }
+ 
+-  // Copy or donate input to output
++  // Copy or donate input to output.  The donation looks through the pins
++  // of this stream's command buffers (array::is_donatable(true)): a loop
++  // carry that the previous iteration's kernels read is dead to everyone
++  // but those pins, and writing its window in place is the point of a
++  // slice update on a cache.  Row-contiguous only, so the shared buffer
++  // has exactly the strides `compute_dynamic_offset` and the window copy
++  // below read from `out`.
+   auto s = stream();
+-  auto ctype = in.flags().contiguous && in.size() == in.data_size()
+-      ? CopyType::Vector
+-      : CopyType::General;
+-  copy_gpu(in, out, in.data_size() == 1 ? CopyType::Scalar : ctype, s);
++  if (in.dtype() == out.dtype() && in.flags().row_contiguous &&
++      in.size() == in.data_size() &&
++      in.is_donatable(/* through_stream_pins = */ true)) {
++    out.copy_shared_buffer(in);
++    detail::donation_counters().slice_update_donated.fetch_add(
++        1, std::memory_order_relaxed);
++  } else {
++    auto ctype = in.flags().contiguous && in.size() == in.data_size()
++        ? CopyType::Vector
++        : CopyType::General;
++    copy_gpu(in, out, in.data_size() == 1 ? CopyType::Scalar : ctype, s);
++    detail::donation_counters().slice_update_copied.fetch_add(
++        1, std::memory_order_relaxed);
++  }
+ 
+   auto out_offset =
+       compute_dynamic_offset(start_indices, out.strides(), axes_, s);
+diff --git a/mlx/backend/metal/device.cpp b/mlx/backend/metal/device.cpp
+index 2178217b3..80db363f9 100644
+--- a/mlx/backend/metal/device.cpp
++++ b/mlx/backend/metal/device.cpp
+@@ -425,6 +425,11 @@ DispatchStats dispatch_stats() {
+   s.gpu_gap_ns = acct.gpu_gap_ns.load(std::memory_order_relaxed);
+   s.queue_ns = acct.queue_ns.load(std::memory_order_relaxed);
+   s.now_ns = dispatch_clock_ns();
++  auto& dc = detail::donation_counters();
++  s.slice_update_donated =
++      dc.slice_update_donated.load(std::memory_order_relaxed);
++  s.slice_update_copied =
++      dc.slice_update_copied.load(std::memory_order_relaxed);
+   return s;
+ }
+ 
+@@ -432,7 +437,7 @@ CommandEncoder::CommandEncoder(
+     Device& d,
+     int index,
+     ResidencySets& residency_sets)
+-    : device_(d), residency_sets_(residency_sets) {
++    : device_(d), residency_sets_(residency_sets), index_(index) {
+   auto pool = new_scoped_memory_pool();
+   queue_ = NS::TransferPtr(device_.mtl_device()->newCommandQueue());
+   if (!queue_) {
+@@ -501,6 +506,12 @@ void CommandEncoder::register_output_array(const array& a) {
+   }
+ }
+ 
++void CommandEncoder::pin(const std::shared_ptr<array::Data>& data) {
++  if (data && pinned_.insert(data).second) {
++    detail::pin_data(data->pins(), index_, generation_);
++  }
++}
++
+ void CommandEncoder::add_temporary(array arr) {
+   temporaries_.push_back(std::move(arr));
+ }
+@@ -594,9 +605,29 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
+         }
+       }
+     }
++    // A primitive in this encoder donated a buffer whose readers were
++    // encoded by encoders that have ended (array::is_donatable(true) saw
++    // through their pins): its write must not start before those reads
++    // are done.  Waiting on every fence still in flight is the conservative
++    // form -- fence waits apply to the whole compute pass, so this orders
++    // the pass after everything committed ahead of it -- and it is paid
++    // only by an encoder that actually donated that way.  (The
++    // `wait_in_flight` walk above is not enough: it visits the fences of
++    // the encoders whose OUTPUTS are still mapped, and an encoder that only
++    // read the donated buffer may have had every output superseded.)
++    if (needs_inflight_wait_) {
++      for (auto& f : inflight_fences_) {
++        if (waiting_on.insert(f).second) {
++          encoder_->waitForFence(f.get());
++        }
++      }
++    }
+     for (auto& out : all_outputs_) {
+       prev_ce_outputs_[out] = fence_;
+     }
++    // This encoder is now in flight until its command buffer completes.
++    inflight_fences_.push_back(fence_);
++    ended_fences_.push_back(fence_);
+   }
+ 
+   encoder_->updateFence(fence_.get());
+@@ -619,6 +650,7 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
+   encoder_->endEncoding();
+   encoder_.reset();
+   needs_barrier_ = false;
++  needs_inflight_wait_ = false;
+   concurrent_ = false;
+   prev_inputs_.clear();
+   next_inputs_.clear();
+@@ -626,6 +658,14 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
+   next_outputs_.clear();
+   concurrent_outputs_.clear();
+   all_inputs_.clear();
++  // The pins this encoder took stay until the command buffer completes; a
++  // later encoder in the same buffer starts a new generation, so its
++  // donations treat them as in-flight reads (fenced above), never as its own.
++  generation_++;
++  if (!pinned_.empty()) {
++    ended_pins_.push_back(std::move(pinned_));
++    pinned_.clear();
++  }
+ }
+ 
+ void CommandEncoder::signal_event(Event event, uint64_t value) {
+@@ -660,14 +700,51 @@ void CommandEncoder::commit(std::function<void()> completion) {
+   if (ops == 0) {
+     acct.empty_command_buffers.fetch_add(1, std::memory_order_relaxed);
+   }
++  // Every pin the encoders of this command buffer took (gpu::eval's input
++  // retention) rides in its completion handler and is released there
++  // FIRST, ahead of the scheduler's task accounting and the dispatch
++  // accounting, so that whoever learns of the completion from either of
++  // those finds the buffers already donatable.
++  std::vector<std::unordered_set<std::shared_ptr<array::Data>>> pins =
++      std::move(ended_pins_);
++  ended_pins_.clear();
++  if (!pinned_.empty()) {
++    // An encoder still open at commit (a bare `commit()` without
++    // `end_encoding()`): its pins complete with this buffer too.
++    pins.push_back(std::move(pinned_));
++    pinned_.clear();
++    generation_++;
++  }
++  std::vector<NS::SharedPtr<MTL::Fence>> fences = std::move(ended_fences_);
++  ended_fences_.clear();
+   buffer_->addCompletedHandler(
+-      [&error_ = error_,
++      [this,
++       &error_ = error_,
+        wait_events = std::move(wait_events_),
+        signal_events = std::move(signal_events_),
+        completion = std::move(completion),
++       pins = std::move(pins),
++       fences = std::move(fences),
+        ops,
+        commit_ns,
+        cb_index](MTL::CommandBuffer* cbuf) mutable {
++        for (auto& set : pins) {
++          for (auto& d : set) {
++            detail::unpin_data(d->pins());
++          }
++          set.clear();
++        }
++        pins.clear();
++        if (!fences.empty()) {
++          std::lock_guard lk(outputs_mtx_);
++          for (auto& f : fences) {
++            auto it = std::find(
++                inflight_fences_.begin(), inflight_fences_.end(), f);
++            if (it != inflight_fences_.end()) {
++              inflight_fences_.erase(it);
++            }
++          }
++        }
+         if (completion) {
+           completion();
+         }
+diff --git a/mlx/backend/metal/device.h b/mlx/backend/metal/device.h
+index 305a35a77..9e020cbb9 100644
+--- a/mlx/backend/metal/device.h
++++ b/mlx/backend/metal/device.h
+@@ -8,6 +8,7 @@
+ #include <shared_mutex>
+ #include <unordered_map>
+ #include <unordered_set>
++#include <vector>
+ 
+ #include "mlx/array.h"
+ #include "mlx/backend/common/metal_kernel.h"
+@@ -101,6 +102,25 @@ class MLX_API CommandEncoder {
+   void commit(std::function<void()> completion = nullptr);
+   void synchronize();
+ 
++  // Keep `data` alive until the command buffer holding the current encoder
++  // has completed (gpu::eval pins every input of every primitive it
++  // encodes).  One pin per encoder per buffer, whatever the number of
++  // kernels reading it; released by the command buffer's completion
++  // handler, BEFORE the dispatch accounting books that buffer as complete.
++  void pin(const std::shared_ptr<array::Data>& data);
++  // The generation of the open encoder: what `allocator::Data::pins()`
++  // tags a pin with, so `array::is_donatable(true)` can tell the pins of
++  // THIS encoder (ordered by its own barriers) from those of encoders that
++  // have ended.
++  uint32_t generation() const {
++    return generation_;
++  }
++  // A primitive donated a buffer that encoders which have already ended
++  // may still be reading: this encoder must wait on their fences.
++  void require_inflight_wait() {
++    needs_inflight_wait_ = true;
++  }
++
+   MTL::CommandBuffer* get_command_buffer() const {
+     return buffer_.get();
+   }
+@@ -147,6 +167,21 @@ class MLX_API CommandEncoder {
+   // A map of prior command encoder outputs to their corresponding fence.
+   std::unordered_map<const void*, NS::SharedPtr<MTL::Fence>> prev_ce_outputs_;
+   std::mutex outputs_mtx_;
++
++  // Stream index (the eval context's `stream`).
++  int index_{0};
++  // Encoders ended so far on this stream; the open one's generation.
++  uint32_t generation_{0};
++  // The buffers the open encoder has pinned, the pins of the encoders that
++  // ended in the open command buffer (released at its completion), and the
++  // fences of every encoder that has ended but whose command buffer has not
++  // completed -- what a donation through in-flight pins waits on.  The two
++  // fence lists are under `outputs_mtx_` (completion handlers prune them).
++  bool needs_inflight_wait_{false};
++  std::unordered_set<std::shared_ptr<array::Data>> pinned_;
++  std::vector<std::unordered_set<std::shared_ptr<array::Data>>> ended_pins_;
++  std::vector<NS::SharedPtr<MTL::Fence>> ended_fences_;
++  std::vector<NS::SharedPtr<MTL::Fence>> inflight_fences_;
+ };
+ 
+ class MLX_API Device {
+diff --git a/mlx/backend/metal/eval.cpp b/mlx/backend/metal/eval.cpp
+index 43a6fb993..1128822ac 100644
+--- a/mlx/backend/metal/eval.cpp
++++ b/mlx/backend/metal/eval.cpp
+@@ -41,30 +41,55 @@ void eval(array& arr) {
+       inputs = arr.inputs();
+     }
+ 
++    // The eval context is what lets a primitive donate an operand whose
++    // only other holders are this stream's pins (array::is_donatable(true)):
++    // it names the stream and the open encoder generation, and carries
++    // back whether such a donation saw through pins of encoders that have
++    // already ended -- reads this encoder must then be fenced after.
++    //
++    // The context is reset on the way out even when eval_gpu throws (a
++    // failing eval leaves the process usable since #3675), so a later
++    // is_donatable(true) outside an eval stays the strict test; a donation
++    // made before the throw still orders the encoder.
++    struct ContextScope {
++      detail::EvalContext& ctx;
++      metal::CommandEncoder& encoder;
++      ~ContextScope() {
++        ctx.stream = -1;
++        if (ctx.inflight_donation) {
++          encoder.require_inflight_wait();
++          ctx.inflight_donation = false;
++        }
++      }
++    };
++    auto& ctx = detail::eval_context();
++    ctx.stream = s.index;
++    ctx.gen = encoder.generation();
++    ctx.inflight_donation = false;
++    ContextScope scope{ctx, encoder};
+     debug_set_primitive_buffer_label(command_buffer, arr.primitive());
+     arr.primitive().eval_gpu(arr.inputs(), outputs);
+   }
+-  std::unordered_set<std::shared_ptr<array::Data>> buffers;
++  // Keep every input (and every sibling output) alive until the command
++  // buffer completes: the encoder holds the pins and hands them to the
++  // buffer's completion handler at commit.  An input the output was
++  // donated to is the output's own buffer now, not a read to protect.
++  const auto& out_data = arr.data_shared_ptr();
+   for (auto& in : arr.inputs()) {
+-    buffers.insert(in.data_shared_ptr());
+-  }
+-  for (auto& s : arr.siblings()) {
+-    buffers.insert(s.data_shared_ptr());
++    if (in.data_shared_ptr() != out_data) {
++      encoder.pin(in.data_shared_ptr());
++    }
+   }
+-  // Remove the output if it was donated to by an input
+-  if (auto it = buffers.find(arr.data_shared_ptr()); it != buffers.end()) {
+-    buffers.erase(it);
++  for (auto& sib : arr.siblings()) {
++    if (sib.data_shared_ptr() != out_data) {
++      encoder.pin(sib.data_shared_ptr());
++    }
+   }
+ 
+   if (encoder.needs_commit()) {
+     encoder.end_encoding();
+     scheduler::notify_new_task(s);
+-    encoder.commit([s, buffers = std::move(buffers)]() {
+-      scheduler::notify_task_completion(s);
+-    });
+-  } else {
+-    command_buffer->addCompletedHandler(
+-        [buffers = std::move(buffers)](MTL::CommandBuffer* cbuf) {});
++    encoder.commit([s]() { scheduler::notify_task_completion(s); });
+   }
+ }
+ 
+diff --git a/mlx/backend/metal/indexing.cpp b/mlx/backend/metal/indexing.cpp
+index 4ee309773..6439a191c 100644
+--- a/mlx/backend/metal/indexing.cpp
++++ b/mlx/backend/metal/indexing.cpp
+@@ -721,10 +721,23 @@ void SliceUpdate::eval_gpu(const std::vector<array>& inputs, array& out) {
+     return;
+   }
+ 
+-  auto ctype = in.flags().contiguous && in.size() == in.data_size()
+-      ? CopyType::Vector
+-      : CopyType::General;
+-  copy_gpu(in, out, in.data_size() == 1 ? CopyType::Scalar : ctype, stream());
++  // Copy or donate input to output (see DynamicSliceUpdate::eval_gpu for
++  // why the donation may look through this stream's pins).
++  if (in.dtype() == out.dtype() && in.flags().row_contiguous &&
++      in.size() == in.data_size() &&
++      in.is_donatable(/* through_stream_pins = */ true)) {
++    out.copy_shared_buffer(in);
++    detail::donation_counters().slice_update_donated.fetch_add(
++        1, std::memory_order_relaxed);
++  } else {
++    auto ctype = in.flags().contiguous && in.size() == in.data_size()
++        ? CopyType::Vector
++        : CopyType::General;
++    copy_gpu(
++        in, out, in.data_size() == 1 ? CopyType::Scalar : ctype, stream());
++    detail::donation_counters().slice_update_copied.fetch_add(
++        1, std::memory_order_relaxed);
++  }
+   auto [data_offset, out_strides] =
+       prepare_slice(out, start_indices_, strides_);
+ 
+diff --git a/mlx/backend/metal/metal.h b/mlx/backend/metal/metal.h
+index ed2f79d37..2021c0524 100644
+--- a/mlx/backend/metal/metal.h
++++ b/mlx/backend/metal/metal.h
+@@ -65,6 +65,10 @@ struct DispatchStats {
+   uint64_t gpu_gap_ns = 0; // idle between consecutive buffers on the GPU
+   uint64_t queue_ns = 0; // sum of GPU start - host commit time
+   uint64_t now_ns = 0; // host clock when the snapshot was taken
++  // Slice updates (static and dynamic) that wrote into their operand's
++  // buffer, and those that copied it first (array::is_donatable(true)).
++  uint64_t slice_update_donated = 0;
++  uint64_t slice_update_copied = 0;
+ };
+ MLX_API DispatchStats dispatch_stats();
+ 
+
+From 93adc0d8a253f8d8e78d41d75e356858b8e5aa36 Mon Sep 17 00:00:00 2001
+From: Oleg Eterevsky <oleg@eterevsky.com>
+Date: Thu, 12 Nov 2026 11:23:51 +0100
+Subject: [PATCH 2/2] Test that a donated slice update waits for an in-flight
+ read
+
+The donation through stream pins lets slice_update write into a buffer
+whose only other holder is a command buffer that is still running.
+That is correct only because the donating encoder waits on the fences
+of every encoder still in flight.  Nothing in MLX's tests exercised
+that wait, and a consumer's (metaljax's) donation tests and race probes
+still pass with it switched off.
+
+test_slice_update_donates_past_an_in_flight_read is a decode-loop
+shape: a 64 MB cache is read by a slow chain of matmuls plus a sum,
+committed with async_eval and not waited for, and then updated in one
+element by slice_update in the next eval, 16 times.  It checks that
+every sum saw the cache as it was before that step's update, that the
+final cache is right, and that the updates donated: peak memory above
+the start stays under half the cache (a copy adds at least one whole
+cache).  The Python bindings do not expose the dispatch statistics'
+donated/copied counts, so the donation is checked through peak memory.
+
+With the in-flight wait switched off (a local build that skips the
+waitForFence loop in CommandEncoder::end_encoding), the reads see the
+written cache -- 16 of 16 at the default command-buffer budget, 15 of
+16 with MLX_MAX_OPS_PER_BUFFER=1 -- and the test fails in every run (5
+of 5, and 1 of 1 at ops=1); with the wait it passes in every run.  On
+vanilla MLX the update copies (peak +71 MiB) and the peak check fails.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ python/tests/test_memory.py | 48 +++++++++++++++++++++++++++++++++++++
+ 1 file changed, 48 insertions(+)
+
+diff --git a/python/tests/test_memory.py b/python/tests/test_memory.py
+index 8436dab09..80c086acf 100644
+--- a/python/tests/test_memory.py
++++ b/python/tests/test_memory.py
+@@ -98,6 +98,54 @@ class TestMemory(mlx_tests.MLXTestCase):
+         del a
+         self.assertEqual(init_mem, mx.get_active_memory())
+ 
++    @unittest.skipIf(not mx.metal.is_available(), "Metal is not available")
++    def test_slice_update_donates_past_an_in_flight_read(self):
++        # A decode-loop shape (fork test): a cache is read by a slow kernel
++        # that is still in flight (committed by async_eval, not waited for),
++        # then written by slice_update in the next eval.  The cache's only
++        # other holder is then the in-flight command buffer, so the update
++        # donates the cache instead of copying it, and its write must wait
++        # for the in-flight read: every read must see the cache as it was
++        # before that step's update.
++        n = 4096
++        steps = 16
++        with mx.stream(mx.gpu):
++            mx.synchronize()
++            mx.clear_cache()
++            w = mx.random.normal((n, 64), key=mx.random.key(0))
++            cache = mx.zeros((n * n,))  # 64 MB
++            mx.eval(cache, w)
++            expected = []
++            total = 0.0
++            mx.reset_peak_memory()
++            base = mx.get_active_memory()
++            sums = []
++            for t in range(steps):
++                m = cache.reshape(n, n)
++                r = m @ w
++                for _ in range(6):
++                    r = m @ (r * 1e-3 + w)
++                # Exact: the cache holds small integers.
++                sums.append(mx.sum(cache))
++                expected.append(total)
++                mx.async_eval(r, sums[-1])
++                idx = (t * 7919) % (n * n)
++                new = mx.slice_update(
++                    cache, mx.full((1,), float(t + 1)), mx.array([idx]), (0,)
++                )
++                del cache, m
++                mx.eval(new)
++                total += t + 1
++                cache = new
++                del r, new
++            mx.eval(cache)
++            peak = mx.get_peak_memory() - base
++
++            self.assertEqual([s.item() for s in sums], expected)
++            self.assertEqual(cache.sum().item(), total)
++            # A copy would add at least one 64 MB cache to the peak.
++            self.assertLess(peak, cache.nbytes // 2)
++
+ 
+ if __name__ == "__main__":
+     mlx_tests.MLXTestRunner()

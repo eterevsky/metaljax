@@ -1,0 +1,291 @@
+From b705816d8ffb8647385fc3f7413387ab3266504b Mon Sep 17 00:00:00 2001
+From: Cheng <zcbenz@gmail.com>
+Date: Tue, 27 Oct 2026 08:54:09 +0900
+Subject: [PATCH 1/2]  Fix strided_scan reading/writing out-of-bounds (#4430)
+
+Co-authored-by: Rohith Kapelli <kapellirohith@gmail.com>
+(cherry picked from commit c5afbf3927a8c15544671ecc3207b1bb2222d01b)
+---
+ mlx/backend/cuda/scan.cu             | 11 ++++++++---
+ mlx/backend/metal/kernels/scan.h     | 15 +++++++++------
+ mlx/backend/metal/kernels/scan.metal |  5 +++--
+ mlx/backend/metal/scan.cpp           |  7 ++++---
+ python/tests/test_ops.py             | 12 ++++++++++++
+ 5 files changed, 36 insertions(+), 14 deletions(-)
+
+diff --git a/mlx/backend/cuda/scan.cu b/mlx/backend/cuda/scan.cu
+index a3666d46f..c503c6045 100644
+--- a/mlx/backend/cuda/scan.cu
++++ b/mlx/backend/cuda/scan.cu
+@@ -206,7 +206,8 @@ __global__ void strided_scan(
+     U* out,
+     int32_t axis_size,
+     int64_t stride,
+-    int64_t stride_blocks) {
++    int64_t stride_blocks,
++    int64_t data_size) {
+   auto grid = cg::this_grid();
+   auto block = cg::this_thread_block();
+   auto warp = cg::tiled_partition<WARP_SIZE>(block);
+@@ -233,7 +234,10 @@ __global__ void strided_scan(
+   uint32_t scan_offset_y = warp.thread_rank();
+   uint32_t scan_offset_x = warp.meta_group_rank() * n_scans;
+ 
+-  uint32_t stride_limit = stride - global_index_x;
++  int64_t stride_limit = cuda::std::min(
++      stride - global_index_x,
++      data_size - offset - global_index_x);
++
+   in += offset + global_index_x + read_offset_x;
+   out += offset + global_index_x + read_offset_x;
+   U* read_into = read_buffer + read_offset_y * BN_pad + read_offset_x;
+@@ -435,7 +439,8 @@ void scan_gpu_inplace(
+                   gpu_ptr<U>(out),
+                   axis_size,
+                   stride,
+-                  stride_blocks);
++                  stride_blocks,
++                  int64_t(in.data_size()));
+             }
+           });
+         });
+diff --git a/mlx/backend/metal/kernels/scan.h b/mlx/backend/metal/kernels/scan.h
+index 2e5493961..6607872d9 100644
+--- a/mlx/backend/metal/kernels/scan.h
++++ b/mlx/backend/metal/kernels/scan.h
+@@ -411,8 +411,9 @@ template <
+     const device T* in [[buffer(0)]],
+     device U* out [[buffer(1)]],
+     const constant size_t& axis_size [[buffer(2)]],
+-    const constant size_t& stride [[buffer(3)]],
+-    const constant size_t& stride_blocks [[buffer(4)]],
++    const constant int64_t& stride [[buffer(3)]],
++    const constant int64_t& stride_blocks [[buffer(4)]],
++    const constant int64_t& data_size [[buffer(5)]],
+     uint3 gid [[threadgroup_position_in_grid]],
+     uint3 gsize [[threadgroups_per_grid]],
+     uint3 lid [[thread_position_in_threadgroup]],
+@@ -434,15 +435,17 @@ template <
+   }
+ 
+   // Compute offsets
+-  size_t full_gid = gid.y + gsize.y * size_t(gid.z);
+-  size_t offset = full_gid / stride_blocks * axis_size * stride;
+-  size_t global_index_x = full_gid % stride_blocks * BN;
++  int64_t full_gid = gid.y + int64_t(gsize.y) * gid.z;
++  int64_t offset = full_gid / stride_blocks * axis_size * stride;
++  int64_t global_index_x = full_gid % stride_blocks * BN;
+   uint read_offset_y = (lid.x * N_READS) / BN;
+   uint read_offset_x = (lid.x * N_READS) % BN;
+   uint scan_offset_y = simd_lane_id;
+   uint scan_offset_x = simd_group_id * n_scans;
+ 
+-  uint stride_limit = stride - global_index_x;
++  int64_t stride_limit =
++      min(stride - global_index_x, data_size - offset - global_index_x);
++
+   in += offset + global_index_x + read_offset_x;
+   out += offset + global_index_x + read_offset_x;
+   threadgroup U* read_into =
+diff --git a/mlx/backend/metal/kernels/scan.metal b/mlx/backend/metal/kernels/scan.metal
+index 854db9da2..abc9463c3 100644
+--- a/mlx/backend/metal/kernels/scan.metal
++++ b/mlx/backend/metal/kernels/scan.metal
+@@ -32,8 +32,9 @@ using namespace metal;
+       const device itype* in [[buffer(0)]],                          \
+       device otype* out [[buffer(1)]],                               \
+       const constant size_t& axis_size [[buffer(2)]],                \
+-      const constant size_t& stride [[buffer(3)]],                   \
+-      const constant size_t& stride_blocks [[buffer(4)]],            \
++      const constant int64_t& stride [[buffer(3)]],                  \
++      const constant int64_t& stride_blocks [[buffer(4)]],           \
++      const constant int64_t& data_size [[buffer(5)]],               \
+       uint3 gid [[threadgroup_position_in_grid]],                    \
+       uint3 gsize [[threadgroups_per_grid]],                         \
+       uint3 lid [[thread_position_in_threadgroup]],                  \
+diff --git a/mlx/backend/metal/scan.cpp b/mlx/backend/metal/scan.cpp
+index 7253d3c12..4b9cfee86 100644
+--- a/mlx/backend/metal/scan.cpp
++++ b/mlx/backend/metal/scan.cpp
+@@ -89,11 +89,12 @@ void scan_gpu_inplace(
+     MTL::Size group_dims(thread_group_size, 1, 1);
+     compute_encoder.dispatch_threads(grid_dims, group_dims);
+   } else {
+-    size_t stride = in.strides()[axis];
++    size_t stride = in.strides(axis);
+     int bn = 32;
+     size_t stride_blocks = (stride + bn - 1) / bn;
+-    compute_encoder.set_bytes(stride, 3);
+-    compute_encoder.set_bytes(stride_blocks, 4);
++    compute_encoder.set_bytes(int64_t(stride), 3);
++    compute_encoder.set_bytes(int64_t(stride_blocks), 4);
++    compute_encoder.set_bytes(int64_t(in.data_size()), 5);
+ 
+     // Compute the thread grid
+     int n_reads = (in.itemsize() <= 4) ? 4 : 2;
+diff --git a/python/tests/test_ops.py b/python/tests/test_ops.py
+index 1d6542955..a63da2999 100644
+--- a/python/tests/test_ops.py
++++ b/python/tests/test_ops.py
+@@ -2853,6 +2853,18 @@ class TestOps(mlx_tests.MLXTestCase):
+                     msg=f"{op} reverse={reverse}",
+                 )
+ 
++    def test_scan_does_not_write_past_the_output(self):
++        for n, off in ((64, 63), (512, 400)):
++            with self.subTest(n=n, off=off):
++                base = mx.arange(1, n + 1, dtype=mx.float32).reshape(1, n)
++                canaries = [mx.zeros((16,)) + i for i in range(12)]
++                mx.eval(base, *canaries)
++                before = [np.array(x) for x in [base] + canaries]
++                mx.eval(mx.cumsum(base[:, off:], axis=0))
++                after = [np.array(x) for x in [base] + canaries]
++                for b, a in zip(before, after):
++                    self.assertTrue(np.array_equal(b, a))
++
+     def test_cummax_cummin_nan(self):
+         nan = float("nan")
+         cases = [
+
+From 134b4dd1d9ce3da6124c44646d20acdd387cae42 Mon Sep 17 00:00:00 2001
+From: Oleg Eterevsky <oleg@eterevsky.com>
+Date: Wed, 11 Nov 2026 23:23:06 +0100
+Subject: [PATCH 2/2] Test scans whose grid or column blocks could run past
+ their data
+
+A regression test for two upstream fixes, both carried here: #4420
+(v0.32.3, "Fix Metal grid sizing for strided scans") stops the strided
+kernel's grid from over-counting rows -- on v0.32.0 (5, 40, 37) over
+axis 1 dispatched 40 rows for 5 -- and #4430 ("Fix strided_scan
+reading/writing out-of-bounds", cherry-picked onto v0.32.4 on this
+branch; not in a tag yet) bounds the strided kernel's columns by the
+input's data size.  The second matters for a scanned axis of extent 1
+sliced from a wider array: x[0:1, 7:] of a (3, 4096) array keeps stride
+4096 over 4089 elements, so every column block past the data read and
+wrote neighbouring allocations; on v0.32.4 without #4430, cumsum/cummax
+of such a slice return wrong values, clobber live arrays, and end in a
+GPU address fault.
+
+test_scans_strided_rows covers dense middle-axis scans over a sweep of
+shapes, broadcast (stride-0) inputs on both kernels between interleaved
+live canaries, and sliced size-1 scanned axes -- small views, and slices
+of rows up to 4096 wide whose small outputs sit between live canaries --
+on both devices.  #4430's own test_scan_does_not_write_past_the_output
+places its canaries without that interleaving, so whether it catches
+the out-of-bounds write on v0.32.4 without the fix depends on what
+memory the stray writes land in: it is flaky there (it passed in some
+of our runs and failed in others, e.g. subtest n=512, off=400).  The
+test added here is the reliable detector: it fails on v0.32.0 and on
+v0.32.4 without #4430, and passes with it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ python/tests/test_ops.py | 95 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 95 insertions(+)
+
+diff --git a/python/tests/test_ops.py b/python/tests/test_ops.py
+index a63da2999..eeb1f032e 100644
+--- a/python/tests/test_ops.py
++++ b/python/tests/test_ops.py
+@@ -2817,6 +2817,101 @@ class TestOps(mlx_tests.MLXTestCase):
+                     mx.eval(out)
+                     self.assertEqual(out.shape, a.shape)
+ 
++    def test_scans_strided_rows(self):
++        # A strided scan over a middle axis used to get a grid with more rows
++        # than the array has (for (5, 40, 37) over axis 1: 40 instead of 5),
++        # reading and writing past the end of the input and the output.
++        canaries = [mx.full((4096,), i, mx.int32) for i in range(16)]
++        mx.eval(canaries)
++        for shape, axis in [((2, 4, 3), 1), ((5, 40, 37), 1), ((3, 6, 5, 7), 1)]:
++            x = np.random.randint(-10, 10, shape).astype(np.int32)
++            for dt in [mx.int32, mx.float32, mx.int64]:
++                a = mx.array(x).astype(dt)
++                for op, npop in [
++                    ("cumsum", np.cumsum),
++                    ("cummax", np.maximum.accumulate),
++                ]:
++                    for _ in range(4):
++                        out = getattr(mx, op)(a, axis=axis)
++                        expected = npop(x, axis=axis)
++                        self.assertTrue(np.array_equal(np.array(out), expected))
++        for i, c in enumerate(canaries):
++            self.assertTrue(mx.all(c == i).item())
++
++        # Broadcast inputs reach the kernels uncopied (they are flagged
++        # contiguous) and the output holds only their data: the rows are
++        # counted in the data, not the logical shape. Small outputs reuse a
++        # freed 16-byte buffer between live ones, so an overrun hits one.
++        for src, mid, shape, axis in [
++            ((4,), (1, 4), (256, 4), 1),  # contiguous kernel, broadcast outer
++            ((4,), (4, 1), (4, 512), 0),  # contiguous kernel, broadcast inner
++            ((2, 2), (2, 1, 2), (2, 256, 2), 0),  # strided kernel
++            ((3, 4), (3, 1, 4), (3, 64, 4), 0),  # strided kernel
++        ]:
++            x = np.arange(np.prod(src), dtype=np.float32).reshape(src) - 3
++            for op, npop in [
++                ("cumsum", np.cumsum),
++                ("cummax", np.maximum.accumulate),
++            ]:
++                arrs = [mx.full((4,), i, mx.int32) for i in range(2048)]
++                mx.eval(arrs)
++                for i in range(0, 2048, 2):
++                    arrs[i] = None
++                b = mx.broadcast_to(mx.reshape(mx.array(x), mid), shape)
++                out = getattr(mx, op)(b, axis=axis)
++                mx.eval(out)
++                expected = npop(np.broadcast_to(x.reshape(mid), shape), axis=axis)
++                msg = f"{op} broadcast {src} -> {shape} axis={axis}"
++                self.assertTrue(np.array_equal(np.array(out), expected), msg)
++                live = np.array(mx.stack(arrs[1::2]))
++                want = np.repeat(np.arange(1, 2048, 2)[:, None], 4, 1)
++                self.assertTrue(np.array_equal(live, want), msg)
++
++        # A scanned axis of extent 1 keeps the stride of the view it came
++        # from, so the stride says nothing about the data.
++        x = mx.arange(12, dtype=mx.float32).reshape(4, 3)
++        x3 = mx.arange(60, dtype=mx.float32).reshape(3, 4, 5)
++        for y, axis in [
++            (x[0:1, 0:2], 0),
++            (x[1:2, 0:2], 0),
++            (x3[0:1, 0:2, :], 0),
++            (x3[1:2, 0:2, :], 0),
++            (x3[0:1, 1:2, :], 0),
++            (x3[0:1, 1:2, :], 1),
++        ]:
++            ynp = np.array(y)
++            for op, init in [("cumsum", 0.0), ("cummax", -np.inf)]:
++                for reverse in [False, True]:
++                    msg = f"{op} {y.shape} strides of a slice, axis={axis}"
++                    out = getattr(mx, op)(y, axis=axis, reverse=reverse)
++                    self.assertTrue(np.array_equal(np.array(out), ynp), msg)
++                    out = getattr(mx, op)(
++                        y, axis=axis, reverse=reverse, inclusive=False
++                    )
++                    expected = np.full_like(ynp, init)
++                    self.assertTrue(np.array_equal(np.array(out), expected), msg)
++
++        # The same slice of a wide row keeps a stride far larger than its
++        # data (x[:, 4089:] of a (1, 4096) row: stride 4096 over 7 elements),
++        # and the strided kernel's column blocks cover the whole stride. The
++        # small output lands in a freed slot between live arrays, so a write
++        # past its data hits one of them.
++        for n, off in [(64, 63), (512, 400), (4096, 4089)]:
++            base = mx.arange(1, n + 1, dtype=mx.float32).reshape(1, n)
++            for op in ["cumsum", "cummax", "cumprod"]:
++                arrs = [mx.full((4,), i, mx.int32) for i in range(2048)]
++                mx.eval(base, arrs)
++                for i in range(0, 2048, 2):
++                    arrs[i] = None
++                out = getattr(mx, op)(base[:, off:], axis=0)
++                mx.eval(out)
++                msg = f"{op} (1, {n})[:, {off}:] axis=0"
++                expected = np.array(base)[:, off:]
++                self.assertTrue(np.array_equal(np.array(out), expected), msg)
++                live = np.array(mx.stack(arrs[1::2]))
++                want = np.repeat(np.arange(1, 2048, 2)[:, None], 4, 1)
++                self.assertTrue(np.array_equal(live, want), msg)
++
+     def test_scan_size_one_axis(self):
+         # A size one axis can carry any stride and still be row contiguous, so
+         # the scan must not take its row count from that stride.

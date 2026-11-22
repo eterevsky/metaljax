@@ -112,7 +112,7 @@ bool EnvFlag(const char* name) {
 // the GPU runs a committed buffer while the CPU encodes the next -- so the
 // cadence is what decides how much of an eval's CPU encode is hidden behind
 // its device work.  MLX's own defaults for this chip class are 50/50
-// (`mlx/backend/metal/device.cpp`, arch suffix 's').
+// (`mlx/backend/metal/device.cpp`, arch suffix 's'; unchanged in v0.32.4).
 //
 //  * `MLX_MAX_OPS_PER_BUFFER` = 800, RETAINED PENDING A DECISION.  It is a
 //    PERFORMANCE number now, not a correctness one (see HISTORY below), and
@@ -145,7 +145,8 @@ bool EnvFlag(const char* name) {
 //    `end_encoding()` then erases from the cross-encoder fence bookkeeping,
 //    so a dynamic slice runs at a stale offset whenever a command-buffer
 //    boundary falls between producer and consumer -- and the vendored fork
-//    carries the fix (upstream 7e8b4ccc / PR #4099, in no release).  The
+//    carried the fix (upstream 7e8b4ccc / PR #4099, released in v0.32.1 and
+//    so part of the v0.32.4 base since the 0.12.0 rebase).  The
 //    2026-09-03 canary battery re-swept every budget on the fork and found
 //    NO corrupting one: `tests/test_command_buffer.py`'s three detectors
 //    clean at 25/50/100/200/400/800 ops and at 40/64/128 MB, and the 8B
@@ -159,7 +160,10 @@ bool EnvFlag(const char* name) {
 //    `mpp::tensor_ops`) at ~4e-3 relative error, and MLX gates exactly that
 //    -- f32 on NAX -- behind `MLX_ENABLE_TF32` (matmul.cpp `use_nax`,
 //    quantized.cpp, scaled_dot_product_attention.cpp: `enable_tf32() ||
-//    dtype != float32`).  With it off, f32 stays on the simdgroup kernels
+//    dtype != float32`; re-read on v0.32.4, whose new NAX paths -- the
+//    affine qmm, the D=512 and VJP attention kernels -- carry the same
+//    gate; the ungated ones are f16/bf16-only, or gated_delta_update,
+//    which the plugin never calls).  With it off, f32 stays on the simdgroup kernels
 //    (the pinned arch's ~1e-6 class, measured over a shape sweep in
 //    `notes/env-flags.md`) while bf16/f16 GEMM, attention and quantized
 //    matmul keep the NAX kernels and the native arch's Max-class tile

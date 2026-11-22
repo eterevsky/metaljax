@@ -1,0 +1,80 @@
+From 3b95a0c6e1b7ad2e025d9f6b7bf3ff4e1e5785cd Mon Sep 17 00:00:00 2001
+From: Oleg Eterevsky <oleg@eterevsky.com>
+Date: Wed, 11 Nov 2026 23:22:34 +0100
+Subject: [PATCH] metal: complex power of a zero base to a zero exponent is 1
+
+Power's complex64 kernel special-cases a zero base: a NaN exponent gives
+NaN and every other exponent gives 0 -- including 0 ** 0, which is 1 for
+the real types, in numpy (0j ** 0j == 1+0j) and in C's cpow.  So
+mx.power(0j, 0j) is 0 on the GPU, and anything built from it inherits the
+zero: jnp.vander of a complex64 vector holding a 0 (through jax's Metal
+plugin) returns the row [0, 0, 0, 0] where XLA:CPU gives [0, 0, 0, 1], and
+z ** 0.0 and jnp.power(z, 0.0) give 0 at the zero entries.
+
+Inside the zero-base branch, an exponent equal to 0 (either sign of
+either part) now returns {1, 0}.  The branch only runs for a zero base,
+so the hot path is unchanged; the other exponents of a zero base keep
+their result (0 for a finite exponent, NaN for a NaN one).  The poles --
+0 ** -1, 0 ** -0.5, 0 ** 1j, where numpy gives inf/nan -- are not
+changed here.
+
+MLX's CPU backend computes complex power with std::pow, which gives NaN
+for 0 ** 0 (exp(0 * log 0)); it is not changed by this commit.
+
+test_complex_power_zero_base checks 0 ** {+0, -0 parts} == 1, other
+exponents of a zero base, nonzero bases to the 0, a NaN exponent, and the
+same kernel inside an mx.compile graph, on the GPU stream.  Upstream main
+has the same kernel.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ mlx/backend/metal/kernels/binary_ops.h |  4 ++++
+ python/tests/test_ops.py               | 20 ++++++++++++++++++++
+ 2 files changed, 24 insertions(+)
+
+diff --git a/mlx/backend/metal/kernels/binary_ops.h b/mlx/backend/metal/kernels/binary_ops.h
+index 968087f8e..25d7fddb3 100644
+--- a/mlx/backend/metal/kernels/binary_ops.h
++++ b/mlx/backend/metal/kernels/binary_ops.h
+@@ -258,6 +258,10 @@ struct Power {
+         auto nan = metal::numeric_limits<float>::quiet_NaN();
+         return {nan, nan};
+       }
++      // 0 ** 0 is 1, as for real types and in numpy and C's cpow.
++      if (y.real == 0 && y.imag == 0) {
++        return {1.0, 0.0};
++      }
+       return {0.0, 0.0};
+     }
+     auto x_theta = metal::atan2(x.imag, x.real);
+diff --git a/python/tests/test_ops.py b/python/tests/test_ops.py
+index 1d6542955..db027c392 100644
+--- a/python/tests/test_ops.py
++++ b/python/tests/test_ops.py
+@@ -4580,6 +4580,26 @@ class TestOps(mlx_tests.MLXTestCase):
+         out = mx.power(mx.array(0j), float("nan"))
+         self.assertTrue(mx.isnan(out))
+ 
++    @unittest.skipIf(not mx.metal.is_available(), "Metal's complex power")
++    def test_complex_power_zero_base(self):
++        # 0 ** 0 is 1 (numpy, C's cpow, the real types); any other finite
++        # exponent of a zero base keeps the kernel's 0, and a NaN exponent
++        # NaN.  jnp.vander of a complex vector holding 0 reads 0 ** 0.
++        z = mx.zeros((6,), mx.complex64)
++        y = mx.array(
++            [0j, complex(-0.0, 0.0), complex(0.0, -0.0), 2 + 0j, 3 + 1j, 0.5 + 0j]
++        )
++        out = np.array(mx.power(z, y, stream=mx.gpu))
++        self.assertEqual(out.tolist(), [1 + 0j] * 3 + [0j] * 3)
++        out = mx.power(mx.array([0j, 1 + 1j, 2 - 1j]), mx.array(0j), stream=mx.gpu)
++        self.assertEqual(out.tolist(), [1 + 0j] * 3)
++        out = mx.power(z[:1], mx.array(complex(float("nan"), 0.0)), stream=mx.gpu)
++        self.assertTrue(mx.isnan(out).item())
++        # The same kernel inside a fused graph
++        with mx.stream(mx.gpu):
++            out = mx.compile(lambda a, b: mx.power(a, b) + 1)(z, y)
++        self.assertEqual(np.array(out).tolist(), [2 + 0j] * 3 + [1 + 0j] * 3)
++
+     def test_irregular_alignments(self):
+         # Unaligned unary op
+         a = mx.ones((64, 1))

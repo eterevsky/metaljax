@@ -444,3 +444,227 @@ So: row 1 **holds as a vendoring matter**, and the gap between today's
 readings and the 237.3 cell is a separate, still-open question about that
 cell's reproducibility on the current source — named here rather than
 absorbed, per release rule 2. It is not evidence against the fence fix.
+
+# 7. The v0.32.4 rebase, ported onto main 2213e9a (2026-11-21)
+
+The fork moved from v0.32.0 to v0.32.4 (31 fix branches, integration
+`vendor/0.32.4` = d5cc882a2, tree 7f35b83e; the series, the old-to-new map
+and the upstream behaviour changes are in `notes/patches/`).  The plugin
+port was written and reviewed on main f1c6720 and then re-applied onto main
+2213e9a, which had gained four changes that had never run on the new MLX.
+Arms: `frozen-j012-mlxrebase-R6-1374e85a` (conflicts resolved) and the final
+`frozen-j012-mlxrebase-R7-1cf85765`, both linked against SDK r4
+(`mlx-rebase-sdk-r4`, byte-identical to what `scripts/vendor_mlx.sh` stages
+from the final raw build); logs `~/.cache/metaljax-bench/logs/jax0120/revendor/`.
+
+What the four merged changes needed on the new MLX:
+
+* **Pooling without a size cap** (2213e9a): the window folds use no arg
+  reduction and kept their semantics (maximum / minimum, the reductions,
+  where, comparisons, strided and offset views are unchanged in
+  substance from v0.32.0 to v0.32.4); its tests pass unchanged.  The one
+  textual conflict was its materializing select arms against the port's
+  NaN mapping for #4291 (argmax now propagates NaN).  Checking those arms
+  against XLA:CPU showed that NEITHER the old argmax rule nor the port's
+  mapping is XLA's loop on a window holding a NaN -- a pre-existing bug,
+  wrong on the v0.32.0 build too -- so `select_arg` now computes XLA's
+  sequential select in closed form (notes/pooling-size-cap-2026-11.md, last
+  section; three new tests, which fail on BEFORE).
+* **Host LU** (27a8ea6): `host_lapack.cc`'s result buffer moved to the
+  v0.32.4 allocator API (`allocator::malloc` returns the owning
+  `allocator::Data`, which the array takes over), as the port had already
+  done in `runtime.cc` and `metal_executable.cc`; tests/test_linalg.py
+  (ownership, donation) passes.
+* **Complex tan / tanh kernel** (0e64dad): nothing.  Custom kernels still
+  build with `MathMode::Safe` (no fast-math; `CompileOptions` default,
+  unchanged), and `tests/test_complex_tan.py` passes in full with the
+  kernel reached (`test_every_form_reaches_the_kernel`).  One upstream
+  change to know about: a custom kernel's Metal library is now named by
+  kernel name + source hash + options and is never cleared (v0.32.0 cleared
+  and rebuilt a same-named library whose source changed); every plugin
+  kernel name is either unique per kernel (`mjn_scan_<n>`, `mjn_mla2_<n>`,
+  `mjn_gdn_<n>`) or derived from its source's signature (`mj_accfold_`,
+  `mj_seqfold_`, the fixed `mjn_fmod` / `mjn_ctan(h)`), so no library is
+  rebuilt under an old name and this changes nothing here.
+* **The BindThread race fix** (10cb73c): nothing.  Stream creation
+  (`new_thread_unsafe_stream` -> `try_emplace` into a plain global
+  `unordered_map`) and the unlocked encoder lookup
+  (`metal::get_command_encoder`, still exported) are the same design in
+  v0.32.4, so the fix is still needed and still sufficient;
+  `bindthread_race_test` links and passes.  The port's per-thread compile
+  cache registry (`Program::CompileCaches`) cannot deadlock against the
+  submission lock: its mutex is a leaf (held only around its own list and
+  `compile_erase`, whose v0.32.4 cache lock is held only for the map
+  operation, never across a trace), and the submission lock is recursive,
+  so the compile lock taken around a lowering that runs compiled variants
+  is a re-entry, not a second take.
+
+Validation on R7 (each step its own lock hold; `revendor/val/`):
+
+* `bazel test //...` 5 / 5 (bindthread_race, buffer_layout 295 / 0,
+  gc_collector, retire_concurrent, runtime_gil_free).
+* `pytest tests/`: 5900 passed, 134 xfailed, 0 failed (6034 tests; main
+  2213e9a on BEFORE: 4684 / 113 of 4797).  The same 6034 ids on BEFORE (one
+  process per file): 5293 / 607 failed / 134 xfailed -- the ONLY status
+  change is those 607 failed -> passed: 588 held tests of the port (one
+  more, `test_strided_scan_grid_rows`, is the documented SHIPPED flake and
+  happened to pass on BEFORE), the 9 bug-#8 tests and this round's 10
+  (`test_fused_kernel_names` widened to f16 / bf16 / int32 and scatter mul,
+  5; the materializing selects, 5).  Against main's own 4684 / 113: +1194
+  new tests passing, +43 new strict xfails (test_cumulative_nan's NaN-sign
+  pins), and main's 22 strict xfails for cummax / cummin NaN
+  (test_reduction) converted to plain tests by the port.
+* `execute_test.py` x3 (all match, "32 executes on 8 threads" ok each
+  time), `ingest_test.py` 0 failed, `texmo_gate.py` 106 / 106,
+  `test_gc_hook.py` 29 passed x5, `test_concurrency.py` 4 passed x5.
+* Pinned jax suite, every file, one job: 29575 passed, 126 failed, 6385
+  skipped, 35 errors.  Against gap-1111's suite-m12 (main fdc702f) adjusted
+  for main's known changes (shard_map `test_custom_linear_solve_rep_rules`
+  passes; lax `testFailureOnComplexPlane_tanh_complex64` skipped -> passed):
+  fixed `sparse_bcoo_bcsr_test::test_bcoo_spdot_general0` and `6` (bug #8);
+  newly failing: none; per-file counts otherwise identical.
+
+* `tests/test_cumulative_nan.py` was edited after the full run (xfail
+  reasons and docstrings no longer call the NaN-sign and zero-sign rules
+  pending decisions; they are recorded ones): rerun on R7 twice, 357 passed /
+  43 xfailed each, the same ids as the full run.
+
+Performance, R7 against BEFORE (`frozen-j012-merge16-0d61e669`, main 2213e9a
+on the v0.32.0 fork): a fresh process per cell, a discarded warm-up process
+before every pair, the pair's order alternated, one lock hold per item
+(`revendor/tools/perf.sh`, `perf2.sh`).  The battery ran 3 reps of every cell;
+every cell it flagged was rerun to 9 reps in a shuffled order, the bimodal ones
+to 15 (`revendor/perf/paired.jsonl`, `remeasure.jsonl`, the table
+`final-table.md`).  Ratios are medians of the per-rep R7 / BEFORE ratios.
+
+| cell | reps | min ratio | median ratio | |
+|---|---:|---:|---:|---|
+| 9 texmo rows (big01, big08, db02, db03, db06, db08, db12, db17, mid06) | 3-9 | 0.995-1.006 | 0.995-1.006 | |
+| transformer_d256_b32 | 3 | 0.997 | 0.994 | |
+| threefry_loop | 15 | 0.951 | 0.969 | faster; not isolated (the only plugin change on its path is the compile-cache registry, which adds work, so MLX-side) |
+| conv | 9 | 1.005 | 0.975 | |
+| scatter_add | 15 | 1.020 | 1.051 | slower, MLX-side (plugin scatter code unchanged); the port stage saw it too (V0 0.666 vs R3 0.696-0.709 ms min) |
+| intdiv_chain (`a // b + a % b`, int32 1M) | 15 | 1.195 | 1.174 | the port's `int_safe_div` (MLX's floor_divide now floors; measured 1.33-1.38x on this op in the port stage) |
+| matmul_chain | 15 | 1.013 | 0.998 | bimodal on both arms (0.30 / 0.77 ms) |
+| fused_wide | 9 | 1.002 | 1.022 | |
+| pooling stem_max fwd / grad, stem_avg grad B16, cnn_step, small_avg fwd, small_avg grad (eager) | 3-15 | 0.995-1.004 | 0.991-1.003 | |
+| lu solve n=100 / n=1000, inv 65536x8x8 | 3-9 | 0.997-1.001 | 0.994-1.003 | |
+| complex tanh alone 1e6 / 32-step loop 1e6 | 3 / 9 | 0.979 / 0.971 | 1.010 / 0.978 | |
+
+Not in the battery (the cells above all take the folds): the materializing
+select arms' closed-form `select_arg`, the price of being XLA-exact on
+windows that hold a NaN (notes/pooling-size-cap-2026-11.md, last section).
+Under the DEFAULT knobs every max-pool gradient / JVP with a window
+dimension past 64 takes these arms -- a global max pool written as a
+`reduce_window`, a 1-D pool of width 128 -- and there it costs up to 2x
+(review 1's measurement, `revendor/review1-regression/perf/wide.jsonl`,
+`wide-table.txt`: 5 paired reps, shuffled, a warm-up process per pair; min
+ratio, median ratio in brackets): global 112x112 max pool over
+8x112x112x64, JVP 1.99x (1.95x; 0.48 -> 0.96 ms), gradient 1.26x (1.28x),
+the same with NaNs in the data 1.28x; 1-D window 128 stride 64 over
+32x4096x128, JVP 1.67x (1.73x; 3.50 -> 5.87 ms), gradient 1.35x (1.32x).
+The whole difference is the arm: with the fold allowed for these windows
+(`METALJAX_WINDOW_FOLD_MAX=256`) the two arms are equal (w128 JVP 2.33 vs
+2.35 ms, gmax112 JVP 2.03 vs 2.06), with the default 64 R7 is 1.66x / 2.0x
+(`perf/foldattr.out`).  With the arms forced (`METALJAX_WINDOW_FOLD_MAX=0`)
+on windows the folds normally take: stem_max grad / jvp 1.04x, glob7_max
+grad 1.24x, jvp 1.43x (`revendor/perf/materializing.jsonl`; review 1
+reproduced glob7 grad at 1.27x).  Where the extra time goes: per window
+element an isnan, two selects, a compare, an equality and an and, and three
+reductions (the last NaN, the best after it, the argmax) plus the gather
+arm's any-NaN, each over the materialized windows, against BEFORE's one
+argmax.  A cheaper exact form would be a small generated kernel running
+XLA's loop itself, one thread per window (the way msl.cc's `mj_seqfold_`
+runs a sequential sum); not done in this stage.
+
+Cold start.  A process whose kernels are not in the OS Metal shader cache
+(`$(getconf DARWIN_USER_CACHE_DIR)com.apple.metal`) pays to build them, and
+R7 pays clearly more than BEFORE.  Classified by the process run just before
+(`revendor/fix2/coldtable.py` -> `coldtable.txt`, over `perf/paired.jsonl`,
+`remeasure.jsonl` and `suitewall-warm.jsonl`): "cold" = right after the
+other arm, "warm" = right after the same arm on the same item.  Warm, the
+arms are equal on every item.  Cold, R7 against BEFORE (warm in brackets):
+nn_test 25.0-49.7 s against 15.2 (8.3-8.8), optimizers_test 19.3-20.0
+against 8.8-9.0 (7.9-8.1), random_test 16.7-17.1 against 5.0-5.1
+(2.4-2.5); texmo first-step warm-up db02 3.14 s against 0.50-0.57 (0.35),
+db03 1.22-6.81 against 0.48-0.75 (0.40-0.42), db06 4.38 against 1.17-1.32
+(0.61), db17 2.72-2.96 against 1.89 (1.66-1.67), mid06 4.17 against
+3.13-3.14 (2.64-2.67), big01 11.78 against 9.96-10.05 (9.52-9.54); big08,
+db08 within 0.6 s, db12 equal.  Review 1's probe
+(`review1-regression/perf/crand.out`, 240 distinct jit programs per
+process, arms alternated): 3.66-3.90 s cold on R7 against 2.14-2.74 s on
+BEFORE, 1.12-1.27 s for the next same-arm process on both (fresh random
+constants included); single first calls (`firstcall.out`): a reduction
+(`vreduce_d0`) 149-161 ms cold on R7 against 65-82 ms, 7.8-8.2 against
+13.2-13.6 warm.  So the cost is per process and paid again whenever the
+kernels are not in the OS cache: about +2.5-2.8 s on R7 against +0.9-1.6 s
+on BEFORE for those 240 programs, +11-41 s against +1-7 s on these jax
+test files, texmo's first step 5.5-6.3x BEFORE's cold one on db02 and up
+to 9x on db03 (1.22-6.81 s against 0.48-0.75).  It
+reaches users: the first run after installing or upgrading metaljax (every
+kernel is new), and whenever the shared cache no longer holds the entries
+(on this machine both of its files sit at their ~1.1 GB cap and rotate;
+that this is how a run of the other arm evicts them is a guess, not
+tested).  So it is a release-gate (rule 2) item, not a harness artefact.
+Mechanism: not established.  Consistent with a slower backend compile of
+the new kernels on a cache miss -- the v0.32.4 metallib is 214 MB against
+162 MB, built with the 17F109 toolchain, and its reductions moved to 64-bit
+index arithmetic -- but testing it cleanly needs the OS cache cleared,
+which is not done without Oleg's say-so.
+
+The battery's large single-rep ratios were mode mixes, not arm effects:
+intdiv_chain's 2.22 paired BEFORE's fast mode (0.18 ms min) with R7's slow
+one (0.40); scatter_add's 0.55 / 1.92 are its known 1.3 ms mode; stem_max
+fwd ran in a slow mode (2.47-2.51 ms median against 1.50) in 2 of R7's 15
+paired samples, both in the original battery (reps 1 and 3) and both right
+after R7's own warm-up process, never on BEFORE (0 of 15), and in 0 of 16 per
+arm in a dedicated probe (each arm warmed by its own process,
+`perf/stemmode.jsonl`: medians 1.50-1.53 ms on both); stem_max grad likewise
+(a min of 6.4-7.9 ms against 5.6-5.8 in 3 of R7's 15 samples, 0 of BEFORE's;
+5.63-5.74 ms on both arms in the probe).  Not reproduced, so not attributed;
+the fast-mode cells agree to 1 %.
+
+The pinned suite's per-file walls on R7 (2320 s in all) ran 1.5x those of
+suite-m12 (1545 s, a different day); timed under control they are the same:
+nn_test / optimizers_test / random_test, 6 runs per arm, each arm warmed by its
+own process: 8.30-8.79 / 8.33-8.47 s, 7.91-8.06 / 7.96-8.10 s, 2.36-2.52 /
+2.44-2.54 s (`perf/suitewall-warm.jsonl`).  So the suite total's 1.5x is
+not a steady-state difference; how much of it is the cold start above (R7's
+kernels were new to the shared cache when that run began, and other jobs
+were using the machine and its cache) is not measured.  On these three
+files the cold penalty over a warm process is R7 2.4-7.3x, BEFORE 1.1-2.1x
+(`revendor/fix2/coldtable.txt`): wall-clock comparisons need each arm
+warmed by its own process, and the cold-start difference is listed on its
+own.
+
+Review 2 of the rebase (2026-11-22, `revendor/review2-regression/`; paired,
+randomized order, each arm warmed by its own discarded process) added what
+the battery above had no cell for, and corrected three of its readings:
+
+* `jnp.argmax` / `argmin` are 1.03-1.06x of BEFORE on row reductions (f32
+  4096x4096 axis -1: 1.05x min / 1.06x median over 8 reps, R7 slower in 12
+  of 13 samples; argmin 1.04x; bf16 1.04x; a 1024x1000 classifier row
+  1.04-1.05x; axis 0 1.01-1.02x; `perf/re-table.txt`).  The plugin's
+  arg-reduce path is unchanged, so this is MLX's arg-reduce kernel with its
+  #4291 NaN check: upstream-caused.  Not tried: whether the plugin's own
+  first-NaN override in kArgReduce is now redundant and could pay it back.
+* The closed-form `select_arg` costs MEMORY as well as time.  A 65-wide
+  stride-1 window over 8x4096x64 f32 (134M window elements, a 537 MB copy;
+  `tools/selmem.py`, `perf/selmem-table.txt`): one piece, gradient 1888 MB
+  of footprint growth against 592 MB (3.2x) and 30.1 ms against 20.9
+  (1.45x), JVP 2474 MB against 1040 (2.4x) and 1.49x; in slabs
+  (`METALJAX_WINDOW_ONE_PIECE_MAX=0`) the memory is no larger than BEFORE's
+  and the time is 1.53x for both.  So the gradient range above (1.26-1.35x)
+  understates it: up to 1.53x, the JVP up to 2x, and on the one-piece path
+  (up to 2e8 window elements) the window-sized temporaries add roughly
+  2-3 GB at the cap, which the governor's admission does not count.
+* `intdiv_chain`: 1.30-1.37x in review 2 (13 paired reps, every per-rep
+  median 1.26 or more), the port stage's 1.33-1.38x; the 1.17-1.20x in the
+  table is too low.  `threefry_loop` (0.95-0.97x above) and `scatter_add`
+  (1.02-1.05x above) did not reproduce in either direction (1.01-1.02x and
+  0.80-0.98x over 5 reps): noise, not effects.
+
+Left as found: `notes/patches/upstream-behaviour-changes.md`'s #4291 row
+still describes the port's first plugin fix (NaN mapped to the losing
+extreme); the plugin has moved on to the closed-form select above.  The
+file is kept byte-identical to the series directory it is copied from.

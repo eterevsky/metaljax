@@ -1,0 +1,378 @@
+From 1a30670381d85588a6ffba7ae08e4a79dd10f00e Mon Sep 17 00:00:00 2001
+From: Oleg Eterevsky <oleg@eterevsky.com>
+Date: Wed, 4 Nov 2026 04:12:04 +0100
+Subject: [PATCH] Propagate the first NaN through the max/min scans, on every
+ dtype
+
+#4047 made cummax / cummin propagate NaN by returning
+`numeric_limits<U>::quiet_NaN()` from every combine that sees one.  Three
+cases are still wrong on v0.32.4:
+
+* CPU, float16 and bfloat16: `std::numeric_limits` is not specialized for
+  `__fp16` / the bf16 type, so `quiet_NaN()` is a value-initialized 0.
+  mx.cummax([1, nan, 2, 0.5]) on the CPU stream gives [1, 0, 2, 2] in
+  float16 and bfloat16 (cummin gives [1, 0, 0, 0]): a NaN turns into a
+  zero and the scan goes on from it.
+* complex64 on both backends: `is_floating_point_v<complex64_t>` is false,
+  so a NaN in either part is dropped as before (cummax([1+1j, nan+1j,
+  3+0j]) = [1+1j, nan+1j, 3+0j]).
+* Which NaN comes out: a canonical +NaN replaces the input's, so the sign
+  and payload of the first NaN are lost; and on Metal which signed zero a
+  +-0 tie returns depends on where the zeros fall in the block (a
+  simdgroup total was op(prev_thread, own); the output fold applied the
+  block prefix first).
+
+This replaces the quiet_NaN() combine with one that keeps the EARLIER
+operand's NaN: every output from the first NaN on (in scan order) is that
+NaN, bit for bit on CPU and for f32/f16 on Metal (bf16 on Metal: a
+canonical +NaN, as bf16 maximum gives); a complex value with a NaN in
+either part counts as NaN.  contiguous_scan folds its three earlier
+partials nearest first for these two ops only (ScanFoldsNearestFirst), so
+the first NaN is the one that survives and a +-0 tie returns the later
+tied element in scan order.  Signaling NaNs are passed through, not
+quieted.  NaN-free values are unchanged, as are the other scans, integer
+scans and upstream's scan_init (complex init included).  (MLX's CPU
+backend keeps its tie rule: later for max, earlier for min.)
+
+test_scans_nan pins NaN positions and which NaN propagates: all float
+dtypes, distinct payloads across threads, simdgroups and 4096-element
+blocks, and in the strided kernel, plus complex NaN.  On v0.32.4 it fails
+on the GPU (the payload) and on the CPU (float16 NaN read back as 0);
+upstream's test_cummax_cummin_nan still passes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ mlx/backend/cpu/scan.cpp         |  34 ++++++----
+ mlx/backend/metal/kernels/scan.h | 103 +++++++++++++++++++++++-----
+ python/tests/test_ops.py         | 111 +++++++++++++++++++++++++++++++
+ 3 files changed, 217 insertions(+), 31 deletions(-)
+
+diff --git a/mlx/backend/cpu/scan.cpp b/mlx/backend/cpu/scan.cpp
+index 6632e44e7..a7b1bb365 100644
+--- a/mlx/backend/cpu/scan.cpp
++++ b/mlx/backend/cpu/scan.cpp
+@@ -204,6 +204,19 @@ U scan_init(const Dtype& dtype, bool maximum) {
+   }
+ }
+ 
++// NaN test for the max/min scans: always false for integers and bool, and a
++// complex value is NaN when either part is.
++template <typename T>
++bool scan_isnan(const T& x) {
++  if constexpr (std::is_integral_v<T>) {
++    return false;
++  } else if constexpr (std::is_same_v<T, complex64_t>) {
++    return std::isnan(x.real()) || std::isnan(x.imag());
++  } else {
++    return std::isnan(x);
++  }
++}
++
+ template <typename T, typename U>
+ void scan_dispatch(
+     Scan::ReduceType rtype,
+@@ -225,27 +238,20 @@ void scan_dispatch(
+       scan_op<T, U>(in, out, axis, reverse, inclusive, op, init);
+       break;
+     }
++    // The max/min scans propagate NaN like Maximum/Minimum and the Max/Min
++    // reductions: `y` is the running value and the earlier NaN wins, so
++    // every output after the first NaN is that NaN, bit for bit.
+     case Scan::Min: {
+-      auto op = [](U y, T x) {
+-        if constexpr (is_floating_point_v<U>) {
+-          if (std::isnan(y) || std::isnan(static_cast<U>(x))) {
+-            return std::numeric_limits<U>::quiet_NaN();
+-          }
+-        }
+-        return x < y ? x : y;
++      auto op = [](U y, T x) -> U {
++        return (!scan_isnan(y) && (x < y || scan_isnan(x))) ? x : y;
+       };
+       auto init = scan_init<U>(in.dtype(), /* maximum = */ true);
+       scan_op<T, U>(in, out, axis, reverse, inclusive, op, init);
+       break;
+     }
+     case Scan::Max: {
+-      auto op = [](U y, T x) {
+-        if constexpr (is_floating_point_v<U>) {
+-          if (std::isnan(y) || std::isnan(static_cast<U>(x))) {
+-            return std::numeric_limits<U>::quiet_NaN();
+-          }
+-        }
+-        return x < y ? y : x;
++      auto op = [](U y, T x) -> U {
++        return (scan_isnan(y) || (x < y && !scan_isnan(x))) ? y : x;
+       };
+       auto init = scan_init<U>(in.dtype(), /* maximum = */ false);
+       scan_op<T, U>(in, out, axis, reverse, inclusive, op, init);
+diff --git a/mlx/backend/metal/kernels/scan.h b/mlx/backend/metal/kernels/scan.h
+index 2e5493961..b85e23a88 100644
+--- a/mlx/backend/metal/kernels/scan.h
++++ b/mlx/backend/metal/kernels/scan.h
+@@ -95,17 +95,57 @@ struct CumProd<bool> {
+   }
+ };
+ 
++// NaN test for the max/min scans: always false for integers and bool, and a
++// complex value is NaN when either part is (as in Maximum/Minimum).
++template <typename T, metal::enable_if_t<metal::is_integral_v<T>, bool> = true>
++METAL_FUNC bool scan_isnan(T) {
++  return false;
++}
++
++template <typename T, metal::enable_if_t<!metal::is_integral_v<T>, bool> = true>
++METAL_FUNC bool scan_isnan(T x) {
++  return metal::isnan(x);
++}
++
++METAL_FUNC bool scan_isnan(complex64_t x) {
++  return metal::isnan(x.real) || metal::isnan(x.imag);
++}
++
++// Whether the max (min) scan's op(a, b) returns b: b is a NaN, or b is larger
++// (smaller) and a is not a NaN. For real types `a < b` is already false for a
++// NaN `a`; complex64_t's lexicographic order is not, so it says so explicitly.
++template <typename U, typename T>
++METAL_FUNC bool scan_max_takes_b(U a, T b) {
++  return scan_isnan(b) || a < b;
++}
++
++METAL_FUNC bool scan_max_takes_b(complex64_t a, complex64_t b) {
++  return scan_isnan(b) || (a < b && !scan_isnan(a));
++}
++
++template <typename U, typename T>
++METAL_FUNC bool scan_min_takes_b(U a, T b) {
++  return scan_isnan(b) || a > b;
++}
++
++METAL_FUNC bool scan_min_takes_b(complex64_t a, complex64_t b) {
++  return scan_isnan(b) || (a > b && !scan_isnan(a));
++}
++
++// The max/min scans propagate NaN like Maximum/Minimum and the Max/Min
++// reductions: once a NaN is seen, every later output is that NaN. Every
++// combine is op(a, b) with `a` the LATER partial and `b` the earlier one, and
++// the earlier NaN wins, so the NaN that comes out is the first one in scan
++// order (ScanFoldsNearestFirst is where contiguous_scan needs a fixed fold
++// order for that). Without a NaN the result is the old `a >= b ? a : b`.
+ template <typename U>
+ struct CumMax {
+   static constexpr constant U init = Limits<U>::min;
+ 
++  // op(a, b) with `a` the later partial and `b` the earlier one; see
++  // scan_max_takes_b for the NaN and tie rules.
+   static U combine(U a, U b) {
+-    if constexpr (metal::is_floating_point_v<U>) {
+-      if (metal::isnan(a) || metal::isnan(b)) {
+-        return metal::numeric_limits<U>::quiet_NaN();
+-      }
+-    }
+-    return (a >= b) ? a : b;
++    return scan_max_takes_b(a, b) ? b : a;
+   }
+ 
+   template <typename T>
+@@ -131,13 +171,10 @@ template <typename U>
+ struct CumMin {
+   static constexpr constant U init = Limits<U>::max;
+ 
++  // op(a, b) with `a` the later partial and `b` the earlier one; see
++  // scan_min_takes_b for the NaN and tie rules.
+   static U combine(U a, U b) {
+-    if constexpr (metal::is_floating_point_v<U>) {
+-      if (metal::isnan(a) || metal::isnan(b)) {
+-        return metal::numeric_limits<U>::quiet_NaN();
+-      }
+-    }
+-    return (a <= b) ? a : b;
++    return scan_min_takes_b(a, b) ? b : a;
+   }
+ 
+   template <typename T>
+@@ -182,6 +219,28 @@ struct CumLogaddexp {
+   }
+ };
+ 
++// contiguous_scan folds three earlier partials into each value: the prefix
++// of the previous blocks, the earlier simdgroups of this block and the
++// earlier threads of this simdgroup (and builds each simdgroup's total from
++// its last thread and that thread's earlier lanes). The max/min scans fold
++// nearest first, always op(later, earlier), which is what keeps the FIRST
++// NaN; the other scans keep their historical order so their rounding does
++// not change.
++template <typename Op>
++struct ScanFoldsNearestFirst {
++  static constexpr constant bool value = false;
++};
++
++template <typename U>
++struct ScanFoldsNearestFirst<CumMax<U>> {
++  static constexpr constant bool value = true;
++};
++
++template <typename U>
++struct ScanFoldsNearestFirst<CumMin<U>> {
++  static constexpr constant bool value = true;
++};
++
+ template <typename T, typename U, int N_READS, bool reverse>
+ inline void load_unsafe(U values[N_READS], const device T* input) {
+   if (reverse) {
+@@ -326,7 +385,9 @@ template <
+     // Write simdgroup_sums to SM
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+     if (simd_lane_id == simd_size - 1) {
+-      simdgroup_sums[simd_group_id] = op(prev_thread, values[N_READS - 1]);
++      simdgroup_sums[simd_group_id] = ScanFoldsNearestFirst<Op>::value
++          ? op(values[N_READS - 1], prev_thread)
++          : op(prev_thread, values[N_READS - 1]);
+     }
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+@@ -338,10 +399,18 @@ template <
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+     // Compute the output
+-    for (int i = 0; i < N_READS; i++) {
+-      values[i] = op(values[i], prefix);
+-      values[i] = op(values[i], simdgroup_sums[simd_group_id]);
+-      values[i] = op(values[i], prev_thread);
++    if (ScanFoldsNearestFirst<Op>::value) {
++      for (int i = 0; i < N_READS; i++) {
++        values[i] = op(values[i], prev_thread);
++        values[i] = op(values[i], simdgroup_sums[simd_group_id]);
++        values[i] = op(values[i], prefix);
++      }
++    } else {
++      for (int i = 0; i < N_READS; i++) {
++        values[i] = op(values[i], prefix);
++        values[i] = op(values[i], simdgroup_sums[simd_group_id]);
++        values[i] = op(values[i], prev_thread);
++      }
+     }
+ 
+     // Write the values
+diff --git a/python/tests/test_ops.py b/python/tests/test_ops.py
+index 1d6542955..e0bcb07aa 100644
+--- a/python/tests/test_ops.py
++++ b/python/tests/test_ops.py
+@@ -2889,6 +2889,117 @@ class TestOps(mlx_tests.MLXTestCase):
+                         f"arr={arr}\ngot={got}\nexp={expected}",
+                     )
+ 
++    def test_scans_nan(self):
++        # cummax / cummin propagate NaN like maximum / minimum and the max /
++        # min reductions: every output from the first NaN on (in scan order)
++        # is NaN.
++        def np_scan(x, op, axis, reverse, inclusive):
++            npop = np.maximum if op == "cummax" else np.minimum
++            init = -np.inf if op == "cummax" else np.inf
++            if reverse:
++                x = np.flip(x, axis)
++            out = npop.accumulate(x, axis=axis)
++            if not inclusive:
++                shape = list(out.shape)
++                shape[axis] = 1
++                head = np.full(shape, init, out.dtype)
++                tail = out.take(range(out.shape[axis] - 1), axis)
++                out = np.concatenate([head, tail], axis=axis)
++            if reverse:
++                out = np.flip(out, axis)
++            return out
++
++        for n in [5, 129, 1000, 4097]:
++            x = np.random.uniform(-10, 10, (3, n)).astype(np.float32)
++            x[0, 0] = np.nan
++            x[1, n // 2] = np.nan
++            x[2, n - 1] = np.nan
++            for dt, op, axis, reverse, inclusive in product(
++                [mx.float32, mx.float16, mx.bfloat16],
++                ["cummax", "cummin"],
++                [0, 1],
++                [False, True],
++                [True, False],
++            ):
++                a = mx.array(x).astype(dt)
++                expected = np_scan(
++                    np.array(a.astype(mx.float32)), op, axis, reverse, inclusive
++                )
++                kw = dict(axis=axis, reverse=reverse, inclusive=inclusive)
++                out = np.array(getattr(mx, op)(a, **kw).astype(mx.float32))
++                msg = f"{dt} {op} n={n} {kw}"
++                nans = np.isnan(expected)
++                self.assertTrue(np.array_equal(np.isnan(out), nans), msg)
++                self.assertTrue(np.array_equal(out, expected, equal_nan=True), msg)
++
++        # The first NaN is the one that propagates, sign and payload included.
++        bits = np.array([0x3F800000, 0xFFC00011, 0x40000000, 0x7FC00022], np.uint32)
++        a = mx.array(bits).view(mx.float32)
++        for op in ["cummax", "cummin"]:
++            out = np.array(getattr(mx, op)(a).view(mx.uint32))
++            self.assertEqual(out.tolist(), [0x3F800000] + [0xFFC00011] * 3)
++            out = np.array(getattr(mx, op)(a, reverse=True).view(mx.uint32))
++            self.assertEqual(out.tolist(), [0x7FC00022] * 4)
++
++        # Also when the NaNs are in different threads, simdgroups and blocks
++        # (a contiguous block is 4096 elements here) and in the strided
++        # kernel: distinct payloads pin which NaN each output carries.
++        def first_nan_bits(x, op, reverse, inclusive):
++            ut = np.uint32 if x.dtype == np.float32 else np.uint16
++            x = np.flip(x, -1) if reverse else x
++            n = x.shape[-1]
++            nan = np.isnan(x)
++            first = np.minimum.accumulate(np.where(nan, np.arange(n), n), axis=-1)
++            npop = np.maximum if op == "cummax" else np.minimum
++            init = -np.inf if op == "cummax" else np.inf
++            vals = npop.accumulate(np.where(nan, init, x), axis=-1).astype(x.dtype)
++            pick = np.take_along_axis(x.view(ut), np.minimum(first, n - 1), -1)
++            out = np.where(first < n, pick, vals.view(ut))
++            if not inclusive:
++                pad = np.full(out.shape[:-1] + (1,), init, x.dtype).view(ut)
++                out = np.concatenate([pad, out[..., :-1]], -1)
++            return np.flip(out, -1) if reverse else out
++
++        rng = np.random.default_rng(0)
++        pos = [100, 101, 130, 1000, 4095, 4096, 4200, 4203, 9000, 13000]
++        pos += [19998, 19999] + rng.choice(20000, 40, replace=False).tolist()
++        for dt, ut, nan_bits in [
++            (np.float32, np.uint32, [0x7FC00001, 0xFFC00001]),
++            (np.float16, np.uint16, [0x7E01, 0xFE01]),
++        ]:
++            x = rng.uniform(-10, 10, 20000).astype(dt)
++            for k, p in enumerate(pos):
++                x.view(ut)[p] = nan_bits[k % 2] + k
++            x2 = rng.uniform(-10, 10, (300, 70)).astype(dt)
++            for k, (r, c) in enumerate([(10, 5), (100, 5), (250, 5), (40, 33),
++                                        (41, 33), (299, 69), (0, 69), (150, 0)]):
++                x2.view(ut)[r, c] = nan_bits[k % 2] + 100 + k
++            for op, reverse, inclusive in product(
++                ["cummax", "cummin"], [False, True], [True, False]
++            ):
++                kw = dict(reverse=reverse, inclusive=inclusive)
++                for a, axis in [(x, 0), (x2, 0)]:
++                    out = getattr(mx, op)(mx.array(a), axis=axis, **kw)
++                    out = np.moveaxis(np.array(out).view(ut), axis, -1)
++                    expected = first_nan_bits(
++                        np.moveaxis(a, axis, -1), op, reverse, inclusive
++                    )
++                    n_bad = np.sum(out != expected)
++                    msg = f"{dt.__name__} {op} {a.shape} {kw}: {n_bad} wrong"
++                    self.assertTrue(np.array_equal(out, expected), msg)
++
++        # A complex value with a NaN in either part propagates too.
++        for nan in [complex(np.nan, 1.0), complex(2.0, np.nan)]:
++            a = mx.array(np.array([1 + 1j, nan, 3 + 0j, 0.5 + 0j], np.complex64))
++            for op in ["cummax", "cummin"]:
++                out = np.array(getattr(mx, op)(a))
++                self.assertEqual(np.isnan(out).tolist(), [False, True, True, True])
++
++        # Integers are unaffected.
++        a = mx.array([3, 1, 4, 1, 5, 9, 2, 6])
++        self.assertEqual(mx.cummax(a).tolist(), [3, 3, 4, 4, 5, 9, 9, 9])
++        self.assertEqual(mx.cummin(a).tolist(), [3, 1, 1, 1, 1, 1, 1, 1])
++
+     def test_diff(self):
+         a = mx.array([1, 2, 4, 7, 0])
+         self.assertEqual(mx.diff(a).tolist(), [1, 2, 3, -7])

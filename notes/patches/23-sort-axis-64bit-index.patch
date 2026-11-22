@@ -1,0 +1,177 @@
+From f9cc231164fb9299b00923118a9b75e3b0b5552c Mon Sep 17 00:00:00 2001
+From: Oleg Eterevsky <oleg@eterevsky.com>
+Date: Mon, 9 Nov 2026 12:00:00 +0100
+Subject: [PATCH] Index the sorted axis in 64 bits in the Metal sort kernels
+
+The sort kernels read (and the single-block kernels wrote) element i of
+the sorted axis at i * stride, an int product of an int stride: sort.cpp
+truncated in.strides()[axis] to int. A sort along an axis whose
+(size - 1) * stride passes 2**31 -- e.g. axis 0 of a (2048, 1,050,624)
+array, which is how jax lowers jnp.sort(x, axis=0) (a sort with
+dimension 0, not a transpose) -- read and wrote at wrapped negative
+offsets, before its buffers; a stride past INT32_MAX was truncated
+outright. Measured through jax on a contiguous (2048, 1,100,000) uint8
+array: sort and argsort along axis 0 wrong in about 2000 of the 2048
+elements of every sampled column, and the argsort not a permutation.
+
+Pass the sorted-axis strides to the kernels as int64_t (block_sort,
+block_sort_nc, mb_block_sort), so the index products are 64-bit.
+(On v0.32.0 the fix also compared 64-bit strides in single_block_sort's
+contiguity check; upstream has since replaced that check with the
+collapsed single_dim test, which already works on int64 strides.)
+
+Upstream main (82 commits past v0.32.4) has the same code; this is the fork's own fix. The CUDA
+sort is not changed (not compiled by the fork).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ mlx/backend/metal/kernels/sort.h | 16 +++++-----
+ mlx/backend/metal/sort.cpp       |  8 +++--
+ python/tests/test_ops.py         | 53 ++++++++++++++++++++++++++++++++
+ 3 files changed, 66 insertions(+), 11 deletions(-)
+
+diff --git a/mlx/backend/metal/kernels/sort.h b/mlx/backend/metal/kernels/sort.h
+index ea2640bac..6307afe5c 100644
+--- a/mlx/backend/metal/kernels/sort.h
++++ b/mlx/backend/metal/kernels/sort.h
+@@ -271,8 +271,8 @@ struct KernelMergeSort {
+       const device T* inp,
+       device U* out,
+       const constant int& size_sorted_axis,
+-      const constant int& in_stride_sorted_axis,
+-      const constant int& out_stride_sorted_axis,
++      const constant int64_t& in_stride_sorted_axis,
++      const constant int64_t& out_stride_sorted_axis,
+       const constant int& in_stride_segment_axis,
+       const constant int& out_stride_segment_axis,
+       threadgroup ValT* tgp_vals,
+@@ -320,8 +320,8 @@ template <
+     const device T* inp [[buffer(0)]],
+     device U* out [[buffer(1)]],
+     const constant int& size_sorted_axis [[buffer(2)]],
+-    const constant int& in_stride_sorted_axis [[buffer(3)]],
+-    const constant int& out_stride_sorted_axis [[buffer(4)]],
++    const constant int64_t& in_stride_sorted_axis [[buffer(3)]],
++    const constant int64_t& out_stride_sorted_axis [[buffer(4)]],
+     const constant int& in_stride_segment_axis [[buffer(5)]],
+     const constant int& out_stride_segment_axis [[buffer(6)]],
+     uint3 tid [[threadgroup_position_in_grid]],
+@@ -375,8 +375,8 @@ template <
+     const device T* inp [[buffer(0)]],
+     device U* out [[buffer(1)]],
+     const constant int& size_sorted_axis [[buffer(2)]],
+-    const constant int& in_stride_sorted_axis [[buffer(3)]],
+-    const constant int& out_stride_sorted_axis [[buffer(4)]],
++    const constant int64_t& in_stride_sorted_axis [[buffer(3)]],
++    const constant int64_t& out_stride_sorted_axis [[buffer(4)]],
+     const constant int& nc_dim [[buffer(5)]],
+     const constant int* nc_shape [[buffer(6)]],
+     const constant int64_t* in_nc_strides [[buffer(7)]],
+@@ -451,7 +451,7 @@ struct KernelMultiBlockMergeSort {
+       device ValT* out_vals,
+       device IdxT* out_idxs,
+       const constant int& size_sorted_axis,
+-      const constant int& stride_sorted_axis,
++      const constant int64_t& stride_sorted_axis,
+       threadgroup ValT* tgp_vals,
+       threadgroup IdxT* tgp_idxs,
+       uint3 tid [[threadgroup_position_in_grid]],
+@@ -522,7 +522,7 @@ template <
+     device ValT* out_vals [[buffer(1)]],
+     device IdxT* out_idxs [[buffer(2)]],
+     const constant int& size_sorted_axis [[buffer(3)]],
+-    const constant int& stride_sorted_axis [[buffer(4)]],
++    const constant int64_t& stride_sorted_axis [[buffer(4)]],
+     const constant int& nc_dim [[buffer(5)]],
+     const constant int* nc_shape [[buffer(6)]],
+     const constant int64_t* nc_strides [[buffer(7)]],
+diff --git a/mlx/backend/metal/sort.cpp b/mlx/backend/metal/sort.cpp
+index b38d3ac2b..a729e5eb7 100644
+--- a/mlx/backend/metal/sort.cpp
++++ b/mlx/backend/metal/sort.cpp
+@@ -37,8 +37,10 @@ void single_block_sort(
+   int nc_dim = nc_shape.size();
+ 
+   int size_sorted_axis = in.shape(axis);
+-  int in_stride_sorted_axis = in.strides()[axis];
+-  int out_stride_sorted_axis = out.strides()[axis];
++  // 64-bit: the kernels index the sorted axis as i * stride, which passes
++  // 2^31 once (size - 1) * stride does (e.g. a sort along axis 0).
++  int64_t in_stride_sorted_axis = in.strides()[axis];
++  int64_t out_stride_sorted_axis = out.strides()[axis];
+ 
+   // The contiguous kernel walks the rows with a single stride, so the axes
+   // that are not sorted have to collapse to a single dim.
+@@ -136,7 +138,7 @@ void multi_block_sort(
+   }
+ 
+   int size_sorted_axis = in.shape(axis);
+-  int stride_sorted_axis = in.strides()[axis];
++  int64_t stride_sorted_axis = in.strides()[axis];
+ 
+   // Make temporary copies
+   array dev_vals_0({n_rows, size_sorted_axis}, in.dtype(), nullptr, {});
+diff --git a/python/tests/test_ops.py b/python/tests/test_ops.py
+index 1d6542955..fe9654415 100644
+--- a/python/tests/test_ops.py
++++ b/python/tests/test_ops.py
+@@ -4759,6 +4759,59 @@ class TestOps(mlx_tests.MLXTestCase):
+                             )
+                         )
+ 
++    @unittest.skipIf("CI" in os.environ, "Allocates too much memory for CI")
++    def test_sort_axis_strides_past_2_31(self):
++        # Sorts along axis 0 of views whose (size - 1) * stride passes 2**31,
++        # and of one whose stride does: the kernels indexed the sorted axis
++        # with a 32-bit product of a 32-bit stride.  Each view lies deep in
++        # a 4 GB uint8 buffer whose value is a sum of per-axis terms, so the
++        # wrapped offsets of the unfixed kernels stay inside it.
++        def term(d, m):
++            return (np.arange(d) * m % 251).astype(np.uint8)
++
++        def make_base(shape):
++            base = mx.array(0, mx.uint8)
++            for k, (d, m) in enumerate(zip(shape, (1, 7, 13))):
++                t = mx.array(term(d, m)).reshape([-1] + [1] * (len(shape) - 1 - k))
++                base = base + t  # uint8, wraps
++            mx.eval(base)
++            return base
++
++        j = np.arange(8)
++        cases = [
++            # single block: (2048, 8) view, sorted-axis stride 1,050,624
++            (
++                (4092, 1_050_624),
++                lambda b: b[2044:, :8],
++                lambda: term(4092, 1)[2044:, None] + term(8, 7)[None, :],
++            ),
++            # multi-block: (4096, 8) view, sorted-axis stride 524,544
++            (
++                (8190, 524_544),
++                lambda b: b[4094:, :8],
++                lambda: term(8190, 1)[4094:, None] + term(8, 7)[None, :],
++            ),
++            # (2, 8) view, sorted-axis stride 65537 * 32768 > INT32_MAX
++            (
++                (2, 65537, 32768),
++                lambda b: b[:, 65535, :8],
++                lambda: term(2, 1)[:, None]
++                + term(65537, 7)[65535]
++                + term(32768, 13)[None, j],
++            ),
++        ]
++        for shape, view, ref in cases:
++            with self.subTest(shape=shape):
++                base = make_base(shape)  # 4 GB
++                a = view(base)
++                a_np = ref()
++                expected = np.sort(a_np, axis=0)
++                self.assertTrue(np.array_equal(mx.sort(a, axis=0), expected))
++                idx = np.array(mx.argsort(a, axis=0))
++                b_np = np.take_along_axis(a_np, idx, axis=0)
++                self.assertTrue(np.array_equal(b_np, expected))
++                del a, base
++
+     def test_sort_nan(self):
+         for dtype in [mx.float32, mx.float16, mx.bfloat16]:
+             with self.subTest(dtype=dtype):

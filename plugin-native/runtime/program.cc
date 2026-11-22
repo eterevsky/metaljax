@@ -202,8 +202,12 @@ Program::Program(int num_slots, int num_args)
 }
 
 Program::~Program() {
-  // MLX keeps a compiled graph per id for as long as nobody erases it.
-  for (const auto& kv : compiled_) mx::detail::compile_erase(kv.second.id);
+  // MLX keeps a compiled graph per id for as long as nobody erases it --
+  // in every thread's cache that traced it (compile.cc). The specialized
+  // variants too: before the port only `compiled_` was erased here, and a
+  // dead program's P49 variants stayed in MLX's cache for the process.
+  erase_compiled();
+  erase_spec_compiled();
 }
 
 void Program::add(int op, std::vector<int> ins, std::vector<int> outs,

@@ -3,11 +3,13 @@
 Since the vendoring milestone (2026-08-17) the default is OUR OWN BUILD of
 OUR OWN FORK: `scripts/vendor_mlx.sh` builds `mlx-src/` and stages
 `src/metaljax/lib/mlx/{lib,include}`, and that tree is what the plugin links
-and what `hatch_build.py` copies into the native wheel.  Three consequences,
-all of them the reason to bother:
+and what `hatch_build.py` copies into the native wheel.  The fork is the
+latest tagged MLX release plus one branch per fix (vendor/0.32.4 since the
+0.12.0 rebase; the series is `notes/patches/`).  Three consequences, all of
+them the reason to bother:
 
-  * the plugin carries the command-buffer fence fix (`notes/mlx-patch-
-    diagnosis.md`) that no released MLX has;
+  * the plugin carries the fixes no released MLX has yet (the series), and
+    takes upstream's own fixes a release early where it needs them;
   * the native wheel needs **no `mlx` on PyPI at all** -- the Metal runtime
     is inside it;
   * the ABI handshake stops being a runtime hope.  Plugin and library are

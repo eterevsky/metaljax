@@ -602,3 +602,37 @@ def test_one_different_constant_misses_the_build_cache():
             exact = x @ (part[5] * const)
             np.testing.assert_allclose(out, exact, rtol=1e-5,
                                        atol=1e-5 * np.abs(exact).max())
+
+
+@pytest.mark.parametrize("m", [128, 512])
+def test_split_k_partials_do_not_overflow_half(m):
+    """An f16 int4 dense layer whose partial sums leave the f16 range and
+    cancel: the exact answer is 0, and XLA:CPU gives 0.
+
+    From M = 128 MLX runs a transposed, non-batched quantized matmul as
+    `qmm_splitk`, which sums K in partitions.  Through v0.32.0 each
+    partition's partial was STORED in x's dtype: here the first half of K
+    sums to +7 * 32 * 4 * 2048 = 1,835,008 and the second half to the
+    negative of that, both past f16's 65504, so the partials were inf and
+    -inf and their sum NaN -- every element (M=128: 32,768 of 32,768).
+    Upstream #4641 (in v0.32.4) keeps the partials in f32.  A silent wrong
+    answer on the shipped MLX through plain jax.numpy (keras'
+    `Dense.quantize("int4")` graph); with METALJAX_QMM=0 the literal chain
+    was right all along.
+    """
+    rows, cols = 4096, 256
+    q = (np.where(np.arange(rows)[:, None] < rows // 2, 7, -7).astype(np.int8)
+         * np.ones((1, cols), np.int8))
+    packed = ((q[:, 0::2] & 0x0F) | (q[:, 1::2] << 4)).astype(np.int8)
+    groups = rows // 128
+    scale = np.full((groups, cols), 32.0, np.float16)
+    zero = np.zeros((groups, cols), np.int8)
+    g_idx = (np.arange(rows) // 128).astype(np.float32)
+    x = np.full((m, rows), 4.0, np.float16)
+    f = lambda *a: dense_sub(*a, columns=cols)
+    args = (packed, scale, zero, g_idx, x)
+    want = _run(f, args, _cpu())
+    got = _run(f, args, _metal())
+    assert not np.any(want), "XLA:CPU should give exactly 0"
+    assert not np.isnan(got).any(), f"{int(np.isnan(got).sum())} NaN of {got.size}"
+    np.testing.assert_array_equal(got, want)

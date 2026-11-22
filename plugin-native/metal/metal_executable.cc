@@ -726,11 +726,11 @@ void CopyApart(std::vector<mx::array>& outs, const std::vector<size_t>& which) {
         src.offset() % static_cast<int64_t>(src.itemsize()) != 0;
     if (misaligned || host + n <= kHostCopyBytes) {
       if (!misaligned) host += n;
-      mx::allocator::Buffer buf = mx::allocator::malloc(static_cast<size_t>(n));
-      if (buf.ptr() == nullptr)
+      mx::allocator::Data data = mx::allocator::malloc(static_cast<size_t>(n));
+      if (data.buffer().ptr() == nullptr)
         throw std::runtime_error(absl::StrCat(
             "[malloc] Unable to allocate ", n, " bytes for an output copy"));
-      mx::array dst(buf, src.shape(), src.dtype());
+      mx::array dst(std::move(data), src.shape(), src.dtype());
       std::memcpy(dst.data<char>(), src.data<char>(), static_cast<size_t>(n));
       outs[j] = std::move(dst);
     } else {

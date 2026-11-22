@@ -504,8 +504,8 @@ int64_t host_callbacks_entered();
 int64_t timing_now_ns();
 
 // METALJAX_DEBUG=1: the vendored MLX's dispatch / command-buffer accounting
-// (`mx::metal::dispatch_stats`, fork patch notes/patches/0004-diag-dispatch-
-// stats.patch) as one narration fragment for the window two snapshots
+// (`mx::metal::dispatch_stats`, fork patch notes/patches/03-dispatch-
+// counter.patch) as one narration fragment for the window two snapshots
 // bracket -- how many kernels the device was handed, in how many command
 // buffers, and how much of the window's wall time it spent running them.
 // `steps` > 0 (a decode loop's iterations) adds per-step figures.  Read
@@ -1434,6 +1434,18 @@ class Program {
   // Drop every compiled graph here and in the regions (compile.cc).
   void drop_compiled_deep();
 
+  // Erase every variant in `compiled_` and `spec_compiled_` from every MLX
+  // compile cache that traced it, and clear both maps (compile.cc).
+  void erase_compiled();
+  void erase_spec_compiled();
+
+  struct Compiled;
+  // mx::detail::compile, wrapped to note each calling thread's cache.
+  static void make_compiled(
+      Compiled& c,
+      std::function<std::vector<mx::array>(const std::vector<mx::array>&)>
+          traced);
+
   // engine.execute's recovery policy, on the native side of the boundary:
   // a compiled path that fails hands the program to the eager one (which
   // is always correct), and buffer exhaustion clears and retries once.
@@ -1447,8 +1459,16 @@ class Program {
   static std::vector<int> axes(const std::vector<int64_t>& at, size_t off,
                                int64_t n);
 
+  // The MLX compile caches (one PER THREAD since MLX 0.32.1, #4248) a
+  // compiled variant has been traced into. compile.cc.
+  struct CompileCaches;
+
   struct Compiled {
     std::uintptr_t id = 0;
+    // Every thread that calls `fn` traces into its OWN MLX cache, so the
+    // wrapper notes each one and erasing the variant erases from all of them
+    // (compile.cc `erase_compiled`). Shared with `fn`'s closure.
+    std::shared_ptr<CompileCaches> caches;
     std::function<std::vector<mx::array>(const std::vector<mx::array>&)> fn;
     // Has one call of this variant been SETTLED by a blocking eval? Until it
     // has, the graph is only built, never run: MLX generates the fused Metal

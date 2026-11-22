@@ -6,7 +6,7 @@
 >
 > | # | class | rows | outcome |
 > |---:|---|---:|---|
-> | 1 | Q sparse `spdot_general` | 2 | **NOT ours** — diagnosed to MLX's compiled-kernel FUSION (`METALJAX_MLX_COMPILE_MODE=no_fuse` makes both pass, the eager walk is right). Still failing; MLX bug #8, evidence below |
+> | 1 | Q sparse `spdot_general` | 2 | **NOT ours** — diagnosed to MLX's compiled-kernel FUSION (`METALJAX_MLX_COMPILE_MODE=no_fuse` makes both pass, the eager walk is right). Failing on every release built on the v0.32.0 fork; MLX bug #8, evidence below. **FIXED 2026-11-12** (MLX fork branch 31, `notes/mlx-fusion-bug8-2026-11.md`), arriving with the v0.32.4 re-vendor |
 > | 2 | C async collectives | 5 | `async_start`/`async_done` implemented (2 pass; 3 now fail only on an *unoptimized-HLO* expectation, with class E) |
 > | 3 | I complex scatter-multiply, complex 0-spatial conv | 2 | both implemented — and the conv one uncovered that **shipped Stage 1 computes it wrong** |
 > | 4 | F memory spaces | 4 | a second `PjRtMemorySpace` (`pinned_host`) |
@@ -92,8 +92,8 @@ Raw logs (session scratch, not committed):
 | M | `[token-representation]` | 1 | **0** | a token result is `xla::TOKEN`; the device array stays the empty bool one |
 | N | `[numerics/FD-reference]` | 1 | 1 | the test's f32 reference is meaningless at this tolerance |
 | O | `[sdy-op-unimplemented]` | 1 | 1 | `sdy.sharding_group` declined ([VERIFY]) |
-| P | `[jax-generic-LU × shard_map]` | 1 | 1 | jax's own generic LU is incompatible with `shard_map` vma typing |
-| Q | `[tracked-open]` — **not benign** | 2 | 2 | sparse `spdot_general` wrong values — **diagnosed to MLX's kernel fusion**, not this tape |
+| P | `[jax-generic-LU × shard_map]` | 1 | 1 | jax's own generic LU is incompatible with `shard_map` vma typing; **fixed 2026-11-12** (LU on the host, `host-lu-2026-11.md`) |
+| Q | `[tracked-open]` — **not benign** | 2 | 2 | sparse `spdot_general` wrong values — **diagnosed to MLX's kernel fusion**, not this tape; **fixed 2026-11-12** (`mlx-fusion-bug8-2026-11.md`) |
 | R | `[registration-artifact]` | 1 | 1 | our own `metaljax_*` custom-call targets are "declared stable, untested" |
 | | **total** | **142** | **129** | |
 
@@ -1008,6 +1008,12 @@ not this).
   whitelist row in `cpp-p12-14-parity.md`. Not our arithmetic, and the
   alternative costs bf16 accuracy.
 
+  *Status 2026-11-12: FIXED* (main 27a8ea6, `notes/host-lu-2026-11.md`): LU
+  now runs on the host for every shape, so no generic `scan` is traced and the
+  test passes. The rounding concern above was re-examined there: jax 0.11.2+
+  refuses half-precision LU at trace time on every backend, and Oleg approved
+  host-LAPACK rounding for every shape (2026-11-11).
+
 ---
 
 # Q. `[tracked-open]` — 2 rows — **NOT benign**
@@ -1113,6 +1119,15 @@ is **MLX bug #8** on CLAUDE.md item 20's tally. Until then the only sound
 workarounds are global (`no_fuse`, or refusing to compile any tape holding a
 scatter), both of which cost far more than these two rows are worth, so the two
 stay failing and named.
+
+*Status 2026-11-12: FIXED.* Root cause: MLX named two different fused kernels
+alike (constants hashed as their decimal text written back to back: the
+3x15 and 22x5 scatter masks both spell "0214") and served the first one's
+library to the second. MLX fork branch 31 `compiled-constant-names`; both rows
+pass on arm R5 and on the port rebased onto main 2213e9a (arm R7, the whole
+pinned suite).
+They keep failing on any build that links the v0.32.0 fork, until the v0.32.4
+re-vendor lands. Details: `notes/mlx-fusion-bug8-2026-11.md`.
 
 ---
 
