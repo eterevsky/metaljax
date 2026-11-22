@@ -57,3 +57,14 @@ Fork API kept with the same names: `metal::dispatch_stats()` /
 thin-M/N GEMM dispatch, `gemv_wide` (#3888; the fork's gemv-occupancy floor
 still wins at M=1, K>=8192: `probes/out/gemv_occ-*.out`), SDPA changes,
 Winograd conv, residency sets, ownership-gated donation.
+
+Found after the rebase (2026-11-22), not by the port's A/B, which timed
+steady state: #3981 (v0.32.1) gave `complex_t` implicit conversion
+operators to `vec<T, 2>` in `kernels/complex.h`, part of the preamble of
+every Metal source compiled at run time, and each cold compile became
+about twice as slow (the preamble with one trivial kernel 29.8 ms on
+v0.32.0, 95.6 ms on v0.32.4).  That is what made metaljax 0.12.0a1's
+first calls 1.6-2.1x slower than 0.11.9's with a cold OS cache of
+compiled Metal sources.  Fork branch 32 (`32-complex-explicit-vec-conversion`)
+makes the conversion explicit: 41.4 ms.  About 11 ms a library remains
+above v0.32.0 (#3970 and #4644 by the bisect; not isolated).

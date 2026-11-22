@@ -557,7 +557,7 @@ executes on the Metal device through plain `jax.numpy`.
    jax/jaxlib 0.12.0.1 (XLA d8679698, PJRT C API 0.116, VHLO 1.22;
    `notes/jax-0.12-pin.md`); the gap to stock jax 0.12.0.1 measured and
    closed item by item (`notes/gap-vs-jax-0.12.0.1-2026-11-11.md`); the
-   vendored MLX rebased to v0.32.4 (31 fix branches, `notes/patches/`);
+   vendored MLX rebased to v0.32.4 (32 fix branches, `notes/patches/`);
    the release gate rebuilt around one frozen bundle
    (`scripts/release/`). 0.12.0a1 is the first build of the line;
    `PROGRESS.md` tracks each alpha.

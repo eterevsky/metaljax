@@ -686,3 +686,80 @@ closed form, the kArgReduce override's removal and the argmax timings),
 edited identically in its series-directory copy
 (`~/.cache/metaljax-bench/logs/jax0120/mlxrebase/patches/`), which it is
 kept byte-identical to.
+
+# 8. Branch 32: the cold first call (2026-11-22)
+
+0.12.0a1's first calls were 1.6-2.1x slower than 0.11.9's whenever the OS
+cache of compiled Metal sources was cold.  The cause is upstream's #3981
+(first released in v0.32.1): it gave `complex_t` in
+`mlx/backend/metal/kernels/complex.h` implicit conversion operators to
+`vec<T, 2>`, and that header is part of the preamble of every Metal source
+MLX compiles at run time (fused kernels, `mx.fast.metal_kernel`, gather /
+scatter).  The Metal compiler then considers those operators in every
+overload resolution that involves a complex value, and each cold compile
+took about twice as long (the preamble with one trivial kernel: 29.8 ms on
+v0.32.0, 95.6 ms on v0.32.4).
+
+Fork branch 32, `fix-0.32.4/complex-explicit-vec-conversion` (ba9703ced;
+`notes/patches/32-complex-explicit-vec-conversion.patch` and its `-pr.md`):
+the four conversions to `vec<T, 2>` are explicit, the scalar conversion
+`operator U()` is restricted to scalars, and operators between a complex
+value and a vector are deleted (without that they would compile through the
+scalar conversion and use the real part in every lane).  The preamble
+compiles in 41.4 ms.  Only `complex.h` changes: `mlx.metallib` is
+byte-identical (3fe5b1a1), every `.metal` file compiles to byte-identical
+AIR, and 786 arrays computed on the runtime before and after are bitwise
+equal.  No plugin source changed.
+
+Integration: `vendor/0.32.4` = 3c94b5826 (tree af5c9ad4), 32 merges.  The
+integration rebuilds every merge, so the new head does not descend from
+d5cc882a2 (kept in `mlx-src` as `backup-r6/vendor-0.32.4`); the tree after
+merge 31 is unchanged (7f35b83e).  Built offline as
+`mlx-rebase-build-fork6-raw`; `scripts/vendor_mlx.sh --from` that build
+stages libmlx_metaljax c0b31bc2, mlx.metallib 3fe5b1a1 and
+libjaccl_metaljax 66c7434f, byte-identical to the SDK the fix was validated
+against (`mlx-rebase-sdk-r6`).  The runtime shipped until then (r4,
+libmlx_metaljax 0e16acd2) is kept as
+`~/.cache/metaljax-bench/mlx-shipped-r4-0e16acd2`.
+
+Measured with every library compile forced cold, a fresh process per
+reading, arms rotating, 3 processes per arm (A = main before, N = the same
+plugin source on the new runtime, O = the released 0.11.9; seconds):
+
+| first call | A | N | O |
+|---|---|---|---|
+| siglip2-so400m | 3.61, 3.53, 3.47 | 2.12, 2.33, 2.09 | 2.24, 2.22, 2.24 |
+| gemma4-e2b-bf16 | 5.80, 5.75, 5.77 | 3.45, 3.55, 3.53 | 3.48, 3.52, 3.58 |
+| lora-gemma4-e2b, first step | 11.69, 11.08, 11.16 | 6.79, 6.99, 6.67 | 6.39, 6.32, 6.34 |
+| qwen3-06b-keras | 3.81, 3.62, 3.60 | 2.20, 2.29, 2.23 | 2.24, 2.23, 2.22 |
+| gemma4-12b-bf16 | 11.45, 10.85, 10.75 | 7.20, 7.51, 6.80 | 6.88, 6.37, 6.34 |
+| texmo, 51 configs summed | 45.02, 44.50, 44.50 | 34.75, 35.04, 34.80 | 33.22, 33.39, 33.10 |
+
+texmo's cold first calls, geomean against O: A 1.226, N 1.034.  Steady
+state is unchanged (texmo ms/step over 60 configs, N/A 0.997; model steps
+and decode within each arm's own spread; outputs identical).  One texmo
+config, tc027, ran about 10-13 % faster on the new runtime in 4 of 7
+processes and never on the old one; the cause was not measured.
+
+What remains against 0.11.9, for the gate report: a cold compile is still
+about 11 ms a library slower than on v0.32.0 (the seven fused kernels of a
+small program 60.6 against 48.3 ms).  It shows in a first call that
+compiles many libraries: LoRA's first step about +0.6 s (9.5 % pooled over
+four batteries, 7-11 % per battery), gemma4-12b's first call +0.64 s
+(10 %).  The investigation's bisect places about 5.5 ms of it at upstream
+c4111f8c (#3970) and 3.4 ms at 4089fd56 (#4644); neither was isolated or
+changed.
+
+Not for 0.12.0, and before the branch goes upstream (the final review; the
+list is in the PR note, "Before this goes upstream"): forms in user-written
+Metal sources that still compile and now take the real part where v0.32.4
+gave (real, imag) or refused to compile -- brace-elided aggregate
+initialization, multi-argument vector constructors, operators with packed
+vectors.  Nothing in MLX or the plugin uses them.
+
+The plugin on the combined tree (this runtime and the staging pool of
+`notes/staging-pool-2026-11.md`): `frozen-j012-merge21-ed481336`.  Logs:
+`~/.cache/metaljax-bench/logs/jax0120/mlxfix/` (the fix; `mlxfix-note.md`,
+`workflow-result-final.json`), `.../jax0120/firstcall/` (the investigation),
+`.../jax0120/merge/run21.out` (the re-vendor and the suites on the combined
+tree).

@@ -385,6 +385,15 @@ void Idle() {
     return metaljax::stage_pool_stats().kept_blocks == 0;
   });
   const int64_t took = since(t0);
+  // The handler takes the block out of the kept list under the lock (what
+  // the wait above sees), and unmaps and counts it after releasing it: wait
+  // for the count, its last step, before reading the stats and the
+  // footprint (under seven tests at once the read came first: 2 of 54
+  // checks failed, 2026-11-22).
+  WaitFor(5000, [&] {
+    return metaljax::stage_pool_stats().aged_bytes - s0.aged_bytes >=
+           static_cast<int64_t>(32 * kMiB);
+  });
   const StagePoolStats s1 = metaljax::stage_pool_stats();
   std::printf("idle: unmapped %lld ms after it was given back (limit %d ms), "
               "footprint %+.1f MB over base\n",

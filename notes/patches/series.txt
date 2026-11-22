@@ -29,5 +29,6 @@
 29 eval-exception-cleanup           base=v0.32.4                              head=1fe34e50d commits=1 sha256=8d98b86505d2ea90
 30 command-buffer-error-persistence base=v0.32.4                              head=fee94f88b commits=1 sha256=2ba220d53c081495
 31 compiled-constant-names          base=v0.32.4                              head=0d6cb50ab commits=1 sha256=ed948584f2e58416
-git am check: 31/31 patches apply on their own base and reproduce the branch tree
-integration: vendor/0.32.4 = d5cc882a2aa680aa6e441852b25cc0ac26b0e81d tree 7f35b83e4164cd049eaccd892be468089849734a; merge-commit unions (test files only) at 26 complex-power-zero-base (after 25's test) and 28 view-contiguity-flags (after 09's test)
+32 complex-explicit-vec-conversion  base=v0.32.4                              head=ba9703ced commits=1 sha256=9ad301e7770dc710
+git am check: 32/32 patches apply on their own base and reproduce the branch tree
+integration: vendor/0.32.4 = 3c94b5826f7297158fca9fdf095b6e6f72fade60 tree af5c9ad44b4d6f3b6a62d6e67729f4120bc801c8; merge-commit unions (test files only) at 26 complex-power-zero-base (after 25's test) and 28 view-contiguity-flags (after 09's test)
