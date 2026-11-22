@@ -64,6 +64,9 @@ rules a release gate depends on:
     phases, a TEST lock directory and a stub vm_stat, sysctl, sleep, pmset,
     caffeinate, top and bazel on PATH; nothing here loads a model or
     touches /tmp/metaljax-bench.lock.
+  * no developer-tools shim: every environment handed to a script (and
+    this process's own PATH) finds the real git and otool (resolved once,
+    at import) before /usr/bin's xcrun shims.
 The jax cases run the runner and the diff from a COPY of this tree's
 scripts (a "gate root", a git repository since fix round 5), whose
 notes/data/pinned-<pin>-*.{txt,csv} each case installs AND COMMITS -- the
@@ -75,14 +78,17 @@ texmo / model report cases use this tree's tracked anchors and synthetic
 logs / records.
 """
 
+import atexit
 import csv
 import importlib.util
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -106,6 +112,221 @@ def _load(name, path):
     return mod
 
 
+# ---- the real developer tools ----------------------------------------------
+# On macOS /usr/bin/git and /usr/bin/otool (with python3, make, clang, ...:
+# hard links of ONE binary) are developer-tools shims: each looks its tool up
+# through xcrun, and when that lookup fails it asks macOS to install the
+# Command Line Tools -- a dialog on the owner's screen (2026-11-22: a /usr/bin
+# shim, most plausibly rc_gate_run.sh's git, under SDKROOT=/x in a scratch
+# HOME / TMPDIR).  The scripts under test run two of them through PATH: git
+# (gatelib, rc_gate_run, run_gates, stage_c3, c3_lock, build_native_wheel,
+# run_jax_tests, summary, plugin_identity) and otool (plugin_identity).  So
+# the real binaries are resolved ONCE, here at import, before anything in
+# this process runs git, and _TOOL_DIR holds `git` and `otool` as symlinks to
+# them (the same process, pid and exit status as the shim's exec).  _TOOL_DIR
+# goes first on this process's own PATH and on every PATH the tests build;
+# the test process's own git calls run REAL_GIT by its path.  One difference
+# from the shim: the shim exports SDKROOT, CPATH, LIBRARY_PATH and MANPATH to
+# the tool's own children (hooks, aliases); the scripts' git calls start none.
+# LIMIT: a script under test that starts running another /usr/bin developer
+# tool through PATH must add it to _DEV_TOOLS (the hook checks only these).
+_DEV_TOOLS = ("git", "otool")
+_XCODE_VARS = ("DEVELOPER_DIR", "SDKROOT", "TOOLCHAINS")
+_PYBIN = os.path.realpath(sys.executable)
+# per tool: the probes that show it works (and, run through a symlink, that
+# it behaves as when run by its own path)
+_PROBES = {"git": (("--version",), ("--exec-path",)),
+           "otool": (("-L", _PYBIN),)}
+
+
+def _shim_stats():
+    out = set()
+    for p in ("/usr/bin/git", "/usr/bin/xcrun"):
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        out.add((st.st_dev, st.st_ino))
+    return out
+
+
+_SHIM_STATS = _shim_stats() if sys.platform == "darwin" else set()
+
+
+def _is_dev_shim(path):
+    """A developer-tools shim (macOS): a lookup that can fail -- a tool that
+    resolves into /usr/bin, or another hard link of the shim binary."""
+    if sys.platform != "darwin":
+        return False
+    if os.path.dirname(os.path.realpath(path)) == "/usr/bin":
+        return True
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    return (st.st_dev, st.st_ino) in _SHIM_STATS
+
+
+def _runs_dev_shim(path, name):
+    """`path` (the `name` a child would run) is a shim, or a script that runs
+    one (it names /usr/bin/<name>, or xcrun)."""
+    if _is_dev_shim(path):
+        return True
+    if sys.platform != "darwin":
+        return False
+    try:
+        with open(path, "rb") as f:
+            if f.read(2) != b"#!":
+                return False
+            text = f.read(65536).decode("utf-8", "replace")
+    except OSError:
+        return False
+    return f"/usr/bin/{name}" in text or "xcrun" in text
+
+
+def _run_out(cmd, env=None):
+    try:
+        r = subprocess.run([str(c) for c in cmd], capture_output=True,
+                           text=True, timeout=60, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    out = r.stdout.strip()
+    return out if r.returncode == 0 and out else None
+
+
+def _git_version(path, env=None):
+    out = _run_out([path, "--version"], env)
+    return out if out and out.startswith("git version") else None
+
+
+def _probe(name, path):
+    """The probes' outputs, or None when one fails."""
+    outs = tuple(_run_out([path, *args]) for args in _PROBES[name])
+    if None in outs or (name == "git" and not outs[0].startswith("git ")):
+        return None
+    return outs
+
+
+def _lookup_env():
+    """The environment of the lookups at import: this process's, without the
+    variables that steer (and can break) an xcrun lookup, with the account's
+    own HOME."""
+    env = {k: v for k, v in os.environ.items() if k not in _XCODE_VARS}
+    try:
+        import pwd
+        env["HOME"] = pwd.getpwuid(os.getuid()).pw_dir
+    except (ImportError, KeyError, OSError):
+        pass
+    return env
+
+
+def _tool_candidates(name, path_dirs):
+    # the active developer directory (xcode-select is no shim); only when it
+    # names an existing directory, xcrun's own answer -- the binary the shim
+    # would exec -- then that directory's usual places; then PATH (a machine
+    # without the developer tools, or whose tool is no shim).  Without a
+    # developer directory xcrun is never run: its lookup could only fail.
+    env = _lookup_env()
+    sel = shutil.which("xcode-select")
+    dev = _run_out([sel, "-p"], env) if sel else None
+    if dev and os.path.isdir(dev):
+        xcrun = shutil.which("xcrun")
+        found = _run_out([xcrun, "-f", name], env) if xcrun else None
+        if found:
+            yield found
+        yield os.path.join(dev, "usr", "bin", name)
+        yield os.path.join(dev, "Toolchains", "XcodeDefault.xctoolchain",
+                           "usr", "bin", name)
+    for d in path_dirs:
+        yield os.path.join(d, name)
+
+
+def _resolve_tool(name, path_dirs):
+    for c in _tool_candidates(name, path_dirs):
+        # the shim test comes first: a shim is never run
+        if os.path.isabs(c) and os.path.isfile(c) and os.access(c, os.X_OK) \
+                and not _runs_dev_shim(c, name) and _probe(name, c):
+            return c
+    return None
+
+
+def _resolve_tools():
+    path_dirs = os.environ.get("PATH", os.defpath).split(os.pathsep)
+    tools = {}
+    for name in _DEV_TOOLS:
+        real = _resolve_tool(name, path_dirs)
+        if real is not None:
+            tools[name] = real
+        elif name == "git" or os.path.exists(f"/usr/bin/{name}"):
+            raise RuntimeError(
+                f"gatetools_test: no {name} outside the /usr/bin developer "
+                f"shims (xcode-select -p, xcrun -f {name}, PATH)")
+    return tools
+
+
+def _make_tool_dir(tools):
+    d = Path(tempfile.mkdtemp(prefix="gatetools-devtools-"))
+    atexit.register(shutil.rmtree, d, True)
+    for name, real in tools.items():
+        link = d / name
+        os.symlink(real, link)
+        if _probe(name, link) != _probe(name, real):
+            # a tool that behaves by the path it was run by: a wrapper that
+            # execs the real one instead
+            link.unlink()
+            link.write_text(f'#!/bin/sh\nexec {shlex.quote(real)} "$@"\n')
+            link.chmod(0o755)
+    return str(d)
+
+
+REAL_TOOLS = _resolve_tools()
+REAL_GIT = os.path.realpath(REAL_TOOLS["git"])
+_TOOL_DIR = _make_tool_dir(REAL_TOOLS)
+
+
+def _real_tools_first(path):
+    """`path` (a PATH value) with _TOOL_DIR in front (once)."""
+    if path.split(os.pathsep, 1)[0] == _TOOL_DIR:
+        return path
+    return f"{_TOOL_DIR}{os.pathsep}{path}"
+
+
+# this process's own PATH too: the modules loaded below (run_jax_tests'
+# main_checkout_root at import, plugin_identity) and the children given no
+# env= find the real tools
+os.environ["PATH"] = _real_tools_first(os.environ.get("PATH", os.defpath))
+
+
+def _env_tools(env):
+    """{tool: what a child given `env` runs} (resolved, never executed)."""
+    return {n: shutil.which(n, path=env.get("PATH", os.defpath))
+            for n in _DEV_TOOLS}
+
+
+class _ShimCheckedPopen(subprocess.Popen):
+    """Every child process this module starts (env= given, or this process's
+    own): its git and otool are no developer shims -- refused BEFORE
+    anything is executed."""
+    def __init__(self, args, *a, **kw):
+        env = kw.get("env")
+        for name, found in _env_tools(os.environ if env is None
+                                      else env).items():
+            assert found is None or not _runs_dev_shim(found, name), (
+                f"a child environment finds {name} at {found} (a developer "
+                f"shim): build it with _clean_env / _env; args={args!r}")
+        super().__init__(args, *a, **kw)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _no_dev_shim_tools():
+    orig = subprocess.Popen
+    subprocess.Popen = _ShimCheckedPopen
+    try:
+        yield
+    finally:
+        subprocess.Popen = orig
+
+
 R = _load("run_jax_tests", ROOT / "scripts" / "run_jax_tests.py")
 PI = _load("plugin_identity", ROOT / "scripts" / "release" /
            "plugin_identity.py")
@@ -113,10 +334,11 @@ PIN = R.PIN_DIR                                  # "jax-v0.12.0.1"
 PIN_VERSION = PIN.removeprefix("jax-v")
 KNOWN = "harness [synthetic]: a fixture failure"
 
+
 # ---- the gate root: a copy of this tree's scripts, so that the pin's own
 # notes/data/pinned-<pin>-* files can be installed per case
 def _git(root, *args):
-    r = subprocess.run(["git", "-C", str(root), "-c", "user.name=gatetools",
+    r = subprocess.run([REAL_GIT, "-C", str(root), "-c", "user.name=gatetools",
                         "-c", "user.email=gatetools@invalid",
                         "-c", "commit.gpgsign=false", *args],
                        capture_output=True, text=True, timeout=120)
@@ -241,6 +463,7 @@ REFUSED_NAMES = ("CHECK_TOL", "PYTEST_ADDOPTS", "PYTEST_PLUGINS", "MJ_PY")
 def _clean_env(**extra):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(REFUSED_PREFIXES) and k not in REFUSED_NAMES}
+    env["PATH"] = _real_tools_first(env.get("PATH", os.defpath))
     env.update(extra)
     return env
 
@@ -1515,6 +1738,12 @@ def test_r5_3_emit_keeps_entries_that_are_not_fixed(subsetup):
     _install(wl)
 
 
+def _wheel_env(fakebin):
+    """build_native_wheel.sh's: a stub uv first on PATH."""
+    return _clean_env(
+        PATH=f"{fakebin}:{_real_tools_first(os.environ['PATH'])}")
+
+
 @needs_bundle
 def test_r5_4_failed_verify_leaves_no_wheel(tmp_path):
     """Item 4 (I0): a wheel that fails verify-wheel is never left under a
@@ -1535,7 +1764,7 @@ def test_r5_4_failed_verify_leaves_no_wheel(tmp_path):
         ["jax_suite", "t", "/b/frozen-x/p.dylib", "1" * 64, "a" * 64, "",
          "", "", "4" * 64]) + "\n")
     out = tmp_path / "out"
-    env = _clean_env(PATH=f"{fakebin}:{os.environ['PATH']}")
+    env = _wheel_env(fakebin)
     r = subprocess.run(["bash", str(ROOT / "scripts" / "build_native_wheel.sh"),
                         "--bundle", str(BUNDLE.parent), "--gate-dir",
                         str(gate), "--out", str(out)],
@@ -2011,7 +2240,7 @@ def _env(tmp, **extra):
     env = {k: v for k, v in _clean_env().items()
            if not k.startswith(ENV_STRIP)}
     env.update(HOME=str(tmp / "home"),
-               PATH=f"{tmp / 'bin'}:/usr/bin:/bin:/usr/sbin:/sbin",
+               PATH=f"{tmp / 'bin'}:{_TOOL_DIR}:/usr/bin:/bin:/usr/sbin:/sbin",
                PYTHONDONTWRITEBYTECODE="1")
     env.update(extra)
     return env
@@ -3664,3 +3893,73 @@ def test_relprep_d_stage_c3_term_in_the_model_wait_keeps_the_lock(tmp_path):
         assert not lock.exists(), out
     finally:
         _stop(p)
+
+
+# ---- no developer-tools shim from a test environment -----------------------
+
+def test_gitstub_every_env_finds_the_real_tools(tmp_path, monkeypatch):
+    """Every environment builder hands its scripts the real git and otool
+    before /usr/bin: there they are xcrun shims, and a failing lookup
+    (SDKROOT=/x, a scratch HOME / TMPDIR) makes one ask macOS to install the
+    Command Line Tools -- a dialog on the owner's screen (2026-11-22).
+    Nothing runs in a built environment here: the tools are resolved on its
+    PATH, and what is found runs in this process's own environment.  A child
+    environment that would find a shim is refused before anything executes
+    (and the refused command is /bin/sh's builtin echo: no shim either)."""
+    envs = {"_clean_env": _clean_env(),
+            "_clean_env(extra)": _clean_env(RELEASE_GATE_DIR=str(tmp_path)),
+            "_env": _env(tmp_path),
+            "_rc_env": _rc_env(tmp_path),
+            "_c3_env": _c3_env(tmp_path, tmp_path / "p.dylib"),
+            "_wheel_env": _wheel_env(tmp_path / "bin"),
+            "this process (env=None)": dict(os.environ)}
+    assert "git" in REAL_TOOLS, REAL_TOOLS
+    if sys.platform == "darwin" and os.path.exists("/usr/bin/otool"):
+        assert "otool" in REAL_TOOLS, REAL_TOOLS
+    # ... each finds the session's real tools, from _TOOL_DIR, which holds
+    # nothing else
+    want = {n: os.path.join(_TOOL_DIR, n) for n in REAL_TOOLS}
+    assert sorted(os.listdir(_TOOL_DIR)) == sorted(REAL_TOOLS), \
+        os.listdir(_TOOL_DIR)
+    for k, e in envs.items():
+        for n, g in _env_tools(e).items():
+            assert g is None or not _runs_dev_shim(g, n), f"{k}: {n} -> {g}"
+            if n in want:
+                assert g == want[n], f"{k}: {n} -> {g}, not {want[n]}"
+    for n, real in REAL_TOOLS.items():
+        assert os.path.isabs(real) and not _runs_dev_shim(real, n), (n, real)
+        probe = _probe(n, real)
+        assert probe and _probe(n, want[n]) == probe, (n, real, probe)
+        if os.path.islink(want[n]):
+            assert os.path.realpath(want[n]) == os.path.realpath(real), n
+        else:
+            assert shlex.quote(real) in Path(want[n]).read_text(), n
+    assert REAL_GIT == os.path.realpath(REAL_TOOLS["git"])
+    assert _git_version(REAL_GIT), REAL_GIT
+    # ... and the hook every child process of this module passes
+    assert subprocess.Popen is _ShimCheckedPopen
+    if sys.platform == "darwin" and _is_dev_shim("/usr/bin/git"):
+        gitonly = tmp_path / "gitonly"     # the real git, but otool's shim
+        gitonly.mkdir()
+        os.symlink(REAL_TOOLS["git"], gitonly / "git")
+        wrap = tmp_path / "wrap"           # a script that runs the shim
+        wrap.mkdir()
+        (wrap / "git").write_text('#!/bin/sh\nexec /usr/bin/git "$@"\n')
+        (wrap / "git").chmod(0o755)
+        mark = tmp_path / "ran"
+        cases = [("/usr/bin:/bin", "git"),
+                 (f"{gitonly}:/usr/bin:/bin", "otool"),
+                 (f"{wrap}:{_TOOL_DIR}:/usr/bin:/bin", "git")]
+        for path, tool in cases:
+            with pytest.raises(AssertionError,
+                               match=f"finds {tool} at .*developer shim"):
+                subprocess.run(["/bin/sh", "-c", f'echo > "{mark}"'],
+                               env={"PATH": path})
+            assert not mark.exists(), path
+        # an inherited environment (no env=) is checked as well
+        with monkeypatch.context() as m:
+            m.setenv("PATH", "/usr/bin:/bin")
+            with pytest.raises(AssertionError,
+                               match="finds git at .*developer shim"):
+                subprocess.run(["/bin/sh", "-c", f'echo > "{mark}"'])
+        assert not mark.exists()
