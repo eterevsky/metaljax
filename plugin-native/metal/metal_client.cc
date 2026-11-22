@@ -11,6 +11,7 @@ Licensed under the Apache License, Version 2.0.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -40,6 +41,7 @@ Licensed under the Apache License, Version 2.0.
 #include "metal/metal_executable.h"
 #include "metal/metal_lowering.h"
 #include "metal/metal_stream.h"
+#include "stage_pool.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlx/mlx.h"
 #include "xla/layout.h"
@@ -380,6 +382,45 @@ void ConfigureFromEnv() {
       /*sweep_min_bytes=*/EnvInt("METALJAX_INGEST_SWEEP_MB", 64) *
           (int64_t{1} << 20),
       /*throttle_kbps=*/EnvInt("METALJAX_MEM_THROTTLE_KBPS", 1024 * 1024));
+
+  // The host-transfer staging pool (runtime/stage_pool.h): where a
+  // transfer's staging block comes from at and above the threshold, and how
+  // much it keeps for the next transfer of a size it fits.  The governor sees
+  // all of it and unmaps it at its hard line and squeeze, and the pool gives
+  // it back on its own after the idle limit and under system memory
+  // pressure, so the bounds are about what a process keeps while it works,
+  // not about safety.
+  //  * the threshold, 2048 KB, is where macOS's allocator starts keeping
+  //    freed blocks in its huge cache (xzone, 2 MiB): under it malloc's own
+  //    reuse costs the footprint little and is left as it was.
+  //  * the byte cap, 4096 MB, is the largest block that allocator's cache
+  //    keeps (UINT32_MAX), so a put-then-delete loop over one size up to
+  //    4 GB still reuses its block.  A loop whose arrays together exceed the
+  //    cap does not: six 1 GB arrays put and deleted per round pay 1.75x
+  //    (the allocator kept up to 64 blocks of any size up to 4 GB, with no
+  //    byte cap).  0 turns the pool off: every staging block comes from
+  //    malloc, as through 0.12.0a1 -- the switch for staging blocks that
+  //    MallocLargeCache=0 is for the allocator (the pool does not read that
+  //    variable).
+  //  * the entry cap, 64, is the allocator's own count, so a loop over up to
+  //    64 distinct sizes still reuses its blocks (at 16, a loop over 20
+  //    sizes missed on every put: 2.9x).  Searching it is one pass over at
+  //    most 64 entries per transfer of 2 MiB or more.
+  //  * the idle limit, 10000 ms: a block not reused for that long is
+  //    unmapped, so a process that stops transferring gives the pool back
+  //    (the allocator's blocks went back when the kernel trimmed them:
+  //    15-20 s into light activity, never in a fully idle process).  A
+  //    transfer that comes later than that maps a fresh block, which costs
+  //    it about 33 ms a GB -- under 0.4 % of the 10 s it waited.  0 keeps
+  //    blocks however long they sit.
+  // Measurements: notes/staging-pool-2026-11.md.
+  configure_stage_pool(
+      /*min_bytes=*/EnvInt("METALJAX_STAGE_POOL_MIN_KB", 2048) *
+          (int64_t{1} << 10),
+      /*max_bytes=*/EnvInt("METALJAX_STAGE_POOL_MB", 4096) *
+          (int64_t{1} << 20),
+      /*max_entries=*/EnvInt("METALJAX_STAGE_POOL_ENTRIES", 64),
+      /*idle_ms=*/EnvInt("METALJAX_STAGE_POOL_IDLE_MS", 10000));
 }
 
 }  // namespace
@@ -667,17 +708,27 @@ absl::Status ApplyCompileOptionLayouts(const xla::CompileOptions& options,
 }
 
 // The staging block this thread is handing MLX's alien-buffer constructor
-// right now, and whether the constructor already freed it -- through
-// `FreeStage`, the deleter it is given -- before it threw
+// right now, and whether the constructor already released it -- through
+// the deleter `ReleaseStage` makes -- before it threw
 // (BufferFromHostBuffer, "WHO OWNS THE STAGING BLOCK").  The deleter runs
-// on whatever thread drops the array's last reference, later; only a free
-// of the block in flight on THIS thread, inside the constructor, is noted.
+// on whatever thread drops the array's last reference, later; only a
+// release of the block in flight on THIS thread, inside the constructor, is
+// noted.
 thread_local void* t_stage_in_flight = nullptr;
 thread_local bool t_stage_freed = false;
 
-void FreeStage(void* p) {
-  if (p == t_stage_in_flight) t_stage_freed = true;
-  std::free(p);
+// The deleter a transfer's array is given: its staging block goes back to
+// where it came from -- the staging pool for a mapped block, which keeps it
+// for the next transfer of its size within the pool's bounds, `free` for a
+// malloc'd one (runtime/stage_pool.h `stage_return`).  It carries the block
+// by value, `touched` (the bytes written into it) and `used` (the array's
+// bytes) included, so the pool knows how much of it a reuse finds resident
+// and what it counted as the array's.
+std::function<void(void*)> ReleaseStage(const StageBlock& block) {
+  return [block](void* p) {
+    if (p == t_stage_in_flight) t_stage_freed = true;
+    stage_return(block);
+  };
 }
 
 }  // namespace
@@ -803,9 +854,10 @@ MetalClient::BufferFromHostBuffer(
 
   // Stage into wire-format contiguous memory (gathering strides if any), then
   // narrow in place if the wire is wider than the device dtype.  The staging
-  // block becomes the array's own storage -- one allocation, one copy, freed
-  // by MLX when the array dies.  Ingest COPIES: PJRT only guarantees the host
-  // memory for the duration of this call.
+  // block becomes the array's own storage -- one allocation, one copy, given
+  // back by MLX's deleter when the array dies (to the staging pool, below).
+  // Ingest COPIES: PJRT only guarantees the host memory for the duration of
+  // this call.
   const size_t item = wire->host_item;
   const size_t nbytes = static_cast<size_t>(total) * item;
   // The governor gate (the no-panic contract, runtime/memory.cc): a model
@@ -826,25 +878,48 @@ MetalClient::BufferFromHostBuffer(
   // (logs/jax0120/ingest/review1-semantics/gov-probes.log).  The count
   // over-states afterwards (the staging block is gone once the transfer
   // returns), which only brings a sample forward.
+  const size_t decoded_bytes =
+      wire->emulated >= 0 ? static_cast<size_t>(total) * wire->device.size()
+                          : 0;
   const int64_t peak =
-      static_cast<int64_t>(nbytes) +
-      (wire->emulated >= 0
-           ? total * static_cast<int64_t>(wire->device.size())
-           : 0);
+      static_cast<int64_t>(nbytes) + static_cast<int64_t>(decoded_bytes);
+  // THE STAGING POOL (runtime/stage_pool.h): a block of 2 MiB or more comes
+  // from the plugin's own pool, which keeps the blocks of dead transfers for
+  // the next transfer of their size.  A kept block is ALREADY in the
+  // footprint the governor reads, so the bytes of it this transfer reuses
+  // are taken off what it admits -- without that, a same-size re-put after a
+  // delete was counted twice and refused under a budget it fits in
+  // (notes/staging-pool-2026-11.md).  So the blocks are taken out of the
+  // pool BEFORE the admit: a hard line inside it unmaps the rest of the pool
+  // (memory.cc `reclaim_hard`), never a block this transfer has counted on.
+  // What is new -- the block's pages never written, or a block mapped
+  // below -- is admitted in full.  Under the threshold this finds nothing
+  // and the admit is the whole peak, as before.
+  StageBlock stage = stage_reuse(nbytes);
+  StageBlock out = stage_reuse(decoded_bytes);
+  const int64_t reused =
+      static_cast<int64_t>(std::min(stage.touched, nbytes) +
+                           std::min(out.touched, decoded_bytes));
   try {
-    governor_admit(peak, MemWhere::kIngest);
+    governor_admit(peak - reused, MemWhere::kIngest);
   } catch (const std::exception& e) {
+    // Refused past a hard line: the reserved blocks are unmapped rather than
+    // kept, since the process is over a line now.
+    stage_drop(stage);
+    stage_drop(out);
     if (on_done_with_host_buffer) std::move(on_done_with_host_buffer)();
     return absl::ResourceExhaustedError(e.what());
   }
-  char* stage = static_cast<char*>(std::malloc(nbytes));
-  if (stage == nullptr) {
+  if (stage.ptr == nullptr) stage = stage_fresh(nbytes);
+  if (stage.ptr == nullptr) {
+    stage_drop(out);
     // The callback still runs: the caller's host buffer is no longer ours to
     // read whether or not we managed to copy it.
     if (on_done_with_host_buffer) std::move(on_done_with_host_buffer)();
     return absl::ResourceExhaustedError(
         absl::StrCat("metaljax: could not stage ", nbytes, " host bytes"));
   }
+  stage_touch(stage, nbytes);
   const char* src = static_cast<const char*>(data);
   // Where the caller's bytes actually live: `data` and `nbytes` for a
   // contiguous transfer, and for a strided one the bounding box of the view
@@ -865,8 +940,8 @@ MetalClient::BufferFromHostBuffer(
   }
   const size_t run_bytes =
       byte_strides.has_value()
-          ? StridedGather(src, stage, dims, *byte_strides, item)
-          : (std::memcpy(stage, src, nbytes), nbytes);
+          ? StridedGather(src, stage.ptr, dims, *byte_strides, item)
+          : (std::memcpy(stage.ptr, src, nbytes), nbytes);
   if (kDebug) {
     // What tests/test_ingest.py::test_ingest_copy_shape_is_the_one_taken
     // reads: which copy shape the transfer took (one memcpy, a memcpy per
@@ -912,8 +987,8 @@ MetalClient::BufferFromHostBuffer(
   if (wire->widen) {
     // f64 wire -> f32 device (or c128 -> c64): narrow in place.  Same
     // rounding as numpy's astype (C double->float, round-to-nearest-even).
-    const double* from = reinterpret_cast<const double*>(stage);
-    float* to = reinterpret_cast<float*>(stage);
+    const double* from = reinterpret_cast<const double*>(stage.ptr);
+    float* to = reinterpret_cast<float*>(stage.ptr);
     const int64_t scalars = total * wire->lanes;
     for (int64_t i = 0; i < scalars; i++) to[i] = static_cast<float>(from[i]);
   }
@@ -924,18 +999,19 @@ MetalClient::BufferFromHostBuffer(
     // staged through a wider float and cast on the GPU: that would be a
     // kernel per transfer, and for float16 storage it would round twice).
     const int kind = wire->emulated;
-    const size_t item = wire->device.size();
-    char* out = static_cast<char*>(std::malloc(
-        static_cast<size_t>(total) * item));
+    // The decoded block: from the pool like the staging one (reserved before
+    // the admit, above, when one fit), and the array's storage from here on.
+    if (out.ptr == nullptr) out = stage_fresh(decoded_bytes);
     // Every return from here on runs the callback, as the staging failure
     // above does: the caller's host buffer is not ours to read any more.
-    if (out == nullptr) {
-      std::free(stage);
+    if (out.ptr == nullptr) {
+      stage_drop(stage);
       if (on_done_with_host_buffer) std::move(on_done_with_host_buffer)();
       return absl::ResourceExhaustedError("metaljax: could not stage a "
                                           "sub-byte host buffer");
     }
-    const auto* codes = reinterpret_cast<const uint8_t*>(stage);
+    stage_touch(out, decoded_bytes);
+    const auto* codes = reinterpret_cast<const uint8_t*>(stage.ptr);
     const std::vector<uint32_t>* table = EmulatedDecodeTable(kind);
     if (table != nullptr) {
       // A float grid: the plugin's one decode table (metal_dtypes.h), which
@@ -944,8 +1020,8 @@ MetalClient::BufferFromHostBuffer(
       // as the byte that went in.  Its storage is float16, or float32 for
       // f8E8M0FNU.
       if (wire->device != mx::float32 && wire->device != mx::float16) {
-        std::free(out);
-        std::free(stage);
+        stage_return(out);
+        stage_return(stage);
         if (on_done_with_host_buffer) std::move(on_done_with_host_buffer)();
         return absl::InternalError("metaljax: a narrow float grid in an "
                                    "unexpected storage dtype");
@@ -953,16 +1029,17 @@ MetalClient::BufferFromHostBuffer(
       for (int64_t i = 0; i < total; i++) {
         const uint32_t bits = (*table)[codes[i]];
         if (wire->device == mx::float32) {
-          reinterpret_cast<uint32_t*>(out)[i] = bits;
+          reinterpret_cast<uint32_t*>(out.ptr)[i] = bits;
         } else {
-          reinterpret_cast<uint16_t*>(out)[i] = static_cast<uint16_t>(bits);
+          reinterpret_cast<uint16_t*>(out.ptr)[i] =
+              static_cast<uint16_t>(bits);
         }
       }
     } else {
       // An integer grid: the value, in int8 or uint8.
       if (wire->device != mx::int8 && wire->device != mx::uint8) {
-        std::free(out);
-        std::free(stage);
+        stage_return(out);
+        stage_return(stage);
         if (on_done_with_host_buffer) std::move(on_done_with_host_buffer)();
         return absl::InternalError("metaljax: a sub-byte integer grid in an "
                                    "unexpected storage dtype");
@@ -970,14 +1047,17 @@ MetalClient::BufferFromHostBuffer(
       for (int64_t i = 0; i < total; i++) {
         const float v = EmulatedDecode(kind, codes[i]);
         if (wire->device == mx::int8) {
-          reinterpret_cast<int8_t*>(out)[i] = static_cast<int8_t>(v);
+          reinterpret_cast<int8_t*>(out.ptr)[i] = static_cast<int8_t>(v);
         } else {
-          reinterpret_cast<uint8_t*>(out)[i] = static_cast<uint8_t>(v);
+          reinterpret_cast<uint8_t*>(out.ptr)[i] = static_cast<uint8_t>(v);
         }
       }
     }
-    std::free(stage);
+    // The one-byte codes are decoded: their block goes back to the pool (a
+    // mapped one is kept for the next transfer of its size).
+    stage_return(stage);
     stage = out;
+    out = StageBlock();
   }
   // WHO OWNS THE STAGING BLOCK when MLX throws.  MLX's alien-buffer
   // constructor (mlx/array.cpp, `array(void*, Shape, Dtype, deleter)`, in
@@ -1001,19 +1081,35 @@ MetalClient::BufferFromHostBuffer(
   // destructor runs the deleter -- is built before that allocation, so the
   // unwind releases the wrap and frees the block (on vendor/0.32.0 the Data
   // was built inside the allocation, and a throw there freed nothing).  So
-  // the deleter itself says (`FreeStage`: a free of the block in flight on
-  // this thread), never the message.  That arm is read from mlx/array.cpp
-  // and mlx/allocator.h, not reached by a test (it needs a ~100-byte
-  // allocation to fail).
-  t_stage_in_flight = stage;
+  // the deleter itself says (`ReleaseStage`: a release of the block in
+  // flight on this thread), never the message.  That arm is read from
+  // mlx/array.cpp and mlx/allocator.h, not reached by a test (it needs a
+  // ~100-byte allocation to fail).
+  //
+  // "Free" above means GIVEN BACK (runtime/stage_pool.h `stage_return`): a
+  // mapped block returns to the staging pool, a malloc'd one is freed.  Who
+  // gives it back is unchanged by where it came from: the deleter (the
+  // array's death, MLX's fallback copy, the unwind above), or this function
+  // when the constructor threw without running it -- exactly once either
+  // way.  A block the pool keeps is unmapped later by the pool's bounds or
+  // the governor's reclaim, never by its last user.
+  //
+  // The block is marked as the storage of an array of the device dtype's
+  // bytes (what MLX counts as the array's memory) before the deleter takes
+  // its copy: whatever of the block is resident past that -- the tail of a
+  // reused, longer block -- the governor's refusal then names as the pool's
+  // (runtime/stage_pool.h `stage_held_bytes`), not as memory nobody holds.
+  stage_wrap(stage, static_cast<size_t>(total) * wire->device.size());
+  t_stage_in_flight = stage.ptr;
   t_stage_freed = false;
   absl::Status made = Attempted("a host transfer", [&] {
-    array.emplace(static_cast<void*>(stage), shape, wire->device, FreeStage);
+    array.emplace(static_cast<void*>(stage.ptr), shape, wire->device,
+                  ReleaseStage(stage));
   });
   const bool freed_by_mlx = t_stage_freed;
   t_stage_in_flight = nullptr;
   if (!made.ok()) {
-    if (!freed_by_mlx) std::free(stage);
+    if (!freed_by_mlx) stage_return(stage);
     if (on_done_with_host_buffer) std::move(on_done_with_host_buffer)();
     return made;
   }

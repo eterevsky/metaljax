@@ -46,6 +46,7 @@
 //     cached pages could lose data.
 
 #include "program.h"
+#include "stage_pool.h"
 
 #include <algorithm>
 #include <atomic>
@@ -599,7 +600,11 @@ void meter(const char* tag, const MemSample& s, int64_t want,
              // kernel's rate-limited copy (`read_machine`; "copy" when they
              // could not be read).
              (s.live ? " copy_lag=" + gb(s.copy_lag) + "G" : " copy") +
-             suffix);
+             // ...and what the host-transfer staging pool keeps
+             // (stage_pool.h): resident in `foot=`, held by no array, and
+             // unmapped by this ladder's hard line and squeeze (and by the
+             // pool itself after its idle limit or on system pressure).
+             " pool=" + gb(stage_pool_bytes()) + "G" + suffix);
 }
 
 // Reclaim what this process can, at most once every 250 ms: a governor that
@@ -619,6 +624,9 @@ void reclaim(const char* why) {
   g_reclaim_ns = now;
   g_stats.mem_reclaims++;
   mx::clear_cache();
+  // ...and the staging pool (stage_pool.h): blocks kept for the next
+  // transfer of their size, which only make that transfer faster.
+  g_stats.mem_pool_unmapped_bytes += stage_pool_trim();
   // ...and the page cache this process filled, which on a load is the larger
   // half by far: MLX's pool holds megabytes there, the mapped checkpoint
   // gigabytes.  Same lever as the ingest cadence's, asked for here because
@@ -765,6 +773,7 @@ struct HardReclaim {
                                // was over: what it freed lands there too
   int64_t cache_settled = 0;   // ...once the device had settled
   int64_t live = 0;            // MLX's active memory after the settle
+  int64_t pool = 0;            // the staging pool's blocks unmapped
 };
 
 // When the hard line last asked for a Python collection (`reclaim_hard`).
@@ -775,7 +784,7 @@ struct HardReclaim {
 // collection right behind it.
 std::atomic<uint64_t> g_collect_ns{0};
 
-// Past a hard line, in this order: collect, settle, clear.  The levers
+// Past a hard line, in this order: collect, settle, clear, unmap.  The levers
 // `reclaim` pulls (MLX's pool, this process's mapped pages) plus a Python
 // collection (`gc_collect`), which frees the device memory dead cycles still
 // pin.  The collection is rate-limited where the rest is not, to once a
@@ -789,6 +798,17 @@ std::atomic<uint64_t> g_collect_ns{0};
 // collection freed.  Only at an execute's collection points
 // (`GcCollectPoints`): a transfer's, a host read's or a pack wave's hard line
 // reclaims without it (and gives the claimed second back).
+//
+// The staging pool (stage_pool.h) is unmapped LAST, after the clear: the
+// collection and the settle are what drop the transferred arrays a dead
+// cycle or the device's tail still held, and a dropped array gives its
+// staging block back to the pool (the array's deleter), so unmapping before
+// them would miss exactly those blocks.  Its blocks are host pages no Metal
+// buffer wraps any more, so nothing the device runs can be holding them.
+// Without this lever a freed transfer's block counted against all three of
+// the governor's lines and nothing here could give it back: "put 2 GB,
+// delete, put 0.9 GB" was refused under a budget it fits in
+// (notes/staging-pool-2026-11.md).
 HardReclaim reclaim_hard() {
   HardReclaim r;
   uint64_t last = g_collect_ns.load(std::memory_order_relaxed);
@@ -815,6 +835,8 @@ HardReclaim reclaim_hard() {
   g_stats.mem_cleared_bytes +=
       std::max<int64_t>(0, r.cache_settled -
                                static_cast<int64_t>(mx::get_cache_memory()));
+  r.pool = stage_pool_trim();
+  g_stats.mem_pool_unmapped_bytes += r.pool;
   sweep_page_cache(g_gov.sweep_min);
   return r;
 }
@@ -832,7 +854,8 @@ void narrate_reclaim(const std::string& why, const HardReclaim& r) {
              "; MLX cache " + gb(r.cache_found) + " GB found, " +
              gb(r.cache_settled) + " GB once settled, cleared to " +
              gb(static_cast<int64_t>(mx::get_cache_memory())) +
-             " GB; live " + gb(r.live) + " GB)");
+             " GB; live " + gb(r.live) + " GB; staging pool " + gb(r.pool) +
+             " GB unmapped)");
 }
 
 // The hard lines. `want` is what the caller is about to make resident.
@@ -1154,13 +1177,18 @@ void admit_checked(int64_t want, MemWhere where, bool force) {
   // then refuse (see `reclaim_hard` for that order, and why the collection
   // is its one rate-limited step).
   const uint64_t t_hard = now_ns();
-  const int64_t cleared0 = g_stats.mem_cleared_bytes;
+  // `cleared=` below counts both levers that give memory back: MLX's pool
+  // and the staging pool.
+  auto cleared_now = [] {
+    return g_stats.mem_cleared_bytes + g_stats.mem_pool_unmapped_bytes;
+  };
+  const int64_t cleared0 = cleared_now();
   narrate_reclaim("hard line", reclaim_hard());
   s = governor_sample(/*force=*/true);
   if (!over_hard_line(s, want, &why)) {
     g_stats.mem_degrades++;
     meter("hard line cleared", s, want,
-          " cleared=" + gb(g_stats.mem_cleared_bytes - cleared0) + "G in " +
+          " cleared=" + gb(cleared_now() - cleared0) + "G in " +
               ms(static_cast<int64_t>(now_ns() - t_hard)) + "ms");
     return;
   }
@@ -1172,7 +1200,7 @@ void admit_checked(int64_t want, MemWhere where, bool force) {
   auto stalled = [&]() {
     return " stalled=" + ms(static_cast<int64_t>(now_ns() - t_hard)) +
            "ms ticks=" + std::to_string(ticks) + " cleared=" +
-           gb(g_stats.mem_cleared_bytes - cleared0) + "G";
+           gb(cleared_now() - cleared0) + "G";
   };
   // The tick is 10 ms, not the 100 it was, because the commonest stall is
   // now the governor waiting for ITSELF: a cleared pool leaves the numbers
@@ -1222,22 +1250,61 @@ void admit_checked(int64_t want, MemWhere where, bool force) {
   // (see the top of this function), which ingest_test.py case 7 asserts.
   meter("refused", s, want,
         stalled() + " reread=" + std::to_string(g_stats.mem_pending_rereads));
-  // What the process holds, split three ways: MLX's live arrays (what the
-  // program really needs), MLX's buffer pool (retention -- and just cleared,
-  // so a large number here would be a governor bug), and the rest of the
-  // footprint (transferred buffers MLX adopted without counting them, host
-  // memory, the runtime itself).
+  // What the process holds, split five ways: MLX's live arrays (what the
+  // program really needs, transferred arrays included: their no-copy wraps
+  // count there), MLX's buffer pool and the staging pool's kept blocks
+  // (retention -- and both just cleared, so a large number in either would
+  // be a governor bug), the staging blocks metaljax holds that MLX does not
+  // count (a transfer's block taken before its admit, as this one's may be,
+  // and the unused tail of a reused block longer than its array:
+  // stage_pool.h `stage_held_bytes`), and the rest of the footprint, which
+  // nothing here can give back: the runtime itself, the caller's host
+  // arrays, and host memory the caller FREED that macOS's allocator keeps.
+  // That last part is invisible from inside the process -- the allocator
+  // (xzone, macOS 26) keeps freed blocks of 2 MiB to 4 GiB in its "huge
+  // cache", counted in the footprint until the kernel takes them back, and
+  // `malloc_zone_pressure_relief` returns 0 there -- so the message names
+  // the escape hatch, which only works when set before the process starts
+  // (notes/staging-pool-2026-11.md).  The sentence is left out when that
+  // part is too small to matter.
   const int64_t live = static_cast<int64_t>(mx::get_active_memory());
   const int64_t pool = static_cast<int64_t>(mx::get_cache_memory());
-  const int64_t other = std::max<int64_t>(0, s.footprint - live - pool);
+  const int64_t kept = stage_pool_bytes();
+  const int64_t held = stage_held_bytes();
+  const int64_t other =
+      std::max<int64_t>(0, s.footprint - live - pool - kept - held);
+  // A transfer that reuses a kept block wants nothing new, and an execute
+  // over the line may want only megabytes: say so, rather than "Needed 0.0
+  // GB more".
+  const std::string needed =
+      want <= 0 ? std::string("This step needs no memory the process does "
+                              "not already hold: the process is over that "
+                              "line already")
+      : want < (int64_t{50} << 20)
+          ? "Needed " + std::to_string((want + (int64_t{1} << 20) - 1) >> 20) +
+                " MB more"
+          : "Needed " + gb(want) + " GB more";
+  const std::string hidden =
+      other >= (int64_t{256} << 20)
+          ? " The other " + gb(other) +
+                " GB is held by neither MLX nor metaljax: the runtime "
+                "itself, host arrays, and host memory the program freed that "
+                "macOS's allocator still keeps (freed blocks of 2 MB to 4 GB "
+                "stay in the footprint; start the process with "
+                "MallocLargeCache=0 in its environment to have them returned "
+                "at once)."
+          : "";
   throw std::runtime_error(
-      "metaljax out of memory at " + where_name(where) + ": " + why +
-      ". Needed " + gb(want) + " GB more; the machine has " + gb(s.total) +
-      " GB total, " + gb(s.free) + " GB free and " + gb(s.file) +
+      "metaljax out of memory at " + where_name(where) + ": " + why + ". " +
+      needed + "; the machine has " + gb(s.total) + " GB total, " +
+      gb(s.free) + " GB free and " + gb(s.file) +
       " GB in the page cache, and this process holds " + gb(s.footprint) +
       " GB (" + gb(live) + " GB in live MLX arrays, " + gb(pool) +
-      " GB in MLX's buffer cache, " + gb(other) + " GB other). "
-      "Raise METALJAX_MEM_BUDGET_MB / METALJAX_MEM_SYS_MB to allow more "
+      " GB in MLX's buffer cache, " + gb(kept) +
+      " GB kept in the host-transfer staging pool, " + gb(held) +
+      " GB in staging blocks of transfers under way and unused tails of "
+      "reused ones, " + gb(other) + " GB other)." + hidden +
+      " Raise METALJAX_MEM_BUDGET_MB / METALJAX_MEM_SYS_MB to allow more "
       "(at the risk of paging the machine), or run a smaller model.");
 }
 

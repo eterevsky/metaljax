@@ -47,6 +47,7 @@
 #include "mlx/memory.h"
 #include "mlx/mlx.h"
 #include "program.h"   // the memory governor's knobs (runtime/memory.cc)
+#include "stage_pool.h"  // the staging pool's count of blocks handed out
 #include "xla/layout.h"
 #include "xla/layout_util.h"
 #include "xla/literal.h"
@@ -840,8 +841,10 @@ int main(int argc, char** argv) {
       // (`metaljax_test_refuse_nocopy`) and the cap refuses the fallback:
       // RESOURCE_EXHAUSTED, the callback run once, nothing leaked -- for a
       // plain f32 transfer (the 64-element one of 2026-11-07), a decoded f8
-      // grid (its own staging block) and an EMPTY one (`mx::zeros`, whose
-      // scalar allocates; no wrap involved).
+      // grid (its own staging block), an EMPTY one (`mx::zeros`, whose
+      // scalar allocates; no wrap involved), and one big enough that its
+      // staging block comes from the staging pool (runtime/stage_pool.h),
+      // which must get it back: no block left handed out.
       struct AtCap {
         const char* name;
         xla::PrimitiveType type;
@@ -849,15 +852,19 @@ int main(int argc, char** argv) {
         const void* data;
       };
       const std::vector<float> small(64, 3.0f);
+      const std::vector<float> pooled(int64_t{1} << 20, 3.0f);   // 4 MiB
       const std::vector<uint8_t> f8 = HostValues(xla::F8E4M3FN, 1, n);
       const std::vector<AtCap> at_cap = {
           {"f32[64]", xla::F32, {64}, small.data()},
+          {"f32[1048576] (a staging-pool block)", xla::F32, {int64_t{1} << 20},
+           pooled.data()},
           {"f8e4m3fn[2,3,4]", xla::F8E4M3FN, dims, f8.data()},
           {"f32[0]", xla::F32, {0}, small.data()},
           {"f32[4,0] from null", xla::F32, {4, 0}, nullptr},
       };
       const int refusing = RefuseNoCopy(true);
       const int wraps_refused0 = NoCopyRefused();
+      const metaljax::StagePoolStats pool0 = metaljax::stage_pool_stats();
       std::vector<absl::Status> put_st;
       std::vector<int> put_calls;
       std::vector<std::string> put_escaped;
@@ -870,6 +877,7 @@ int main(int argc, char** argv) {
         put_calls.push_back(calls);
         put_escaped.push_back(escaped);
       }
+      const metaljax::StagePoolStats pool1 = metaljax::stage_pool_stats();
       // ...and the staging block is freed when MLX did not take it: the C
       // allocator's in-use bytes over many refused 256-byte transfers (a
       // leaked block each would be >= 256 bytes a transfer; a warm-up first,
@@ -935,6 +943,17 @@ int main(int argc, char** argv) {
             absl::StrCat("limit: only ", wraps_refused, " no-copy wraps were "
                          "refused over ", kRefused, " transfers"));
       checked += 2;
+      // The refused pooled transfer took a block (reused or mapped) and gave
+      // it back: none is left handed out.
+      Check(pool1.out_blocks == pool0.out_blocks &&
+                pool1.out_bytes == pool0.out_bytes &&
+                pool1.hits + pool1.maps > pool0.hits + pool0.maps,
+            absl::StrCat("limit: the refused staging-pool transfer's block: ",
+                         pool1.out_blocks - pool0.out_blocks,
+                         " blocks left handed out (",
+                         pool1.hits + pool1.maps - pool0.hits - pool0.maps,
+                         " taken)"));
+      ++checked;
       for (size_t k = 0; k < at_cap.size(); k++) {
         const std::string name =
             absl::StrCat("limit: a host transfer of ", at_cap[k].name,
@@ -996,11 +1015,12 @@ int main(int argc, char** argv) {
           auto put = Put(client.get(), c.data, c.type, c.dims, memory, &calls,
                          &escaped);
           bool right = put.ok() && calls == 1 && escaped.empty();
-          if (right && c.type == xla::F32 && !c.dims.empty() &&
-              c.dims[0] == 64) {
+          int64_t elems = c.data == nullptr ? 0 : 1;
+          for (int64_t d : c.dims) elems *= d;
+          if (right && c.type == xla::F32 && elems > 0) {
             xla::Literal out(xla::ShapeUtil::MakeShape(xla::F32, c.dims));
             right = Await((*put)->ToLiteral(&out)).ok();
-            for (int64_t i = 0; right && i < 64; i++)
+            for (int64_t i = 0; right && i < elems; i++)
               right = out.data<float>()[i] == 3.0f;
           } else if (right && c.type == xla::F8E4M3FN) {
             xla::Literal out(

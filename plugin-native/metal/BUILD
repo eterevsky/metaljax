@@ -461,6 +461,22 @@ cc_test(
     ],
 )
 
+# The host-transfer staging pool (runtime/stage_pool.h) on its own: the
+# sizes it serves, which kept block a request reuses, both bounds and the
+# eviction order, the trim the governor's reclaim calls (the footprint back
+# at base after it), and eight threads taking and giving back blocks while a
+# ninth trims.  No device and no client.  `local` as above: the runtime it
+# links brings MLX, whose dylib the sandbox would load from its runfiles.
+cc_test(
+    name = "stage_pool_test",
+    size = "small",
+    srcs = ["stage_pool_test.cc"],
+    tags = ["local"],
+    deps = [
+        "//runtime",
+    ],
+)
+
 # Test-only: answers MLX's iogpu.rsrc_limit lookup, so a test meets Metal's
 # live-buffer cap at a tenth of it (the file's header says why: a process
 # past 65,536 live Metal resources leaves kernel memory behind until a

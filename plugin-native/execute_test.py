@@ -14083,6 +14083,9 @@ def _p55_hard_line_reclaim(subprocess, tempfile, pathlib, re):
             return False, "the process did not survive its refusal"
         m = re.search(r"this process holds ([\d.]+) GB \(([\d.]+) GB in live "
                       r"MLX arrays, ([\d.]+) GB in MLX's buffer cache, "
+                      r"(?:[\d.]+ GB kept in the host-transfer staging "
+                      r"pool, [\d.]+ GB in staging blocks of transfers under "
+                      r"way and unused tails of reused ones, )?"
                       r"([\d.]+) GB other\)", out)
         if not m:
             return False, f"no split in the refusal: {out.strip()[-200:]}"

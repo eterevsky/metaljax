@@ -390,6 +390,9 @@ struct Stats {
   // clears after them handed back from MLX's pool.
   int64_t mem_settle_ns = 0;
   int64_t mem_cleared_bytes = 0;
+  // ...and what the governor's reclaims unmapped from the host-transfer
+  // staging pool (stage_pool.h) -- the hard line's and the squeeze's.
+  int64_t mem_pool_unmapped_bytes = 0;
   int64_t pages_released = 0;   // page-cache bytes invalidated after ingest
   int64_t pages_deactivated = 0;  // ...and bytes only deactivated (COW maps)
   int64_t page_sweeps = 0;      // sweeps of this process's own mappings

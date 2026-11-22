@@ -1305,6 +1305,14 @@ def main():
     # line carries it (`gov_samples=`), and so does the ingest cadence's
     # line under METALJAX_MEMDBG.  At a 5 s window: program entries take
     # no sample at all, and a load takes one per 256 MB it admits.
+    #
+    # A churn of same-size puts admits only its first one since the staging
+    # pool (runtime/stage_pool.h): each later put reuses the block the last
+    # one gave back, which is already resident, and the transfer admits only
+    # what is new (metal_client.cc, THE STAGING POOL).  So the per-256 MB
+    # count is checked with the pool off (METALJAX_STAGE_POOL_MB=0, the malloc
+    # staging this case was written against), and with it on the same churn
+    # must take no sample at all.
     streams = {}
     got = run_child(["--entries", "400"], dylib, streams=streams,
                     METALJAX_DEBUG="1", METALJAX_MEM_SAMPLE_US="5000000")
@@ -1318,27 +1326,37 @@ def main():
     check(len(per_call) >= 400 and sum(per_call) <= 1,
           "fast path: 400 program entries inside one window take no sample",
           f"{sum(per_call)} samples over {len(per_call)} executes")
-    streams = {}
-    got = run_child(["--churn-puts", "16", "4096"], dylib, streams=streams,
-                    METALJAX_INGEST_CLEAR_MB="512",
-                    METALJAX_MEM_SAMPLE_US="5000000")
-    if got is None:
-        return 1
-    marks = [(int(m.group(1)), int(m.group(2))) for m in re.finditer(
-        r"ingest clear #(\d+): ingested=\d+MB .* gov_samples=(\d+)\(",
-        streams["stdout"])]
-    got.update(clear_marks=marks)
-    log.append(got)
-    if len(marks) >= 2:
-        moved = (marks[-1][0] - marks[0][0]) * 512
-        took = marks[-1][1] - marks[0][1]
-        want = moved // 256
-        check(want // 2 <= took <= want + 12,
-              "fast path: a load takes one sample per 256 MB it admits",
-              f"{took} samples over {moved} MB (expected ~{want})")
-    else:
-        check(False, "fast path: a load takes one sample per 256 MB it admits",
-              f"{len(marks)} ingest-clear lines carried gov_samples")
+    for pool_mb in ("0", None):
+        streams = {}
+        extra = {} if pool_mb is None else {"METALJAX_STAGE_POOL_MB": pool_mb}
+        got = run_child(["--churn-puts", "16", "4096"], dylib, streams=streams,
+                        METALJAX_INGEST_CLEAR_MB="512",
+                        METALJAX_MEM_SAMPLE_US="5000000", **extra)
+        if got is None:
+            return 1
+        marks = [(int(m.group(1)), int(m.group(2))) for m in re.finditer(
+            r"ingest clear #(\d+): ingested=\d+MB .* gov_samples=(\d+)\(",
+            streams["stdout"])]
+        got.update(clear_marks=marks, stage_pool_mb=pool_mb)
+        log.append(got)
+        name = ("fast path: a load takes one sample per 256 MB it admits "
+                "(staging pool off)" if pool_mb == "0" else
+                "fast path: a same-size churn reuses its staging block and "
+                "admits nothing new: no sample")
+        if len(marks) >= 2:
+            moved = (marks[-1][0] - marks[0][0]) * 512
+            took = marks[-1][1] - marks[0][1]
+            want = moved // 256
+            if pool_mb == "0":
+                check(want // 2 <= took <= want + 12, name,
+                      f"{took} samples over {moved} MB (expected ~{want})")
+            else:
+                check(took <= 1, name,
+                      f"{took} samples over {moved} MB (a sample per 256 MB "
+                      f"would be ~{want})")
+        else:
+            check(False, name,
+                  f"{len(marks)} ingest-clear lines carried gov_samples")
 
     # ---- 9. ...and no line the machine is NOT near is acted on -----------
     #
