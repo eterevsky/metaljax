@@ -42,7 +42,17 @@ against 0.12.0.1) and no longer supports jax 0.11. It is an **alpha**,
 published so the progress of the 0.12 line is visible, and checked with
 only part of the release gate (see *Not checked* below); 0.12.0 gets the
 full gate. The test counts and performance of each alpha, next to every
-earlier release, are in [`PROGRESS.md`](PROGRESS.md).
+earlier release, are in [`PROGRESS.md`](PROGRESS.md). Measured on the
+0.12.0a1 binary (`2efd079f`) before upload: the pinned jax 0.12.0.1 suite
+29,575 passed / 126 failed on its 163 top-level files, against the 0.11.9
+binary's 29,486 / 185 on the same files (plus 7 passed in `third_party/`,
+which earlier runs did not run: 29,582 in all, 99.58 %); `tests/` 5,918
+passed / 140 xfailed / 0 failed; texmo correctness 106/106; texmo speed
+1.1506× the anchor sweep (0.11.9: 1.1392×; against 0.11.9's own sweep
+1.0100×); model rows (alpha / the 0.11.9 plugin run under this alpha's
+Python loader, same session): row 2 decode 56.2 / 56.2 ms/tok, row 4
+decode 16.7 / 16.9 ms/tok, row 11 decode 5.1 / 5.1 ms/tok, row 16 forward
+(batch 1) 37.41 / 41.67 ms, row 18 training step 112.8 / 113.0 ms.
 
 **macOS 26.5 or newer.** The wheel is now tagged `macosx_26_0_arm64`, so
 pip installs it only on macOS 26 and later. Its binaries declare macOS
@@ -151,14 +161,20 @@ series and its notes are in `notes/patches/`):
   update: MLX's arg reductions now apply XLA's NaN rule themselves (the
   first NaN wins), so the plugin's extra pass over the data is gone.
 - **Host → device transfers** of dense or row-contiguous arrays are
-  memcpys: a 4 MB f32 `device_put` 2328 → 137 µs, the gemma-4-12B bf16
-  checkpoint load 41.4 → 18.6 s. The memory governor now reads the
+  memcpys: a 4 MB f32 `device_put` 2328 → 137 µs. Loading the
+  gemma-4-12B bf16 checkpoint (model row 2: reading the files, rearranging
+  some weights on the host, and the transfers) took 28.8 and 18.8 s on
+  this alpha against 43.5 and 41.5 s on the 0.11.9 plugin in the same
+  session (each pair in the same position: run first, then run right
+  after the other build had read the same files). The
+  memory governor now reads the
   machine's page counts live, so a fast load no longer runs hundreds of
   megabytes past its limits (processes sharing one ceiling can still pass
   it by one allowance each, about 0.2 GB for two).
 
-**Known costs in this alpha.** Unless a bullet says "not measured", each
-cost was measured against the build before its change:
+**Known costs in this alpha.** Unless a bullet says "not measured" or
+names another comparison, each cost was measured against the build before
+its change:
 
 - signed integer `//` and `%`: 1.30–1.38× in a chain (MLX's
   `floor_divide` now floors; the plugin restores XLA's truncation); fused
@@ -168,8 +184,36 @@ cost was measured against the build before its change:
   more than on the previous MLX — the first training
   step of texmo (the language-model training suite under *Training and
   recurrent workloads*) 3.1 s against 0.5–0.6 s, three jax test files
-  17–50 s against 5–15 s; equal once warm. A compiled pooling program's
-  first call pays up to +0.2–0.55 s the same way;
+  17–50 s against 5–15 s; equal to the build before the MLX update once
+  warm (against 0.11.9, see the next bullet). A compiled pooling program's
+  first call pays up to +0.2–0.55 s the same way. In this alpha's own two
+  sweeps of texmo, the first configuration's first call took 4.0 s in the
+  first sweep and 0.29 s in the second (the 0.11.9 plugin, run twice
+  afterwards: 0.42 s and 0.18 s);
+- the first calls in a process are slower than on 0.11.9 on the model
+  rows, also on a second run made after a first run of the same programs.
+  Against the 0.11.9 plugin run under this alpha's Python loader in the
+  same session, each row measured twice, once in each order: 1.6–2.1× on
+  model rows 2, 4 and 16 (row 2, gemma-4-12B: the first 8-token
+  generation 11.0 s against 6.2–6.3 s; row 16: the first batch-1
+  forward), and model row 18's (LoRA) first training step 10.6–10.9 s
+  against 5.7–5.8 s; model row 11's two readings disagree (0.9× and
+  3.2×). Later first calls in the same processes are not slower: row
+  16's first batch-32 forward takes 0.72–0.73× as long, and rows 4 and
+  11's next two generation lengths take the same time. On texmo's small
+  models it is not settled: over the first 60 configurations of the speed
+  sweep, the alpha's second sweep reads 1.18× against the second of two
+  back-to-back runs of the 0.11.9 plugin made after it, and 1.01× against
+  the first. Speed after the first call is the same or better (model row
+  16 about 10 % faster), except the texmo configuration in the next
+  bullet. The cause is not established yet;
+- one of the 223 configurations of texmo's speed sweep
+  (`bits.4.oh+bp|rnn.32.gelu-rnn.16.gelu-split.add(dense.16.gelu-rmsnorm, pass)`:
+  two recurrent layers and a residual dense + RMSNorm branch; fp32, batch
+  32, length 256) takes 7 % longer per step than in 0.11.9's release sweep
+  (measured on jax 0.11.2; the 0.11.9 plugin was not run on it under jax
+  0.12), in both sweeps of this alpha (1.02 against 0.95 ms); the sweep
+  as a whole is 1.01× faster than 0.11.9's;
 - max-pool gradients / JVPs with a window dimension past 64: 1.03–1.11×
   (on the new MLX the window copy also replaces NaNs, to keep 0.11.9's
   rule that a NaN never wins the pick); a global 112×112 pool varies
@@ -226,12 +270,18 @@ cost was measured against the build before its change:
   contract suites (`execute_test.py`, `ingest_test.py`), the pinned jax
   0.12.0.1 test suite, texmo's whole-model correctness sweep (106
   configurations) and its 223-configuration performance sweep, and five
-  rows of the model table (2, 4, 11, 16, 18) next to the 0.11.9 plugin in
-  the same session. **Not run** for the alpha: the other model rows, the
-  big-memory model rows that check for a clean out-of-memory error
-  instead of a machine crash, the `jax.export` harness sweep, and the
-  model-sized Metal command-buffer canaries (an 8B-model canary and an
-  overlap battery on model row 11; `tests/` keeps its smaller
+  rows of the model table (2, 4, 11, 16, 18) next to the 0.11.9 plugin
+  run under this alpha's Python loader, in the same session. **Not run**
+  for the alpha: the other model rows, the big-memory model rows that
+  check for a clean out-of-memory error instead of a machine crash, the
+  comparison of the model rows with the CPU backend (speed, and whether
+  the generated tokens agree), texmo's bf16 speed sweep and its
+  106-configuration speed sweep, the buffer tests at Metal's real
+  resource limit, the plugin's C++ tests (they passed, 5 of 5, on the
+  commit before the version change, which builds the same plugin binary),
+  the `jax.export` harness sweep,
+  and the model-sized Metal command-buffer canaries (an 8B-model canary
+  and an overlap battery on model row 11; `tests/` keeps its smaller
   command-buffer checks).
 - The list of expected jax-suite failures this alpha is judged against is
   a draft, built from development runs rather than from a release binary.

@@ -333,6 +333,53 @@ release-gates-0.11.9.md:108-117.
   whitelist's 128 ids. Every R7 id is in the whitelist; the whitelist ids not in R7 are
   sparse_bcoo_bcsr_test.py::BCOOTest::test_bcoo_spdot_general0 and ...general6.
 
+**0.12.0a1 (alpha, 2026-11-22).** `A1` = B/alpha/0.12.0a1, the alpha run's directory (filled by
+the procedure in A/alpha-procedure.md §3; the cell rules are its step 10). The run proper starts at
+A1/steps.log:5 (09:46:56, one hold of the machine lock for every step); :1-4 are two earlier
+launches that ran only the identity check.
+- date: A1/jaxtests/run.json:85 (`"started": "2026-11-22 10:02:57"`).
+- commit: A1/steps.log:6 ("HEAD 82ba37a"). Main moved on to e6def96, a text-only commit (README,
+  CLAUDE.md, four notes, comments in plugin-native/runtime/ops_reduce.cc); the plugin built at
+  e6def96 is the same bytes, per e6def96's commit message ("the plugin rebuilt from this tree is
+  byte-identical (2efd079f)") and J/merge/build-a1-comments.log:29 ("Target
+  //metal:libmetal_pjrt_native.dylib up-to-date:", log written 09:13). The j012-merge
+  worktree's bazel-bin has since been rebuilt (11:18) from uncommitted changes, so it no longer
+  holds those bytes. Main moved from 82ba37a to e6def96 at 11:03:16, after A1_RUN_DONE (`git
+  reflog show main`).
+- binary 0120a1-2efd079f: the frozen bundle ~/.cache/metaljax-bench/frozen-0120a1-2efd079f,
+  MANIFEST:4 (plugin sha256 2efd079f05d31bca34acee701c30970747d337a38a7fce3755b1a3df6726a958),
+  :7 (libmlx_metaljax 0e16acd2...), :8 (mlx.metallib 3fe5b1a1...); A1/plugin.txt:1-2 (the jax
+  suite and texmo steps ran that plugin, gate identity 580dc774d75c97f0...).
+- jax tree: A1/jaxtests/run.json `tests_prefix` "jax-v0.12.0.1/tests"; A1/jax_suite.md:3
+  (versions 0.12.0.1 / 0.12.0.1).
+- suite files 164: `tail -n +2 A1/jaxtests/summary.csv | wc -l` = 164 (A1/jax_suite.md:3 "164
+  test files"); one of them is third_party/scipy/line_search_test.py (summary.csv:154, 7 passed,
+  0 failed). Every row has complete=1, so no ⁱ.
+- suite passed / failed / skipped / errors 29,582 / 126 / 7,097 / 35: sums of the `passed`,
+  `failed`, `skipped` and `errors` columns of A1/jaxtests/summary.csv (`python3 -c "import
+  csv; r=list(csv.DictReader(open('A1/jaxtests/summary.csv'))); print([sum(int(x[c]) for x in r) for c in
+  ('passed','failed','skipped','errors')])"`); A1/jax_suite.md:6 prints the same totals.
+- tests/ 5,918 / 140 / 0: A1/tests-summary.txt:1 ("tests/ cell: 5,918 / 140 / 0 [skipped 0,
+  testcases 6058]", from A/tools/pytest_xml_summary.py on A1/pytest.xml); A1/pytest.log:110
+  ("5918 passed, 140 xfailed, 6 warnings in 532.66s"); A1/tests-rc.txt ("pytest rc=0"). Against
+  R7's xml: 6 xfails added (all in tests/test_pooling.py), 0 removed (tests-summary.txt:7-14).
+- contract pass / pass: A1/contract.txt:1 ("execute rc=0 | all cases match the CPU backend"), :2
+  ("ingest rc=0 | 0 failed"); A1/execute_test.log:901, A1/ingest_test.log:60.
+- texmo correctness 106/106: A1/texmo_check.log:113 ("SUMMARY: 106 ok (20 via sensitivity
+  scaling), 0 decline, 0 FAIL, 0 error, of 106").
+- P1 1.1506: A1/texmo_compare.log:4 ("metal ms/step : 1.1506x"), :1 ("223 matched configs");
+  sweep header A1/texmo_topconfs.log:2 ("configs=223 steps=256"), :227 ("SUMMARY: 223 ok, 0
+  error"). The sweep file is R/notes/data/texmo-topconfs-0.12.0a1.jsonl.
+- P2 56.2 ᵖ: A1/panel.jsonl:1 (`gemma4-12b-bf16`, metaljax, ok, `decode_ms_tok` 56.2,
+  `out_tokens` 128), the first and only alpha-arm record of that row.
+- P3 112.8 ᵖ: A1/panel.jsonl:5 (`lora-gemma4-e2b`, metaljax, ok, `step_ms` 112.79587...), the
+  first and only alpha-arm record of that row.
+- known failures 126 ids + 35 ERROR, new 0, now passing 2: A1/jax_suite.md:6 (126 failed / 35
+  errors), :9 ("NEW failures: 0 · NEW errors: 0 · ... fixed (remove from whitelist): 2 · still
+  failing: 161"), :13-14 (the two sparse spdot_general ids); `wc -l` of A1/jaxtests/failures.txt
+  = 126 and errors.txt = 35. Judged against the DRAFT whitelist and baseline
+  (R/notes/data/pinned-0.12.0.1-failures.txt and -counts.csv, A1/jax_suite.md:7-8).
+
 ## Measured on jax 0.12 but not in the table (different protocol)
 
 - **Row 2, 8-token decode.** J/ingest/fix1/model/*.jsonl, fix2/model/*.jsonl and fix3/model/*.jsonl:

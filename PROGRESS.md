@@ -62,7 +62,7 @@ binary before its upload.
 | 2026-11-11 | campaign main (tests/, contract, texmo on 11-09) | fdc702f · merge12-0a7110e4 | jax-v0.12.0.1 | 163 | 29,571 | 129 | 7,098 | 35 | 4,271 / 109 / 0 | pass / pass | 106/106 | n/r | n/r | n/r | 129 ids (notes/gap-vs-jax-0.12.0.1-2026-11-11.md) |
 | 2026-11-21 | main before the MLX update | 2213e9a · merge16-0d61e669 | jax-v0.12.0.1 | n/r | n/r | n/r | n/r | n/r | 4,684 / 113 / 0 | pass / pass | 106/106 | n/r | n/r | n/r | no whole-suite run on this binary: 40 per-file runs (merges 14-16) cover 32 distinct files; 131 files last ran on merge12. Draft whitelist: 128 ids + 35 ERROR entries = the 11-11 set minus 1 id that passed in those reruns (notes/data/pinned-0.12.0.1-failures.txt, committed in 2b9cc57) |
 | 2026-11-21 | MLX-update arm R7 (the validated arm of 4e01ed2) | 2213e9a + staged MLX v0.32.4 fork · R7-1cf85765 | jax-v0.12.0.1 | 163 | 29,575 | 126 | 7,097 | 35 | 5,900 / 134 / 0 | pass (3 runs) / pass | 106/106 | n/r | n/r | n/r | 126 = draft whitelist minus the 2 sparse spdot ids |
-| | **0.12.0a1** | | jax-v0.12.0.1 | | | | | | | | | | | | |
+| 2026-11-22 | **0.12.0a1** | 82ba37a · 0120a1-2efd079f | jax-v0.12.0.1 | 164 | 29,582 | 126 | 7,097 | 35 | 5,918 / 140 / 0 | pass / pass | 106/106 | 1.1506 | 56.2 ᵖ | 112.8 ᵖ | 126 ids + 35 ERROR (jax_suite.md); new vs whitelist 0, now passing 2. Found by this run: the first calls in a process take 1.6–2.1× as long as on the 0.11.9 plugin on model rows 2, 4, 16 and 18 (README, *Known costs*) |
 
 **Legend.** Paths under `~/.cache/metaljax-bench/logs/` are the maintainer machine's run logs, not
 part of the repository.
