@@ -50,6 +50,20 @@ rules a release gate depends on:
     verify-wheel's dist-info checks; the texmo sweep under the gate
     directory (never over a tracked file); freeze through a bazel _solib
     symlink.
+  * (release prep 0.12.0) the one-hold overnight run: final_run.sh's
+    METALJAX_GATE_LOCK switch under an outer hold; run_gates.sh exporting
+    GATE_DATE / RELEASE_GATE_DIR (a run across midnight); summary.py not
+    reading gatelib's own exports as an environment difference; the
+    big-memory rows' driver (scripts/model_bench/stage_c3.sh: every row's
+    0.11.9 envelope, order and interpreter, inside one outer hold; a cell
+    without a number fails it; its refusals) and the one-hold driver
+    (scripts/release/rc_gate_run.sh: one hold, refusals, the tree moving,
+    a TERM while waiting, an abort that waits for the phase's process
+    group, an orphaned grandchild; and the real stage_c3.sh + mem_guard.sh
+    under it never freeing a loaded model) -- with stub interpreters /
+    phases, a TEST lock directory and a stub vm_stat, sysctl, sleep, pmset,
+    caffeinate, top and bazel on PATH; nothing here loads a model or
+    touches /tmp/metaljax-bench.lock.
 The jax cases run the runner and the diff from a COPY of this tree's
 scripts (a "gate root", a git repository since fix round 5), whose
 notes/data/pinned-<pin>-*.{txt,csv} each case installs AND COMMITS -- the
@@ -66,8 +80,10 @@ import importlib.util
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -1836,6 +1852,13 @@ def test_r5_12_texmo_sweep_under_the_gate_dir_never_a_reference(tmp_path, groot)
     report (stubbed drivers, no GPU work)."""
     root = _copy_root(groot, tmp_path / "tx")
     _venv_link(root)
+    # METALJAX_GATE_LOCK=0 below: a TEST lock held by "the caller" (gate_lock
+    # refuses a 0 with no lock since round 4 of the release prep)
+    gl = root / "scripts" / "release" / "gatelib.sh"
+    _with_test_lock(gl, gl, tmp_path / "lock")
+    (tmp_path / "lock").mkdir()
+    # (the owner's pid must be a caller of the step: this test's own pid)
+    (tmp_path / "lock" / "owner").write_text(f"{os.getpid()} the-test\n")
     (root / "plugin-native").mkdir()
     (root / "plugin-native" / "texmo_gate.py").write_text(TEXMO_STUB_DRIVER)
     (root / "scripts" / "bench_texmo_pjrt.py").write_text(TEXMO_STUB_BENCH)
@@ -1949,3 +1972,1695 @@ def test_final_failed_rebuild_leaves_no_older_wheel(tmp_path):
                            timeout=600)
         assert r.returncode != 0, (args, r.stdout + r.stderr)
         assert sorted(p.name for p in out.iterdir()) == [], (args, r.stderr)
+
+
+# ===========================================================================
+# release prep 0.12.0 -- the one-hold overnight run.  Every driver runs from
+# a COPY of its scripts whose machine-lock path is replaced by a test
+# directory (each test asserts the replacement happened), with HOME pointing
+# into the test's tmp directory (the interpreters ~/.cache/metaljax-bench/...
+# are stubs there) and stub system tools first on PATH.
+# ===========================================================================
+
+REAL_LOCK = "/tmp/metaljax-bench.lock"
+ENV_STRIP = ("GUARD_", "BENCH_", "MJ_INGEST_", "KMP_", "MAXTEXT_", "KERAS_",
+             "RELEASE_GATE_DIR", "GATE_DATE", "MJ_DEBUG", "MX_SETTLE_MAX",
+             "C3_", "FAKE_")
+
+
+def _exe(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    path.chmod(0o755)
+    return path
+
+
+def _with_test_lock(src, dest, lock):
+    """Copy a script, its machine lock replaced by `lock` (exactly once)."""
+    text = src.read_text()
+    line = f"LOCK={REAL_LOCK}\n"
+    if src.name == "c3_lock.sh":
+        line = f"C3_LOCK={REAL_LOCK}\n"
+    assert text.count(line) == 1, f"{src}: no single {line!r}"
+    new = text.replace(line, line.replace(REAL_LOCK, str(lock)))
+    assert REAL_LOCK not in new, f"{src}: another use of the real lock"
+    _exe(dest, new)
+
+
+def _env(tmp, **extra):
+    env = {k: v for k, v in _clean_env().items()
+           if not k.startswith(ENV_STRIP)}
+    env.update(HOME=str(tmp / "home"),
+               PATH=f"{tmp / 'bin'}:/usr/bin:/bin:/usr/sbin:/sbin",
+               PYTHONDONTWRITEBYTECODE="1")
+    env.update(extra)
+    return env
+
+
+# stub system tools: a quiet machine that never makes a test wait
+STUB_VM_STAT = r'''#!/bin/bash
+echo "Mach Virtual Memory Statistics: (page size of 16384 bytes)"
+echo "Pages free:                               100000."
+echo "Pages wired down:                         100000."
+echo "Anonymous pages:                          100000."
+echo "Pages occupied by compressor:                  0."
+echo "File-backed pages:                        100000."
+'''
+STUB_SYSCTL = r'''#!/bin/bash
+if [ "$*" = "-n vm.swapusage" ]; then
+  echo "total = 0.00M  used = 0.00M  free = 0.00M  (encrypted)"
+else exec /usr/sbin/sysctl "$@"; fi
+'''
+# sleep: a sleep of 10 s or more (the settle / between-row / between-phase
+# sleeps, part of a row's envelope) is recorded and returns at once (with
+# FAKE_SLEEP_REAL set it is recorded and real); a shorter one (a 2 s wait
+# for children, mem_guard.sh's sample period) is real
+STUB_SLEEP = r'''#!/bin/bash
+if [ "${1%%.*}" -ge 10 ] 2>/dev/null; then
+  [ -n "${FAKE_SLEEP_LOG:-}" ] && echo "$1" >> "$FAKE_SLEEP_LOG"
+  [ -n "${FAKE_SLEEP_REAL:-}" ] && exec /bin/sleep "$@"
+  exit 0
+fi
+exec /bin/sleep "$@"
+'''
+
+
+def _stub_tools(tmp):
+    b = tmp / "bin"
+    _exe(b / "vm_stat", STUB_VM_STAT)
+    _exe(b / "sysctl", STUB_SYSCTL)
+    _exe(b / "sleep", STUB_SLEEP)
+    return b
+
+
+# a stub interpreter: records how it was called and under which lock owner,
+# writes a plausible record (run_bench.py's jsonl, adapter_maxtext.py's
+# RESULT line, row15_forensics.py's RESULT: probes), exits with FAKE_RC's
+# status for its bench id.  FAKE_NOTOK: bench ids whose record says
+# ok=false / has no RESULT line (exit 0, as run_bench.py on
+# RESOURCE_EXHAUSTED); FAKE_OTHER_IDENT: bench ids whose record carries
+# another identity; FAKE_MODEL_SECS: stay loaded that long, and take 2 s to
+# tear down on TERM (logging the lock owner at each end)
+FAKE_PY = r'''#!/bin/bash
+owner() { cat "$FAKE_LOCK/owner" 2>/dev/null || echo NONE; }
+{ printf '%s' "$0"; printf ' %q' "$@"
+  printf ' | lock=%s | identity=%s\n' "$(owner)" "${METALJAX_GATE_IDENTITY:-NONE}"; } >> "$FAKE_LOG"
+spec=${2:-}; [ "$(basename "${1:-}")" = row15_forensics.py ] && spec=${3:-}
+out=""; prev=""
+for a in "$@"; do [ "$prev" = --out ] && out=$a; prev=$a; done
+/bin/sleep 0.05
+if [ -n "${FAKE_MODEL_SECS:-}" ]; then
+  trap 'trap "" TERM; echo "model TERM $spec | lock=$(owner)" >> "$FAKE_LOG"; /bin/sleep 2
+        echo "model exit $spec (TERM) | lock=$(owner)" >> "$FAKE_LOG"; exit 143' TERM
+  /bin/sleep "$FAKE_MODEL_SECS" & wait $!
+  echo "model exit $spec (done) | lock=$(owner)" >> "$FAKE_LOG"
+fi
+rc=0
+for kv in ${FAKE_RC:-}; do [ "${kv%%=*}" = "$spec" ] && rc=${kv#*=}; done
+ok=true; ident=${METALJAX_GATE_IDENTITY:-}
+case " ${FAKE_NOTOK:-} " in *" $spec "*) ok=false;; esac
+case " ${FAKE_OTHER_IDENT:-} " in *" $spec "*) ident=$(printf 'd%.0s' {1..64});; esac
+if [ -n "$out" ]; then
+  echo "{\"id\": \"$spec\", \"ok\": $ok, \"decode_ms_tok\": 1.0, \"gate_identity\": \"$ident\"}" >> "$out"
+elif [ "$(basename "${1:-}")" = row15_forensics.py ]; then
+  for pr in run draws decode; do
+    [ "$ok" = true ] || [ "$pr" != decode ] || continue
+    echo "RESULT:{\"probe\": \"$pr\", \"gate_identity\": \"$ident\"}"
+  done
+elif [ "$ok" = true ]; then
+  echo "RESULT {\"decode_ms_tok\": 1.0, \"gate_identity\": \"$ident\"}"
+fi
+exit $rc
+'''
+
+
+def _fake_venvs(home, *rel):
+    b = home / ".cache" / "metaljax-bench"
+    for r in rel:
+        _exe(b / r, FAKE_PY)
+    return b
+
+
+def _start(cmd, env, cwd=None):
+    """A driver in its own session, so a test can stop every process it
+    started (a killed waiter must not keep polling a test lock)."""
+    return subprocess.Popen(cmd, env=env, cwd=cwd, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True,
+                            start_new_session=True)
+
+
+def _stop(p):
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):   # (a group of zombies)
+        pass
+    return p.communicate()[0]
+
+
+def _cells(log):
+    return log.read_text().splitlines() if log.exists() else []
+
+
+def test_relprep_a_final_run_runs_inside_a_callers_hold(tmp_path):
+    """final_run.sh with METALJAX_GATE_LOCK=0 runs every cell inside the
+    caller's hold and leaves its lock alone; without the switch it waits
+    for that lock (before the fix it always waited: the one-hold overnight
+    run deadlocked in the model step)."""
+    root = tmp_path / "root"
+    lock = tmp_path / "lock"
+    fr = root / "scripts" / "model_bench" / "final_run.sh"
+    _with_test_lock(ROOT / "scripts" / "model_bench" / "final_run.sh", fr, lock)
+    home = tmp_path / "home"
+    b = _fake_venvs(home, "venvs/gemma/bin/python", "venvs/bench/bin/python",
+                    "maxtext/venv012/bin/python")
+    (b / "logs").mkdir(parents=True)
+    _stub_tools(tmp_path)
+    lock.mkdir()
+    # the holder is a caller of final_run.sh: this test's own pid
+    holder = f"{os.getpid()} the-outer-holder"
+    (lock / "owner").write_text(holder + "\n")
+    log = tmp_path / "cells.log"
+    env = _env(tmp_path, FAKE_LOG=str(log), FAKE_LOCK=str(lock))
+
+    r = subprocess.run(["bash", str(fr)], capture_output=True, text=True,
+                       env={**env, "METALJAX_GATE_LOCK": "0"}, timeout=60)
+    assert r.returncode == 0 and "FINAL_RUN_DONE" in r.stdout, r.stdout + r.stderr
+    cells = _cells(log)
+    assert len(cells) == 25, cells
+    assert all(c.endswith(f"lock={holder} | identity=NONE")
+               for c in cells), cells
+    assert (lock / "owner").read_text() == holder + "\n"
+
+    log.unlink()
+    p = _start(["bash", str(fr)], env)       # no switch: it must wait
+    time.sleep(4)
+    assert p.poll() is None, _stop(p)
+    _stop(p)
+    assert _cells(log) == [], "a cell ran without the lock"
+    assert (lock / "owner").read_text() == holder + "\n"
+
+
+def test_relprep_a_lock_switch_takes_0_or_1_only(tmp_path):
+    """final_run.sh and gatelib.sh's gate_lock take METALJAX_GATE_LOCK=0 or 1
+    only, and 0 only while a lock with an owner file exists whose owner pid
+    is a caller (as c3_lock.sh's c3_switch_check): a 0 typed outside a
+    lock-holding script, beside another job's lock, or a typo, is refused
+    (exit 2) before anything runs (before round 4 both read anything but 1
+    as "the caller holds it" and ran with no lock; before round 5 any
+    owner was taken for the caller)."""
+    root = tmp_path / "root"
+    lock = tmp_path / "lock"
+    fr = root / "scripts" / "model_bench" / "final_run.sh"
+    _with_test_lock(ROOT / "scripts" / "model_bench" / "final_run.sh", fr, lock)
+    gl = root / "scripts" / "release" / "gatelib.sh"
+    _with_test_lock(ROOT / "scripts" / "release" / "gatelib.sh", gl, lock)
+    _venv_link(root)
+    home = tmp_path / "home"
+    b = _fake_venvs(home, "venvs/gemma/bin/python", "venvs/bench/bin/python",
+                    "maxtext/venv012/bin/python")
+    (b / "logs").mkdir(parents=True)
+    _stub_tools(tmp_path)
+    log = tmp_path / "cells.log"
+    env = _env(tmp_path, FAKE_LOG=str(log), FAKE_LOCK=str(lock),
+               RELEASE_GATE_DIR=str(tmp_path / "gate"))
+
+    def final_run(value):
+        return subprocess.run(["bash", str(fr)], capture_output=True, text=True,
+                              env={**env, "METALJAX_GATE_LOCK": value},
+                              timeout=60)
+
+    def gate_lock(value):
+        return subprocess.run(
+            ["bash", "-c", '. "$1"; gate_lock; echo "AFTER rc=$?"', "_", str(gl)],
+            capture_output=True, text=True,
+            env={**env, "METALJAX_GATE_LOCK": value}, timeout=60)
+
+    for value, why in (("0", "nobody holds"), ("yes", "METALJAX_GATE_LOCK=yes"),
+                       ("2", "METALJAX_GATE_LOCK=2")):
+        r = final_run(value)
+        assert r.returncode == 2 and why in r.stderr, (value, r.stdout + r.stderr)
+        assert "FINAL_RUN_DONE" not in r.stdout and _cells(log) == [], r.stdout
+        r = gate_lock(value)
+        assert r.returncode == 2 and why in r.stdout, (value, r.stdout + r.stderr)
+        assert "AFTER" not in r.stdout, r.stdout
+    assert not lock.exists()
+    # 0 with a lock whose owner is a caller (this test's pid): accepted, the
+    # lock left alone
+    lock.mkdir()
+    holder = f"{os.getpid()} the-outer-holder"
+    (lock / "owner").write_text(holder + "\n")
+    r = gate_lock("0")
+    assert r.returncode == 0 and "AFTER rc=0" in r.stdout and \
+        f"held by the caller ({holder})" in r.stdout, r.stdout
+    r = final_run("0")
+    assert r.returncode == 0 and "FINAL_RUN_DONE" in r.stdout, r.stdout + r.stderr
+    assert len(_cells(log)) == 25 and (lock / "owner").read_text() == holder + "\n"
+    log.unlink()
+    # ... but not another job's lock (fix round 5, c3_switch_check's rule): a
+    # live process that is no caller (a sibling), pid 1, a dead pid, a
+    # non-numeric or blank-led owner -- refused, nothing runs, lock left alone
+    other = subprocess.Popen(["/bin/sleep", "60"])
+    try:
+        for owner in (f"{other.pid} another-job", "1 launchd", "999999 gone",
+                      "x-job", f" {os.getpid()} blank-led"):
+            (lock / "owner").write_text(owner + "\n")
+            r = final_run("0")
+            assert r.returncode == 2 and "not by a caller" in r.stderr, \
+                (owner, r.stdout + r.stderr)
+            r = gate_lock("0")
+            assert r.returncode == 2 and "not by a caller" in r.stdout and \
+                "AFTER" not in r.stdout, (owner, r.stdout)
+            assert _cells(log) == [] and \
+                (lock / "owner").read_text() == owner + "\n"
+    finally:
+        other.kill()
+        other.wait()
+    # ... but an empty owner file is not an owner
+    (lock / "owner").write_text("")
+    r = final_run("0")
+    assert r.returncode == 2 and "nobody holds" in r.stderr, r.stderr
+    r = gate_lock("0")
+    assert r.returncode == 2 and "AFTER" not in r.stdout, r.stdout
+    assert _cells(log) == []
+
+
+STUB_IDENTITY = r'''import json, os, sys
+a = sys.argv[1:]
+if os.environ.get("FAKE_LOG"):
+    with open(os.environ["FAKE_LOG"], "a") as f:
+        f.write("identity " + " ".join(a) + "\n")
+if a[0] == "check":
+    if "--json" in a:
+        open(a[a.index("--json") + 1], "w").write("{}")
+    print("\t".join([a[1], os.environ.get("FAKE_SHA", "1" * 64),
+                     os.environ.get("FAKE_IDENT", "e" * 64),
+                     "/b/mlx/lib/libmlx_metaljax.dylib", "2" * 64, "3" * 64,
+                     "4" * 64, "/src/jax_plugins/metal/__init__.py",
+                     json.dumps({}), "5" * 64, json.dumps({})]))
+    sys.exit(int(os.environ.get("FAKE_IDENT_RC", "0")))
+'''
+# date: the first `date +%F` of the run answers one day, every later one the
+# next (a gate started before midnight)
+STUB_DATE = r'''#!/bin/bash
+if [ "$*" = "+%F" ]; then
+  n=$(cat "$FAKE_DATE_N" 2>/dev/null || echo 0); echo $((n + 1)) > "$FAKE_DATE_N"
+  if [ "$n" -eq 0 ]; then echo 2026-11-22; else echo 2026-11-23; fi
+else exec /bin/date "$@"; fi
+'''
+STUB_ENV_STEP = r'''#!/usr/bin/env bash
+echo "@STEP@ GATE_DATE=${GATE_DATE-UNSET} RELEASE_GATE_DIR=${RELEASE_GATE_DIR-UNSET}" >> "$FAKE_LOG"
+HERE=$(dirname "$0"); . "$HERE/gatelib.sh"
+gate_init
+echo '{"status": "PASS", "headline": "stub", "markdown": "### stub"}' > "$GATE_DIR/@STEM@.json"
+'''
+STUB_SUMMARY = r'''import sys
+a = sys.argv
+open(a[a.index("--verdict-out") + 1], "w").write("PASS\n")
+'''
+
+
+def test_relprep_b_run_gates_steps_share_the_parents_gate_dir(tmp_path):
+    """Every step of run_gates.sh sees the parent's GATE_DATE and gate
+    directory, also when `date` moves past midnight during the run (before
+    the fix each step recomputed the date: the later steps wrote into the
+    next day's directory and read ERROR here)."""
+    root = tmp_path / "root"
+    rel = root / "scripts" / "release"
+    for f in ("run_gates.sh", "gatelib.sh"):
+        _exe(rel / f, (ROOT / "scripts" / "release" / f).read_text())
+    (rel / "plugin_identity.py").write_text(STUB_IDENTITY)
+    (rel / "summary.py").write_text(STUB_SUMMARY)
+    for step, stem in (("jax_suite", "jax_suite"), ("texmo_gate", "texmo_gate"),
+                       ("model_gate", "model_gate")):
+        _exe(rel / f"{step}.sh", STUB_ENV_STEP.replace("@STEP@", step)
+             .replace("@STEM@", stem))
+    _venv_link(root)
+    plugin = tmp_path / "frozen-x" / "libmetal_pjrt_native.dylib"
+    plugin.parent.mkdir()
+    plugin.write_text("plugin")
+    _exe(tmp_path / "bin" / "date", STUB_DATE)
+    log = tmp_path / "steps.log"
+    env = _env(tmp_path, FAKE_LOG=str(log),
+               FAKE_DATE_N=str(tmp_path / "date.n"),
+               METALJAX_PLUGIN_PATH=str(plugin), METALJAX_GATE_LOCK="0")
+    r = subprocess.run(["bash", str(rel / "run_gates.sh")], capture_output=True,
+                       text=True, env=env, timeout=300)
+    gd = tmp_path / "home" / ".cache/metaljax-bench/logs/release-gate/2026-11-22"
+    seen = [l for l in log.read_text().splitlines()
+            if not l.startswith("identity ")]
+    assert seen == [f"{s} GATE_DATE=2026-11-22 RELEASE_GATE_DIR={gd}"
+                    for s in ("jax_suite", "texmo_gate", "model_gate")], \
+        r.stdout + r.stderr + "\n".join(seen)
+    steps = [l.split("\t")[:2] for l in
+             (gd / "steps.tsv").read_text().splitlines()]
+    assert steps == [["jax", "PASS"], ["texmo", "PASS"], ["models", "PASS"]], \
+        r.stdout
+    assert r.returncode == 0 and "overall=PASS" in r.stdout, r.stdout
+
+
+def test_relprep_c_summary_ignores_gatelibs_own_exports(tmp_path, groot):
+    """summary.py: no "(differs between steps)" when the only difference
+    between the steps' environments is the three variables gatelib.sh
+    exports after the first step's check; a real difference still shows."""
+    _GROOT[:] = [groot]
+    gd = _gate_dir(tmp_path, "a" * 64)
+
+    def rewrite(extra_on_last=None):
+        rows = []
+        for i, line in enumerate((gd / "plugin.txt").read_text().splitlines()):
+            f = line.split("\t")
+            env = {"METALJAX_PLUGIN_PATH": "/b/frozen-x/p.dylib"}
+            if i:                          # exported by the first step
+                env.update(METALJAX_PLUGIN_SHA256="1" * 64,
+                           METALJAX_GATE_IDENTITY="a" * 64)
+            if extra_on_last and i == 3:
+                env.update(extra_on_last)
+            f[10] = json.dumps(env)
+            rows.append("\t".join(f))
+        (gd / "plugin.txt").write_text("\n".join(rows) + "\n")
+        md = gd / "summary-test.md"
+        r = subprocess.run([sys.executable, str(_paths(_GROOT[0])[2]),
+                            "--gate-dir", str(gd), "--out", str(md)],
+                           capture_output=True, text=True, env=_clean_env())
+        return r, md.read_text()
+
+    r, text = rewrite()
+    assert "Environment at each step start" in text, text
+    assert "differs between steps" not in text, text
+    r, text = rewrite({"METALJAX_GATE_LOCK": "0"})
+    assert "differs between steps" in text, text
+
+
+# ---- the big-memory rows (scripts/model_bench/stage_c3.sh) ----------------
+
+C3_SCRIPTS = ("stage_c3.sh", "c3_lock.sh", "c3_row.sh", "c3_row12_mixtral.sh",
+              "c3_maxtext_cell.sh", "c3_bench_cell.sh", "c3_redraw_cell.sh")
+# test stub of mem_guard.sh: records the budget, the row's environment and
+# the command, then runs the command
+STUB_MEM_GUARD = r'''#!/usr/bin/env bash
+BUDGET=$1; LOG=$2; shift 2
+mkdir -p "$(dirname "$LOG")"
+echo "# guard budget_gb=$BUDGET sys_gb=${GUARD_SYS_GB:-100} rss_gb=${GUARD_RSS_GB:-110} cmd=$*" > "$LOG"
+"$FAKE_JSON_PY" - "$BUDGET" "$LOG" "$@" >> "$FAKE_GUARD_LOG" <<'PY'
+import json, os, sys
+keep = ("GUARD_", "BENCH_", "MJ_INGEST_", "METALJAX_", "MAXTEXT_", "JAX_",
+        "KERAS_", "KMP_", "MX_SETTLE_MAX", "MJ_DEBUG")
+print(json.dumps({"budget": sys.argv[1], "log": sys.argv[2],
+                  "cmd": sys.argv[3:],
+                  "env": {k: v for k, v in os.environ.items()
+                          if k.startswith(keep)}}))
+PY
+"$@"
+rc=$?
+echo "# child exit=$rc killed=0" >> "$LOG"
+exit $rc
+'''
+C3_IDENT = "e" * 64
+# Every cell of the default rows, in order, with its 0.11.9 envelope: the
+# mem_guard budget, the variables the measured process got, the interpreter
+# and its arguments.  Sources (B = ~/.cache/metaljax-bench/logs):
+# B/gate-0.11.9/models/stageC3.sh:54-55 (15t), :61-65 (15d), :74-79 (9, 8,
+# 17a, 17b), :111/:113 (10m), :119 (21), :123 (c4 row 7); gate_model.sh:49-57
+# (the per-route variables of 15t, 9, 8, 17a, 17b); row12_gate.sh:17-18 and
+# :47-55 (12); B/head-final/mx.sh:50-54, bn.sh:48-52, run.sh:49-52; the
+# flight-log headers of the 0.11.9 cells (B/gate-0.11.9/models/*-0927-*,
+# B/head-final/*g0119*) confirm every budget / sys / rss guard.
+BENCH_PY = "venvs/bench/bin/python"
+MAXT_PY = "maxtext/venv012/bin/python"
+C3_EXPECT = [
+    ("row15t", "92", MAXT_PY, ["scripts/model_bench/adapter_maxtext.py",
+                               "qwix-int8-qwen3-8b", "--decode-tokens", "8"],
+     dict(GUARD_SYS_GB="110", GUARD_RSS_GB="105", JAX_PLATFORMS="metal",
+          KERAS_BACKEND="jax", KMP_DUPLICATE_LIB_OK="TRUE",
+          METALJAX_DEBUG="1")),
+    ("row15d", "92", MAXT_PY, ["scripts/model_bench/row15_forensics.py",
+                               "--bench", "qwix-int8-qwen3-8b",
+                               "--prefill-reps", "10", "--decode", "3"],
+     dict(GUARD_RSS_GB="105", JAX_PLATFORMS="metal,cpu",
+          KMP_DUPLICATE_LIB_OK="TRUE", METALJAX_SYNC="1")),
+    ("row9", "80", BENCH_PY, ["scripts/model_bench/run_bench.py",
+                              "r1-distill-32b", "metaljax", "--out"],
+     dict(GUARD_RSS_GB="95", BENCH_STREAM_THROTTLE_GBPS="0.30",
+          MJ_INGEST_THROTTLE_GBPS="0.30", KERAS_BACKEND="jax",
+          KMP_DUPLICATE_LIB_OK="TRUE", METALJAX_DEBUG="1")),
+    ("row8", "105", BENCH_PY, ["scripts/model_bench/run_bench.py",
+                               "qwen36-35b-a3b", "metaljax", "--out"],
+     dict(GUARD_SYS_GB="110", GUARD_RSS_GB="112", KERAS_BACKEND="jax",
+          KMP_DUPLICATE_LIB_OK="TRUE", METALJAX_DEBUG="1")),
+    ("row17a", "45", BENCH_PY, ["scripts/model_bench/run_bench.py",
+                                "sd35-large", "metaljax", "--out"],
+     dict(BENCH_IMAGE_SIZE="512", KERAS_BACKEND="jax",
+          KMP_DUPLICATE_LIB_OK="TRUE", METALJAX_DEBUG="1")),
+    ("row17b", "70", BENCH_PY, ["scripts/model_bench/run_bench.py",
+                                "sd35-large", "metaljax", "--out"],
+     dict(BENCH_IMAGE_SIZE="1024", METALJAX_COMPILE_BYTES_MB="16384",
+          KERAS_BACKEND="jax", KMP_DUPLICATE_LIB_OK="TRUE",
+          METALJAX_DEBUG="1")),
+    ("row12", "114", BENCH_PY, ["scripts/model_bench/run_bench.py",
+                                "mixtral-8x7b", "metaljax", "--out"],
+     dict(GUARD_SYS_GB="116", GUARD_RSS_GB="118",
+          METALJAX_MEM_SYS_MB="112640", METALJAX_MEM_BUDGET_MB="112640",
+          JAX_PLATFORMS="metal", KERAS_BACKEND="jax",
+          KMP_DUPLICATE_LIB_OK="TRUE", METALJAX_DEBUG="1", METALJAX_MEMDBG="1",
+          BENCH_STREAM_THROTTLE_GBPS="0.30", MJ_INGEST_THROTTLE_GBPS="0.30",
+          BENCH_STREAM_MARK="10")),
+    ("row10m", "105", MAXT_PY, ["scripts/model_bench/adapter_maxtext.py",
+                                "deepseek-v2-lite", "--decode-tokens", "128",
+                                "--prompt", "@PROMPT@"],
+     dict(GUARD_SYS_GB="110", GUARD_RSS_GB="112", METALJAX_MEM_SYS_MB="107520",
+          MAXTEXT_PREFILL_LEN="64", JAX_PLATFORMS="metal", KERAS_BACKEND="jax",
+          KMP_DUPLICATE_LIB_OK="TRUE", METALJAX_DEBUG="1", MX_SETTLE_MAX="22")),
+    ("row10m-p", "105", MAXT_PY, ["scripts/model_bench/adapter_maxtext.py",
+                                  "deepseek-v2-lite", "--decode-tokens", "128",
+                                  "--prompt", "@PROMPT@"],
+     dict(GUARD_SYS_GB="110", GUARD_RSS_GB="112", METALJAX_MEM_SYS_MB="107520",
+          MAXTEXT_PREFILL_LEN="64", MAXTEXT_RNG_PRESPLIT="1",
+          JAX_PLATFORMS="metal", KERAS_BACKEND="jax",
+          KMP_DUPLICATE_LIB_OK="TRUE", METALJAX_DEBUG="1", MX_SETTLE_MAX="22")),
+    ("row21", "85", BENCH_PY, ["scripts/model_bench/run_bench.py",
+                               "qwen38-27b-bf16", "metaljax",
+                               "--decode-tokens", "128", "--out"],
+     dict(KERAS_BACKEND="jax", KMP_DUPLICATE_LIB_OK="TRUE",
+          METALJAX_DEBUG="1", MX_SETTLE_MAX="22")),
+    ("c4-r7a", "45", BENCH_PY, ["scripts/model_bench/run_bench.py",
+                                "gpt-oss-20b", "metaljax", "--decode-tokens",
+                                "128", "--out"],
+     dict(KERAS_BACKEND="jax", KMP_DUPLICATE_LIB_OK="TRUE",
+          METALJAX_DEBUG="1", MX_SETTLE_MAX="22")),
+    ("c4-r7b", "45", BENCH_PY, ["scripts/model_bench/run_bench.py",
+                                "gpt-oss-20b", "metaljax", "--decode-tokens",
+                                "128", "--out"],
+     dict(KERAS_BACKEND="jax", KMP_DUPLICATE_LIB_OK="TRUE",
+          METALJAX_DEBUG="1", MX_SETTLE_MAX="22")),
+]
+# the sleeps of the default rows on a settled machine (no settle polls):
+# the cell scripts' post-precheck sleeps (c3_row 20, row 12 20, the maxtext
+# and bench cells 10, the re-draw cell 20) and stage_c3's between rows
+# (stageC3.sh:49 60, :71 30, :86 60, :112 30 / :114 20, :120 20, :122 60 /
+# :123 15)
+C3_SLEEPS = ["20", "60", "30", "20", "60", "20", "60", "20", "60", "20", "60",
+             "20", "60", "10", "30", "10", "20", "10", "20", "60", "20", "15",
+             "20", "15"]
+
+
+def _c3_root(tmp):
+    root = tmp / "root"
+    lock = tmp / "lock"
+    mb = root / "scripts" / "model_bench"
+    for f in C3_SCRIPTS:
+        src = ROOT / "scripts" / "model_bench" / f
+        if f == "c3_lock.sh":
+            _with_test_lock(src, mb / f, lock)
+        else:
+            assert REAL_LOCK not in src.read_text(), f
+            _exe(mb / f, src.read_text())
+    shutil.copy(ROOT / "scripts" / "model_bench" / "manifest.json", mb)
+    _exe(mb / "mem_guard.sh", STUB_MEM_GUARD)
+    _venv_link(root)
+    home = tmp / "home"
+    _fake_venvs(home, BENCH_PY, MAXT_PY, "maxtext/venv/bin/python")
+    plugin = home / ".cache/metaljax-bench/frozen-rc-1234/libmetal_pjrt_native.dylib"
+    plugin.parent.mkdir(parents=True)
+    plugin.write_text("plugin")
+    _stub_tools(tmp)
+    return root, lock, plugin
+
+
+def _c3_env(tmp, plugin, **extra):
+    return _env(tmp, FAKE_LOG=str(tmp / "cells.log"),
+                FAKE_GUARD_LOG=str(tmp / "guard.log"),
+                FAKE_SLEEP_LOG=str(tmp / "sleeps.log"),
+                FAKE_LOCK=str(tmp / "lock"), FAKE_JSON_PY=sys.executable,
+                METALJAX_PLUGIN_PATH=str(plugin), **extra)
+
+
+def _guard_cells(tmp):
+    out = []
+    for line in _cells(tmp / "guard.log"):
+        rec = json.loads(line)
+        name = Path(rec["log"]).name          # <spec>-<tag>-<stamp>-flight.log
+        stem = name[:-len("-flight.log")].rsplit("-", 2)[0]
+        spec = rec["cmd"][2] if "row15_forensics" not in rec["cmd"][1] \
+            else rec["cmd"][3]
+        tag = "row15d" if stem == "row15d" else stem[len(spec) + 1:]
+        out.append((tag, rec))
+    return out
+
+
+def test_relprep_d_stage_c3_every_row_once_with_its_envelope(tmp_path):
+    """The big-memory rows' driver, stub interpreters, inside an OUTER hold
+    of a test lock: every default row's cell is launched once, in the 0.11.9
+    order, with the 0.11.9 envelope (budget, variables, interpreter, decode
+    length, sleeps), the maxtext rows on maxtext/venv012, the gate identity
+    in every record; a guard-killed and a failing cell do not stop the later
+    rows; the outer lock is never touched; row 20 does not exist.  (The
+    outer holder is this test process: an ancestor of the stage, as
+    c3_switch_check requires for METALJAX_GATE_LOCK=0.)"""
+    root, lock, plugin = _c3_root(tmp_path)
+    holder = f"{os.getpid()} the-outer-holder"
+    home = tmp_path / "home"
+    venvs = home / ".cache" / "metaljax-bench"
+    lock.mkdir()
+    (lock / "owner").write_text(holder + "\n")
+    gd = tmp_path / "gate"
+    st = str(root / "scripts" / "model_bench" / "stage_c3.sh")
+    env = _c3_env(tmp_path, plugin, METALJAX_GATE_LOCK="0",
+                  METALJAX_GATE_IDENTITY=C3_IDENT,
+                  FAKE_RC="r1-distill-32b=137 sd35-large=1")
+    r = subprocess.run(["bash", st, "", str(gd)], capture_output=True,
+                       text=True, env=env, timeout=300)
+    out = r.stdout + r.stderr
+    assert r.returncode == 1, out                 # two cells failed ...
+    assert "STAGE C3 END" in out and "failed_cells=3" in out, out
+    prompt = json.loads((root / "scripts/model_bench/manifest.json")
+                        .read_text())["prompt"]
+    plugin_real = str(plugin.resolve())
+    common = dict(METALJAX_PLUGIN_PATH=plugin_real,
+                  METALJAX_PLUGIN_SHA256=__import__("hashlib").sha256(
+                      b"plugin").hexdigest(),
+                  METALJAX_GATE_IDENTITY=C3_IDENT, METALJAX_GATE_LOCK="0")
+    cells = _guard_cells(tmp_path)
+    assert [t for t, _ in cells] == [e[0] for e in C3_EXPECT], cells
+    for (tag, rec), (etag, budget, py, args, envs) in zip(cells, C3_EXPECT):
+        assert rec["budget"] == budget, (tag, rec)
+        assert rec["cmd"][0] == str(venvs / py), (tag, rec)
+        want = [a.replace("@PROMPT@", prompt) for a in args]
+        assert rec["cmd"][1:1 + len(want)] == want, (tag, rec["cmd"])
+        assert rec["env"] == {**envs, **common}, (tag, rec["env"])
+    # ... and the rows after them still ran (row 9 guard-killed, 17a/b failed)
+    assert (tmp_path / "sleeps.log").read_text().split() == C3_SLEEPS
+    calls = _cells(tmp_path / "cells.log")
+    assert len(calls) == len(C3_EXPECT), calls
+    assert all(c.endswith(f"lock={holder} | identity={C3_IDENT}")
+               for c in calls), calls
+    assert not any("/maxtext/venv/" in c for c in calls), calls
+    assert (lock / "owner").read_text() == holder + "\n"
+    index = [l.split("\t") for l in
+             (gd / "c3" / "cells.tsv").read_text().splitlines()]
+    assert [(x[1], x[3]) for x in index] == [
+        (e[0], {"row9": "137", "row17a": "1", "row17b": "1"}.get(e[0], "0"))
+        for e in C3_EXPECT], index
+    for x in index:          # every record has a number of this gate's identity
+        assert x[4] == "ok" and x[5] == C3_IDENT[:16], x
+        assert C3_IDENT in Path(x[6]).read_text(), x
+    driver = (gd / "c3" / "driver.log").read_text()
+    for tag in ("row9", "row17a", "row17b"):
+        assert f"CELL {tag} NOT OK: exit " in driver, driver
+
+    # row 20 is never run in any form; refusals cost nothing
+    def refused(*args, **extra):
+        e = {**env, **extra}
+        rr = subprocess.run(["bash", st, *args], capture_output=True,
+                            text=True, env=e, timeout=60)
+        assert rr.returncode == 2, rr.stdout + rr.stderr
+        return rr.stderr
+    assert "row 20 is excluded" in refused("row9,row20", str(gd))
+    assert "unknown row" in refused("row10", str(gd))
+    assert "no gate directory" in refused("row9")
+    assert "GUARD_RSS_GB" in refused("row9", str(gd), GUARD_RSS_GB="200")
+    assert "C3_HOLDS_LOCK" in refused("row9", str(gd), C3_HOLDS_LOCK="1")
+    e2 = {k: v for k, v in env.items() if k != "METALJAX_GATE_IDENTITY"}
+    rr = subprocess.run(["bash", st, "row9", str(tmp_path / "gate2")],
+                        capture_output=True, text=True, env=e2, timeout=60)
+    assert rr.returncode == 2 and "no gate identity" in rr.stderr, rr.stderr
+    (tmp_path / "gate3").mkdir()
+    (tmp_path / "gate3" / "plugin.txt").write_text("\t".join(
+        ["run_gates", "t", plugin_real, common["METALJAX_PLUGIN_SHA256"],
+         "f" * 64]) + "\n")
+    assert "METALJAX_GATE_IDENTITY" in refused("row9", str(tmp_path / "gate3"))
+    assert len(_cells(tmp_path / "cells.log")) == len(C3_EXPECT)
+
+
+def test_relprep_d_stage_c3_lock_its_own_or_wait(tmp_path):
+    """Without the switch stage_c3.sh takes the lock once for the stage (the
+    nested cell scripts take none and never wait), removes it at the end;
+    with a foreign holder and no switch it waits and runs nothing."""
+    root, lock, plugin = _c3_root(tmp_path)
+    st = str(root / "scripts" / "model_bench" / "stage_c3.sh")
+    env = _c3_env(tmp_path, plugin, METALJAX_GATE_IDENTITY=C3_IDENT)
+    r = subprocess.run(["bash", st, "row9,row12,row10m,row21,c4r7",
+                        str(tmp_path / "gate")], capture_output=True,
+                       text=True, env=env, timeout=300)
+    assert r.returncode == 0, r.stdout + r.stderr
+    calls = _cells(tmp_path / "cells.log")
+    assert len(calls) == 7, calls
+    owners = {c.split(" | lock=")[1].split(" | ")[0] for c in calls}
+    assert len(owners) == 1 and "stage_c3.sh" in owners.pop(), calls
+    assert not lock.exists(), "the stage's lock was left behind"
+
+    (tmp_path / "cells.log").unlink()
+    lock.mkdir()
+    (lock / "owner").write_text("999 another-job\n")
+    p = _start(["bash", st, "row9", str(tmp_path / "gate")], env)
+    time.sleep(3)
+    assert p.poll() is None, _stop(p)
+    # killed while it waits: its waiter gives up too, and takes nothing
+    # when the other job leaves (an ownerless lock would stop every job)
+    os.kill(p.pid, signal.SIGTERM)
+    p.wait(timeout=30)
+    assert (lock / "owner").read_text() == "999 another-job\n"
+    shutil.rmtree(lock)
+    time.sleep(1)
+    assert not lock.exists(), "a killed stage's waiter took the lock"
+    _stop(p)
+    assert _cells(tmp_path / "cells.log") == []
+
+
+def test_relprep_d_stage_c3_a_cell_without_a_number_fails(tmp_path):
+    """A cell that exits 0 without a number of this gate (run_bench.py's
+    ok=false on RESOURCE_EXHAUSTED, a maxtext cell without its RESULT line,
+    a record of another identity) fails the stage: cells.tsv says why,
+    driver.log says NOT OK, the exit status is 1 (0.11.9's in-sequence row
+    12 read "rc=0" with ok=false)."""
+    root, lock, plugin = _c3_root(tmp_path)
+    st = str(root / "scripts" / "model_bench" / "stage_c3.sh")
+    gd = tmp_path / "gate"
+    env = _c3_env(tmp_path, plugin, METALJAX_GATE_IDENTITY=C3_IDENT,
+                  FAKE_NOTOK="mixtral-8x7b deepseek-v2-lite qwix-int8-qwen3-8b",
+                  FAKE_OTHER_IDENT="qwen38-27b-bf16")
+    r = subprocess.run(["bash", st, "row15d,row12,row10m,row21,c4r7", str(gd)],
+                       capture_output=True, text=True, env=env, timeout=300)
+    out = r.stdout + r.stderr
+    assert r.returncode == 1 and "failed_cells=5" in out, out
+    index = {x[1]: x for x in (l.split("\t") for l in
+             (gd / "c3" / "cells.tsv").read_text().splitlines())}
+    assert {k: (v[3], v[4]) for k, v in index.items()} == {
+        "row15d": ("0", "NO NUMBER: no decode probe"),
+        "row12": ("0", "NO NUMBER: ok=false"),
+        "row10m": ("0", "NO NUMBER: no RESULT line"),
+        "row10m-p": ("0", "NO NUMBER: no RESULT line"),
+        "row21": ("0", "IDENTITY " + "d" * 16),
+        "c4-r7a": ("0", "ok"), "c4-r7b": ("0", "ok")}, index
+    driver = (gd / "c3" / "driver.log").read_text()
+    for tag in ("row15d", "row12", "row10m", "row10m-p", "row21"):
+        assert f"CELL {tag} NOT OK" in driver, driver
+    assert "CELL c4-r7" not in driver, driver
+
+
+def test_relprep_d_stage_c3_refusals(tmp_path):
+    """Refused before anything runs: METALJAX_GATE_LOCK=0 with nobody holding
+    the lock, any switch value but 0/1, a row list with blanks or empty
+    elements (`row9, row8` dropped row 8 silently), a plugin outside a
+    frozen-* bundle, an inherited PYTHONPATH / PYTHONHOME / BASH_ENV / ENV
+    (the last two were let through before round 4); a cell script
+    run on its own refuses row 20's spec and a stray switch; --check-rows
+    checks the list only."""
+    root, lock, plugin = _c3_root(tmp_path)
+    mb = root / "scripts" / "model_bench"
+    st = str(mb / "stage_c3.sh")
+    gd = str(tmp_path / "gate")
+    env = _c3_env(tmp_path, plugin, METALJAX_GATE_IDENTITY=C3_IDENT)
+
+    def run(cmd, **extra):
+        return subprocess.run(cmd, capture_output=True, text=True,
+                              env={**env, **extra}, timeout=60)
+    for extra, args, why in [
+        ({"METALJAX_GATE_LOCK": "0"}, ("row9", gd), "nobody holds"),
+        ({"METALJAX_GATE_LOCK": "yes"}, ("row9", gd), "METALJAX_GATE_LOCK=yes"),
+        ({}, ("row9, row8", gd), "without blanks"),
+        ({}, ("row9 ,row8", gd), "without blanks"),
+        ({}, ("row9,,row8", gd), "empty elements"),
+        ({}, ("row9,", gd), "empty elements"),
+        ({"PYTHONPATH": "/x"}, ("row9", gd), "PYTHONPATH"),
+        ({"PYTHONHOME": "/x"}, ("row9", gd), "PYTHONHOME"),
+        # every nested bash would source it after the checks
+        ({"BASH_ENV": str(tmp_path / "bashenv")}, ("row9", gd), ": BASH_ENV ("),
+        ({"ENV": str(tmp_path / "bashenv")}, ("row9", gd), ": ENV ("),
+        # round 5: an exported `sleep` would zero the between-row sleeps;
+        # SHELLOPTS=errexit ended the stage silently
+        ({"BASH_FUNC_sleep%%": "() {  :\n}"}, ("row9", gd), "BASH_FUNC_sleep%%"),
+        ({"SHELLOPTS": "errexit"}, ("row9", gd), "SHELLOPTS"),
+        ({"CDPATH": "/tmp"}, ("row9", gd), ": CDPATH ("),
+        ({"GIT_DIR": "/x"}, ("row9", gd), ": GIT_DIR ("),
+        ({"HTTPS_PROXY": "http://x"}, ("row9", gd), ": HTTPS_PROXY ("),
+    ]:
+        (tmp_path / "bashenv").write_text("")
+        r = run(["bash", st, *args], **extra)
+        assert r.returncode == 2 and why in r.stderr, (extra, args, r.stderr)
+    loose = tmp_path / "loose" / "libmetal_pjrt_native.dylib"
+    loose.parent.mkdir()
+    loose.write_text("plugin")
+    r = run(["bash", st, "row9", gd], METALJAX_PLUGIN_PATH=str(loose))
+    assert r.returncode == 2 and "frozen-*" in r.stderr, r.stderr
+    assert run(["bash", st, "--check-rows", ""]).returncode == 0
+    assert run(["bash", st, "--check-rows", "row9,c4r3"]).returncode == 0
+    for bad in ("row20", "row9, row8", "rowX"):
+        r = run(["bash", st, "--check-rows", bad])
+        assert r.returncode == 2 and "REFUSED" in r.stderr, (bad, r.stderr)
+    assert not lock.exists()
+    # the cell scripts, on their own
+    cdir = tmp_path / "gate" / "c3"
+    redraw = [str(mb / "c3_redraw_cell.sh"), "aspirational-235b-3bit",
+              str(tmp_path / "home/.cache/metaljax-bench" / BENCH_PY), "100", "x"]
+    r = run(["bash", *redraw], C3_DIR=str(cdir))
+    assert r.returncode == 2 and "row 20" in r.stderr, r.stderr
+    r = run(["bash", str(mb / "c3_bench_cell.sh"), "aspirational-235b-3bit",
+             "100", "x"], C3_DIR=str(cdir))
+    assert r.returncode == 2 and "row 20" in r.stderr, r.stderr
+    r = run(["bash", str(mb / "c3_row.sh"), "gpt-oss-20b", "bench",
+             str(tmp_path / "home/.cache/metaljax-bench" / BENCH_PY), "45",
+             "x"], C3_DIR=str(cdir), METALJAX_GATE_LOCK="0")
+    assert r.returncode == 2 and "nobody holds" in r.stderr, r.stderr
+    assert not (tmp_path / "cells.log").exists(), "a fake model ran"
+    assert not lock.exists()
+
+
+def test_relprep_d_stage_c3_switch_0_needs_a_callers_lock(tmp_path):
+    """METALJAX_GATE_LOCK=0 is accepted only when the lock's owner pid is the
+    script itself or an ANCESTOR of it: another job's lock (a live process
+    that is not a caller) is refused by stage_c3.sh and by a cell script
+    run on its own, nothing runs and that lock is left alone (before round
+    4 any lock with an owner file let the big rows run beside its job); a
+    lock-holding script around the stage is accepted."""
+    root, lock, plugin = _c3_root(tmp_path)
+    mb = root / "scripts" / "model_bench"
+    st = str(mb / "stage_c3.sh")
+    gd = str(tmp_path / "gate")
+    env = _c3_env(tmp_path, plugin, METALJAX_GATE_IDENTITY=C3_IDENT,
+                  METALJAX_GATE_LOCK="0")
+    other = subprocess.Popen(["/bin/sleep", "120"])       # another job
+    try:
+        lock.mkdir()
+        (lock / "owner").write_text(f"{other.pid} another-job\n")
+        r = subprocess.run(["bash", st, "row9", gd], capture_output=True,
+                           text=True, env=env, timeout=60)
+        assert r.returncode == 2 and "not by a caller" in r.stderr and \
+            f"{other.pid} another-job" in r.stderr, r.stdout + r.stderr
+        r = subprocess.run(
+            ["bash", str(mb / "c3_row.sh"), "r1-distill-32b", "bench",
+             str(tmp_path / "home/.cache/metaljax-bench" / BENCH_PY), "80",
+             "row9"], capture_output=True, text=True, timeout=60,
+            env={**env, "C3_DIR": str(tmp_path / "gate" / "c3")})
+        assert r.returncode == 2 and "not by a caller" in r.stderr, \
+            r.stdout + r.stderr
+        assert not (tmp_path / "cells.log").exists(), "a fake model ran"
+        assert (lock / "owner").read_text() == f"{other.pid} another-job\n"
+    finally:
+        other.kill()
+        other.wait()
+    # a lock-holding script around the stage (the step 9 / step 11 pattern)
+    shutil.rmtree(lock)
+    holder = ('mkdir "$1" && echo "$$ holder" > "$1/owner" || exit 9\n'
+              'bash "$2" row9 "$3"; rc=$?\n'
+              'rm -f "$1/owner"; rmdir "$1"; exit $rc')
+    r = subprocess.run(["bash", "-c", holder, "_", str(lock), st, gd],
+                       capture_output=True, text=True, env=env, timeout=120)
+    assert r.returncode == 0, r.stdout + r.stderr
+    calls = _cells(tmp_path / "cells.log")
+    assert len(calls) == 1 and " holder | identity=" in calls[0], calls
+    assert not lock.exists()
+
+
+def _guard_pid(*parts):
+    """The pid of the one (real) mem_guard.sh whose command line holds every
+    part."""
+    out = subprocess.run(["ps", "-axo", "pid=,ppid=,command="],
+                         capture_output=True, text=True).stdout
+    procs = {}
+    for l in out.splitlines():
+        f = l.split(None, 2)
+        if len(f) == 3 and all(x in f[2] for x in ("mem_guard.sh",) + parts):
+            procs[int(f[0])] = int(f[1])
+    # (its $(...) subshells carry the same command line: the top one)
+    top = [p for p, pp in procs.items() if pp not in procs]
+    return top[0] if len(top) == 1 else None
+
+
+def test_relprep_d_stage_c3_waits_for_a_killed_cells_model(tmp_path):
+    """The real stage_c3.sh -> c3_row.sh -> mem_guard.sh with a stub model
+    that stays loaded 8 s: a mem_guard.sh KILLed by hand (no trap runs, its
+    model is orphaned and unguarded) does not let the next cell start beside
+    that model, nor the stage free its lock while it is loaded -- the stage
+    waits for the model's pid (its flight-log header).  Before round 4 row 8
+    started at once beside row 9's model, and a stage whose last cell's
+    guard was KILLed freed the lock while the model still ran."""
+    root, lock, plugin, g = _rc_c3_root(tmp_path)
+    st = str(root / "scripts" / "model_bench" / "stage_c3.sh")
+    log = tmp_path / "cells.log"
+    env = _c3_env(tmp_path, plugin, METALJAX_GATE_IDENTITY=C3_IDENT,
+                  FAKE_MODEL_SECS="8")
+    for rows, spec, budget, nxt in (("row9,row8", "r1-distill-32b", "80",
+                                     "qwen36-35b-a3b"),
+                                    ("row8", "qwen36-35b-a3b", "105", None)):
+        if log.exists():
+            log.unlink()
+        gd = tmp_path / f"gate-{rows.replace(',', '-')}"
+        p = _start(["bash", st, rows, str(gd)], env)
+        try:
+            assert _wait_for(lambda: any(spec in c for c in _cells(log)), 60), \
+                _stop(p)
+            who = (f"mem_guard.sh {budget} ", f"/{gd.name}/c3/{spec}-")
+            found = []
+            assert _wait_for(lambda: found.append(_guard_pid(*who)) or
+                             found[-1] is not None, 10), _stop(p)
+            pid = found[-1]
+            os.kill(pid, signal.SIGKILL)         # the guard only, by hand
+            out = p.communicate(timeout=120)[0]
+        finally:
+            _stop(p)
+        calls = _cells(log)
+        done = [i for i, c in enumerate(calls)
+                if c.startswith(f"model exit {spec} (done)")]
+        assert len(done) == 1, calls
+        assert "stage_c3.sh" in calls[done[0]], calls   # still inside the hold
+        if nxt:
+            start = [i for i, c in enumerate(calls) if nxt in c and
+                     not c.startswith("model")]
+            assert start and done[0] < start[0], calls  # the next cell after it
+        driver = (gd / "c3" / "driver.log").read_text()
+        assert "WAIT before " in driver and "is still running" in driver, driver
+        assert not lock.exists(), out
+        # round 5: after the wait, 0.11.9's longest between-row gap again
+        # (it had run while the orphan was loaded): one more 60 s sleep
+        assert "60 s more before it starts" in driver, driver
+        sleeps = (tmp_path / "sleeps.log").read_text().split()
+        # (row 9: settle 20, gap 60, +60; row 8: settle 20, gap 60[, +60])
+        assert sleeps == (["20", "60", "60", "20", "60"] if nxt
+                          else ["20", "60", "60"]), sleeps
+        (tmp_path / "sleeps.log").unlink()
+
+
+# ---- the one-hold driver (scripts/release/rc_gate_run.sh) -----------------
+
+RC_GD = "2026-11-23"
+STUB_RECORDER = r'''
+rec() {  # one line: who ran, under which lock owner (and lock inode: the
+         # same hold, not a re-take), with which gate variables
+  echo "$1 | lock=$(cat "$FAKE_LOCK/owner" 2>/dev/null || echo NONE) | LOCKINO=$(stat -f %i "$FAKE_LOCK" 2>/dev/null || echo NONE) | GATE_LOCK=${METALJAX_GATE_LOCK-UNSET} | GATE_DATE=${GATE_DATE-UNSET} | RELEASE_GATE_DIR=${RELEASE_GATE_DIR-UNSET} | IDENT=${METALJAX_GATE_IDENTITY-UNSET} | PLUGIN=${METALJAX_PLUGIN_PATH-UNSET} | PYC=${PYTHONDONTWRITEBYTECODE-UNSET}" >> "$FAKE_LOG"
+}
+probe() {  # what a phase inherits beyond its variables: SIGPIPE's
+           # disposition (141 = default: `yes` killed by SIGPIPE), locale,
+           # SIGINT / SIGQUIT (perl's %SIG: IGNORE or DEFAULT)
+  yes 2>/dev/null | head -1 > /dev/null
+  local pipe=${PIPESTATUS[0]} sig
+  sig=$(/usr/bin/perl -e 'print "int=", ($SIG{INT} // "DEFAULT"), " quit=", ($SIG{QUIT} // "DEFAULT")')
+  echo "probe $1 pipe=$pipe lc_ctype=${LC_CTYPE-UNSET} lc_all=${LC_ALL-UNSET} lang=${LANG-UNSET} $sig" >> "$FAKE_LOG"
+}
+'''
+STUB_RUN_GATES = "#!/usr/bin/env bash\n" + STUB_RECORDER + r'''
+rec "run_gates $*"
+probe run_gates
+# FAKE_G_GRANDCHILD: a foreground grandchild (model_gate.sh -> final_run.sh)
+# that outlives this script when only this script is killed
+if [ -n "${FAKE_G_GRANDCHILD:-}" ]; then
+  bash -c '/bin/sleep "$1"; echo "late cell | lock=$(cat "$FAKE_LOCK/owner" 2>/dev/null || echo NONE)" >> "$FAKE_LOG"' _ "$FAKE_G_GRANDCHILD"
+fi
+mkdir -p "$RELEASE_GATE_DIR"
+printf 'run_gates\tt\t%s\t%s\t%s\n' "$METALJAX_PLUGIN_PATH" "$METALJAX_PLUGIN_SHA256" "${FAKE_G_IDENT:-$METALJAX_GATE_IDENTITY}" >> "$RELEASE_GATE_DIR/plugin.txt"
+echo "RELEASE_GATES_DONE overall=${FAKE_G_VERDICT:-PASS} failed_steps=0 dir=$RELEASE_GATE_DIR"
+exit ${FAKE_G_RC:-0}
+'''
+STUB_STAGE_C3 = "#!/usr/bin/env bash\n" + STUB_RECORDER + r'''
+# the row-list check is the real script's (a copy beside this stub)
+[ "${1:-}" = --check-rows ] && exec bash "$(dirname "$0")/stage_c3_real.sh" "$@"
+rec "stage_c3 rows=[$1] dir=$2"
+probe stage_c3
+touch "$FAKE_MARK"
+[ "${FAKE_MOVE_HEAD:-0}" = 1 ] && git -c user.name=t -c user.email=t@invalid \
+  -c commit.gpgsign=false commit -q --allow-empty -m "a merge during the run"
+[ "${FAKE_C3_STEAL:-0}" = 1 ] && echo "another-job" > "$FAKE_LOCK/owner"
+# FAKE_C3_TEARDOWN: on TERM, take that long to exit (a model unloading)
+if [ -n "${FAKE_C3_TEARDOWN:-}" ]; then
+  trap 'trap "" TERM; rec "stage_c3 TERM"; /bin/sleep $FAKE_C3_TEARDOWN; rec "stage_c3 exit"; exit 143' TERM
+fi
+/bin/sleep "${FAKE_C3_SLEEP:-0}" & wait $!
+echo "STAGE C3 END"
+'''
+STUB_SUITE = r'''import os, sys
+with open(os.environ["FAKE_LOG"], "a") as f:
+    f.write(f"{os.path.basename(sys.argv[0])} | GATE_LOCK={os.environ.get('METALJAX_GATE_LOCK')} | PLUGIN={os.environ.get('METALJAX_PLUGIN_PATH')}\n")
+print("ok")
+'''
+STUB_TEST = r'''import os
+def test_env():
+    with open(os.environ["FAKE_LOG"], "a") as f:
+        f.write(f"pytest | GATE_LOCK={os.environ.get('METALJAX_GATE_LOCK')} | PLUGIN={os.environ.get('METALJAX_PLUGIN_PATH')}\n")
+'''
+STUB_PMSET = '#!/bin/bash\necho "Now drawing from \'${FAKE_POWER:-AC Power}\'"\n'
+STUB_CAFFEINATE = '#!/bin/bash\necho "caffeinate $*" >> "$FAKE_LOG"\n'
+STUB_BAZEL = '#!/bin/bash\necho "bazel $* | cwd=$(basename "$PWD") | GATE_LOCK=${METALJAX_GATE_LOCK-UNSET}" >> "$FAKE_LOG"\n'
+STUB_TOP = '#!/bin/bash\necho "PhysMem: 20G used (2G wired), 100G unused."\n'
+# zprint: the real one's two header lines and the iokit.OSSet row; with
+# FAKE_ZPRINT_FAIL, what an unprivileged or missing zprint says
+STUB_ZPRINT = r'''#!/bin/bash
+if [ -n "${FAKE_ZPRINT_FAIL:-}" ]; then echo "zprint: insufficient privileges" >&2; exit 1; fi
+echo "zone name                   size        size        size      #elts       #elts       inuse   size  count"
+echo "-------------------------------------------------------------------------------------------------------------"
+echo "iokit.OSSet                   32          0K          0K          0           0      ${FAKE_OSSET:-113486}     0K      0"
+'''
+
+
+def _rc_root(tmp):
+    root = tmp / "root"
+    lock = tmp / "lock"
+    _with_test_lock(ROOT / "scripts" / "release" / "rc_gate_run.sh",
+                    root / "scripts" / "release" / "rc_gate_run.sh", lock)
+    (root / "scripts" / "release" / "plugin_identity.py").write_text(
+        STUB_IDENTITY)
+    _exe(root / "scripts" / "release" / "run_gates.sh", STUB_RUN_GATES)
+    mb = root / "scripts" / "model_bench"
+    _exe(mb / "stage_c3.sh", STUB_STAGE_C3)
+    _exe(mb / "stage_c3_real.sh",
+         (ROOT / "scripts" / "model_bench" / "stage_c3.sh").read_text())
+    _with_test_lock(ROOT / "scripts" / "model_bench" / "c3_lock.sh",
+                    mb / "c3_lock.sh", lock)
+    shutil.copy(ROOT / "scripts" / "model_bench" / "final_run.sh", mb)
+    for f in ("execute_test.py", "ingest_test.py"):
+        (root / "plugin-native").mkdir(exist_ok=True)
+        (root / "plugin-native" / f).write_text(STUB_SUITE)
+    (root / "tests").mkdir()
+    (root / "tests" / "test_stub.py").write_text(STUB_TEST)
+    (root / ".gitignore").write_text(".venv\n")
+    _git(root, "init", "-q")
+    _commit_all(root, "rc root")
+    _venv_link(root)
+    home = tmp / "home"
+    b = home / ".cache" / "metaljax-bench"
+    for py in ("venvs/gemma/bin/python", BENCH_PY, MAXT_PY):
+        _exe(b / py, "#!/bin/bash\nexit 0\n")
+    plugin = b / "frozen-rc-1234" / "libmetal_pjrt_native.dylib"
+    plugin.parent.mkdir(parents=True)
+    plugin.write_text("plugin")
+    bins = _stub_tools(tmp)                    # sleep 60 between phases: skipped
+    for name, text in (("pmset", STUB_PMSET), ("caffeinate", STUB_CAFFEINATE),
+                       ("bazel", STUB_BAZEL), ("top", STUB_TOP),
+                       ("zprint", STUB_ZPRINT)):
+        _exe(bins / name, text)
+    return root, lock, plugin, b / "logs" / "release-gate" / RC_GD
+
+
+def _rc_env(tmp, **extra):
+    env = _env(tmp, FAKE_LOG=str(tmp / "calls.log"), FAKE_LOCK=str(tmp / "lock"),
+               FAKE_MARK=str(tmp / "c3.started"), USER="gatetools",
+               TMPDIR=str(tmp), FAKE_SLEEP_LOG=str(tmp / "sleeps.log"))
+    # a launch under env -i: nothing but these
+    env = {k: env[k] for k in ("HOME", "PATH", "USER", "TMPDIR", "FAKE_LOG",
+                               "FAKE_LOCK", "FAKE_MARK", "FAKE_SLEEP_LOG")}
+    env.update(extra)
+    return env
+
+
+def _rc(root, plugin, *args, env, timeout=300):
+    r = subprocess.run(["bash", str(root / "scripts/release/rc_gate_run.sh"),
+                        str(plugin), RC_GD, *args], capture_output=True,
+                       text=True, env=env, timeout=timeout)
+    lines = [l for l in r.stdout.splitlines() if l.strip()]
+    return r.returncode, (lines[-1] if lines else ""), r.stdout + r.stderr
+
+
+def test_relprep_e_rc_gate_run_one_hold(tmp_path):
+    """rc_gate_run.sh with stub phases: ONE hold (every phase ran under the
+    same owner and the same lock directory, the lock is gone afterwards),
+    the clean environment it gives each phase (METALJAX_GATE_LOCK=0,
+    run_gates.sh's GATE_DATE / gate directory, the identity; no
+    PYTHONDONTWRITEBYTECODE for C3), bazel shut down after its test,
+    60 s between G and C3, caffeinate on its own pid, a step log and the
+    memory state around every phase, the overall result on the last line."""
+    root, lock, plugin, g = _rc_root(tmp_path)
+    rc, last, out = _rc(root, plugin, "V,G,C3", env=_rc_env(tmp_path))
+    assert rc == 0, out
+    assert last == (f"RC_GATE_DONE overall=PASS phases=V.pytest:0,"
+                    f"V.execute_test:0,V.ingest_test:0,V.bazel_test:0,G:0,C3:0 "
+                    f"gates=PASS tree=unchanged dir={g}"), out
+    assert not lock.exists(), out
+    calls = _cells(tmp_path / "calls.log")
+    caf = [c for c in calls if c.startswith("caffeinate")]
+    assert len(caf) == 1 and caf[0].startswith("caffeinate -ims -w "), calls
+    held = {(c.split(" | lock=")[1].split(" | ")[0],
+             c.split(" | LOCKINO=")[1].split(" | ")[0])
+            for c in calls if " | LOCKINO=" in c}
+    assert len(held) == 1, held                 # one owner, one lock directory
+    owner, ino = held.pop()
+    assert f"RC gate {RC_GD}" in owner and ino != "NONE", (owner, ino)
+    plugin_real = str(plugin.resolve())
+    for c in calls:
+        if c.startswith(("pytest", "execute_test", "ingest_test", "bazel")):
+            assert "GATE_LOCK=0" in c, c
+    assert [c.split(" | ")[0] for c in calls if c.startswith("bazel")] == \
+        ["bazel test //...", "bazel shutdown"], calls
+    assert "PLUGIN=" + plugin_real in next(c for c in calls
+                                           if c.startswith("pytest")), calls
+    rg = next(c for c in calls if c.startswith("run_gates"))
+    assert (f"GATE_LOCK=0 | GATE_DATE={RC_GD} | RELEASE_GATE_DIR={g} | "
+            f"IDENT={'e' * 64} | PLUGIN={plugin_real} | PYC=1") in rg, rg
+    c3 = next(c for c in calls if c.startswith("stage_c3"))
+    assert c3.startswith(f"stage_c3 rows=[] dir={g} |") and \
+        f"IDENT={'e' * 64}" in c3 and "GATE_LOCK=0" in c3 and \
+        c3.endswith("PYC=UNSET"), c3
+    ident = next(c for c in calls if c.startswith("identity check"))
+    assert ident.count("--interpreter") == 4 and "--probe" in ident, ident
+    phases = [l.split("\t")[:2] for l in
+              (g / "driver" / "phases.tsv").read_text().splitlines()]
+    assert phases == [[p, "0"] for p in ("V.pytest", "V.execute_test",
+                                          "V.ingest_test", "V.bazel_test",
+                                          "G", "C3")], phases
+    steps = (g / "driver" / "steps.log").read_text()
+    assert "pause 60 s before C3" in steps and "(process group " in steps, steps
+    assert (tmp_path / "sleeps.log").read_text().split() == ["60"]
+    state = (g / "driver" / "machine-state.txt").read_text()
+    for p in ("V.pytest", "G", "C3"):
+        assert f"before {p}" in state and f"after {p}" in state, state
+    assert "claimed (wired+anonymous+compressor)" in state, state
+    assert "power: Now drawing from 'AC Power'" in state, state
+    # a second run into the same G/driver is refused (the logs would mix)
+    rc, last, out = _rc(root, plugin, "C3", env=_rc_env(tmp_path))
+    assert rc == 2 and "earlier run's driver logs" in out, out
+
+
+def test_relprep_e_rc_gate_run_refusals(tmp_path):
+    """Refused before the lock, nothing run: an inherited RELEASE_GATE_DIR,
+    GATE_DATE or measured knob (since round 4 also XDG_*, LC_*, LANG,
+    BASH_ENV, ENV and the JAXLIB_ / ENABLE_PJRT / UV_ / OBJC_ / NPY_ / TPU_ /
+    CUDA_ families; since round 5 BASH_FUNC_*, SHELLOPTS, BASHOPTS, CDPATH,
+    GLOBIGNORE, GIT_DIR & co., proxies, CA bundles), battery power, a plugin
+    outside a frozen bundle, tracked changes, an existing gate directory, an
+    unknown phase or a phase list with blanks or empty items (round 5),
+    a bad C3 row list (checked by stage_c3.sh before the hold), a
+    final_run.sh without the lock switch; and a failed identity check
+    inside the hold: no phase, the lock freed."""
+    root, lock, plugin, g = _rc_root(tmp_path)
+    base = _rc_env(tmp_path)
+    cases = [
+        ({"RELEASE_GATE_DIR": str(tmp_path / "x")}, (), "RELEASE_GATE_DIR"),
+        ({"GATE_DATE": "2026-01-01"}, (), "GATE_DATE"),
+        ({"METALJAX_DEBUG": "1"}, (), "METALJAX_DEBUG"),
+        ({"GUARD_SYS_GB": "120"}, (), "GUARD_SYS_GB"),
+        ({"PYTHONPATH": "/x"}, (), "PYTHONPATH"),
+        ({"HF_HUB_OFFLINE": "1"}, (), "HF_HUB_OFFLINE"),
+        ({"MallocStackLogging": "1"}, (), "MallocStackLogging"),
+        # round 4: huggingface_hub's cache is $XDG_CACHE_HOME/huggingface
+        # (every HF row would download inside a timed cell); every nested
+        # bash sources BASH_ENV; the locale and the other stacks' knobs
+        ({"XDG_CACHE_HOME": str(tmp_path / "x")}, (), "XDG_CACHE_HOME"),
+        ({"BASH_ENV": str(tmp_path / "bashenv")}, (), ": BASH_ENV "),
+        ({"ENV": str(tmp_path / "bashenv")}, (), ": ENV "),
+        ({"LANG": "en_US.UTF-8"}, (), ": LANG "),
+        ({"LC_ALL": "C"}, (), "LC_ALL"),
+        ({"UV_CACHE_DIR": "/x"}, (), "UV_CACHE_DIR"),
+        ({"JAXLIB_X": "1"}, (), "JAXLIB_X"),
+        ({"ENABLE_PJRT_COMPATIBILITY": "1"}, (), "ENABLE_PJRT_COMPATIBILITY"),
+        ({"OBJC_DISABLE_INITIALIZE_FORK_SAFETY": "YES"}, (), "OBJC_DISABLE"),
+        ({"NPY_X": "1"}, (), "NPY_X"),
+        ({"TPU_X": "1"}, (), "TPU_X"),
+        ({"CUDA_VISIBLE_DEVICES": "0"}, (), "CUDA_VISIBLE_DEVICES"),
+        ({"FAKE_POWER": "Battery Power"}, (), "not on AC power"),
+        ({}, ("V,X",), "unknown phase"),
+        # round 5: a phase list with blanks or empty items dropped phases
+        # silently and read PASS ("V, G, C3" ran V only; "," ran nothing)
+        ({}, ("V, G, C3",), "without blanks or empty items"),
+        ({}, ("V,G, C3",), "without blanks or empty items"),
+        ({}, ("CAP, V",), "without blanks or empty items"),
+        ({}, (",",), "without blanks or empty items"),
+        ({}, ("V,,G",), "without blanks or empty items"),
+        # round 5: an exported function replaces a command in every nested
+        # bash (a no-op sleep zeroes the envelopes' sleeps); SHELLOPTS=errexit
+        # ended the driver silently; the repository-locating GIT_ variables,
+        # the proxies and CA bundles
+        ({"BASH_FUNC_sleep%%": "() {  :\n}"}, (), "BASH_FUNC_sleep%%"),
+        ({"SHELLOPTS": "errexit"}, (), "SHELLOPTS"),
+        ({"BASHOPTS": "nullglob"}, (), "BASHOPTS"),
+        ({"CDPATH": "/tmp"}, (), ": CDPATH "),
+        ({"GLOBIGNORE": "*"}, (), ": GLOBIGNORE "),
+        ({"GIT_WORK_TREE": "/x"}, (), "GIT_WORK_TREE"),
+        ({"GIT_CONFIG_GLOBAL": "/x"}, (), "GIT_CONFIG_GLOBAL"),
+        ({"HTTPS_PROXY": "http://x"}, (), ": HTTPS_PROXY "),
+        ({"https_proxy": "http://x"}, (), ": https_proxy "),
+        ({"SSL_CERT_FILE": "/x"}, (), "SSL_CERT_FILE"),
+        ({"REQUESTS_CA_BUNDLE": "/x"}, (), "REQUESTS_CA_BUNDLE"),
+        ({"CURL_CA_BUNDLE": "/x"}, (), "CURL_CA_BUNDLE"),
+        ({}, ("C3", "row9,row20"), "row 20 is excluded"),
+        ({}, ("C3", "row9, row8"), "without blanks"),
+        ({}, ("C3", "row9,rowX"), "unknown row"),
+    ]
+    (tmp_path / "bashenv").write_text("")
+    for extra, args, why in cases:
+        rc, last, out = _rc(root, plugin, *args, env={**base, **extra})
+        assert rc == 2 and why in out, (extra, out)
+        assert last.startswith("RC_GATE_DONE overall=REFUSED"), out
+    loose = tmp_path / "loose" / "libmetal_pjrt_native.dylib"
+    loose.parent.mkdir()
+    loose.write_text("plugin")
+    rc, last, out = _rc(root, loose, env=base)
+    assert rc == 2 and "frozen-*" in out, out
+    (root / "tests" / "test_stub.py").write_text(STUB_TEST + "# edited\n")
+    rc, last, out = _rc(root, plugin, env=base)
+    assert rc == 2 and "tracked changes" in out, out
+    _git(root, "checkout", "--", "tests/test_stub.py")
+    fr = root / "scripts" / "model_bench" / "final_run.sh"
+    keep = fr.read_text()
+    fr.write_text(keep.replace("METALJAX_GATE_LOCK:-1", "NO_SWITCH"))
+    _commit_all(root, "a final_run.sh without the switch")
+    rc, last, out = _rc(root, plugin, "G", env=base)
+    assert rc == 2 and "no METALJAX_GATE_LOCK switch" in out, out
+    fr.write_text(keep)
+    _commit_all(root, "the switch back")
+    (g).mkdir(parents=True)
+    (g / "plugin.txt").write_text("x\n")
+    rc, last, out = _rc(root, plugin, "G", env=base)
+    assert rc == 2 and "already holds gate records" in out, out
+    assert not lock.exists() and not (tmp_path / "calls.log").exists()
+    rc, last, out = _rc(root, plugin, "V,C3", env={**base, "FAKE_IDENT_RC": "2"})
+    assert rc == 2 and last == f"RC_GATE_DONE overall=REFUSED(identity) dir={g}", out
+    assert f"(driver/identity.err in {g})" in out, out
+    calls = _cells(tmp_path / "calls.log")
+    assert all(c.startswith(("caffeinate", "identity")) for c in calls), calls
+    assert not lock.exists(), out
+    # a CAP run's refusal names ITS directory (round 5: it said G/driver/)
+    rc, last, out = _rc(root, plugin, "CAP", env={**base, "FAKE_IDENT_RC": "2"})
+    assert rc == 2 and f"(driver-cap/identity.err in {g})" in out and \
+        (g / "driver-cap" / "identity.err").is_file(), out
+    assert not lock.exists(), out
+
+
+def test_relprep_e_rc_gate_run_continues_and_warns(tmp_path):
+    """A failed phase does not stop the later ones; a commit during the
+    last phase is a WARNING and the run does not read PASS (also when every
+    phase passed); a commit during G: C3 does not start."""
+    root, lock, plugin, g = _rc_root(tmp_path)
+    rc, last, out = _rc(root, plugin, "G,C3", env=_rc_env(
+        tmp_path, FAKE_G_RC="1", FAKE_G_VERDICT="REGRESSION",
+        FAKE_MOVE_HEAD="1"))
+    assert rc == 1, out
+    assert last == (f"RC_GATE_DONE overall=FAIL phases=G:1,C3:0 "
+                    f"gates=REGRESSION tree=MOVED dir={g}"), out
+    assert "WARNING: the tree moved during the run" in out, out
+    assert any(c.startswith("stage_c3") for c in _cells(tmp_path / "calls.log"))
+    assert not lock.exists()
+
+    for n, (phases, moved_by) in enumerate((("C3", "C3"), ("G,C3", "G"))):
+        gd = f"{RC_GD}-{n}"
+        (tmp_path / "calls.log").unlink()
+        rg = root / "scripts" / "release" / "run_gates.sh"
+        if moved_by == "G":     # run_gates.sh commits instead of stage_c3.sh
+            rg.write_text(STUB_RUN_GATES.replace(
+                'rec "run_gates $*"', 'rec "run_gates $*"\n'
+                'git -c user.name=t -c user.email=t@invalid -c commit.gpgsign=false '
+                'commit -q --allow-empty -m "a merge during G"'))
+            _commit_all(root, "a run_gates.sh that commits")
+        r = subprocess.run(["bash", str(root / "scripts/release/rc_gate_run.sh"),
+                            str(plugin), gd, phases], capture_output=True,
+                           text=True, timeout=300,
+                           env=_rc_env(tmp_path, FAKE_MOVE_HEAD="1"))
+        lines = [l for l in r.stdout.splitlines() if l.strip()]
+        gdir = g.parent / gd
+        want = ("phases=C3:0" if moved_by == "C3"
+                else "phases=G:0,C3:not-run")
+        assert r.returncode == 1 and lines[-1] == (
+            f"RC_GATE_DONE overall=FAIL {want} gates="
+            f"{'n/a' if moved_by == 'C3' else 'PASS'} tree=MOVED dir={gdir}"), \
+            r.stdout + r.stderr
+        started = any(c.startswith("stage_c3") for c in
+                      _cells(tmp_path / "calls.log"))
+        assert started == (moved_by == "C3"), r.stdout
+        assert not lock.exists()
+
+
+def test_relprep_e_rc_gate_run_never_removes_a_lock_it_does_not_own(tmp_path):
+    """A phase that replaced the owner file: the driver leaves that lock."""
+    root, lock, plugin, g = _rc_root(tmp_path)
+    rc, last, out = _rc(root, plugin, "C3", env=_rc_env(tmp_path,
+                                                        FAKE_C3_STEAL="1"))
+    assert rc == 0, out
+    assert (lock / "owner").read_text() == "another-job\n", out
+
+
+def _wait_for(pred, secs=30):
+    end = time.time() + secs
+    while time.time() < end:
+        if pred():
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def test_relprep_e_rc_gate_run_term_while_waiting_takes_nothing(tmp_path):
+    """Waiting for another holder it runs nothing; a TERM then ends it at
+    once (overall=ABORTED) and its waiter takes nothing when the other job
+    leaves (an ownerless lock would stop every job on the machine)."""
+    root, lock, plugin, g = _rc_root(tmp_path)
+    lock.mkdir()
+    (lock / "owner").write_text("999 another-job\n")
+    p = _start(["bash", str(root / "scripts/release/rc_gate_run.sh"),
+                str(plugin), RC_GD, "C3"], _rc_env(tmp_path))
+    try:
+        time.sleep(2)
+        assert p.poll() is None and not (tmp_path / "c3.started").exists()
+        os.kill(p.pid, signal.SIGTERM)
+        out = p.communicate(timeout=30)[0]
+        last = [l for l in out.splitlines() if l.strip()][-1]
+        assert last.startswith("RC_GATE_DONE overall=ABORTED phases= "), out
+        assert (lock / "owner").read_text() == "999 another-job\n"
+        shutil.rmtree(lock)                     # the other job ends
+        time.sleep(1)
+        assert not lock.exists(), "a killed driver's waiter took the lock"
+        assert not (tmp_path / "c3.started").exists()
+    finally:
+        _stop(p)
+
+
+def test_relprep_e_rc_gate_run_abort_waits_for_the_phase_group(tmp_path):
+    """TERM to the driver during a phase: it TERMs the phase's process group,
+    keeps the lock until the group is gone (the stub C3 takes 2 s to tear
+    down), frees the lock, says ABORTED.  (C3 is the last phase since
+    round 4 -- CAP runs first --; that no later phase starts after an abort
+    is ..._term_in_the_pause_acts_at_once's.)"""
+    root, lock, plugin, g = _rc_root(tmp_path)
+    env = _rc_env(tmp_path, FAKE_C3_SLEEP="30", FAKE_C3_TEARDOWN="2")
+    p = _start(["bash", str(root / "scripts/release/rc_gate_run.sh"),
+                str(plugin), RC_GD, "C3"], env)
+    try:
+        assert _wait_for(lambda: (tmp_path / "c3.started").exists()), _stop(p)
+        os.kill(p.pid, signal.SIGTERM)          # the driver only
+        time.sleep(1)
+        assert lock.is_dir() and f"RC gate {RC_GD}" in \
+            (lock / "owner").read_text(), "lock freed while C3 still ran"
+        out = p.communicate(timeout=60)[0]
+        assert not lock.exists(), out
+        last = [l for l in out.splitlines() if l.strip()][-1]
+        assert last == (f"RC_GATE_DONE overall=ABORTED phases=C3:aborted "
+                        f"gates=n/a tree=unchanged dir={g}"), out
+        calls = _cells(tmp_path / "calls.log")
+        ex = next(c for c in calls if c.startswith("stage_c3 exit"))
+        assert f"RC gate {RC_GD}" in ex, calls   # still held at its exit
+        assert not any(c.startswith(("bazel", "pytest")) for c in calls), calls
+    finally:
+        _stop(p)
+
+
+def test_relprep_e_rc_gate_run_waits_for_an_orphaned_grandchild(tmp_path):
+    """Killing only a phase's top script (run_gates.sh) orphans its
+    foreground grandchild (model_gate.sh -> final_run.sh): the next phase
+    starts only when that grandchild has exited, inside the same hold."""
+    root, lock, plugin, g = _rc_root(tmp_path)
+    env = _rc_env(tmp_path, FAKE_G_GRANDCHILD="3")
+    p = _start(["bash", str(root / "scripts/release/rc_gate_run.sh"),
+                str(plugin), RC_GD, "G,C3"], env)
+    try:
+        steps = g / "driver" / "steps.log"
+        assert _wait_for(lambda: steps.exists() and "START G" in
+                         steps.read_text()), _stop(p)
+        pg = int(steps.read_text().split("(process group ")[1].split(")")[0])
+        assert _wait_for(lambda: any(c.startswith("run_gates") for c in
+                                     _cells(tmp_path / "calls.log")))
+        os.kill(pg, signal.SIGTERM)             # run_gates.sh only
+        out = p.communicate(timeout=60)[0]
+        calls = [c.split(" | ")[0:2] for c in _cells(tmp_path / "calls.log")
+                 if not c.startswith(("caffeinate", "identity"))]
+        names = [c[0] for c in calls]
+        assert names.index("late cell") < next(
+            i for i, n in enumerate(names) if n.startswith("stage_c3")), calls
+        late = next(c for c in calls if c[0] == "late cell")
+        assert f"RC gate {RC_GD}" in late[1], calls
+        last = [l for l in out.splitlines() if l.strip()][-1]
+        assert last.startswith("RC_GATE_DONE overall=FAIL phases=G:143,C3:0 "), out
+        assert "the phase ends when its process group does" in out, out
+        assert not lock.exists()
+    finally:
+        _stop(p)
+
+
+def _rc_c3_root(tmp):
+    """The real stage_c3.sh, its cell scripts and the REAL mem_guard.sh under
+    rc_gate_run.sh (stub interpreters, a test lock)."""
+    root, lock, plugin = _c3_root(tmp)
+    mb = root / "scripts" / "model_bench"
+    _exe(mb / "mem_guard.sh", (ROOT / "scripts/model_bench/mem_guard.sh")
+         .read_text())
+    rel = root / "scripts" / "release"
+    _with_test_lock(ROOT / "scripts" / "release" / "rc_gate_run.sh",
+                    rel / "rc_gate_run.sh", lock)
+    (rel / "plugin_identity.py").write_text(STUB_IDENTITY)
+    shutil.copy(ROOT / "scripts" / "model_bench" / "final_run.sh", mb)
+    (root / ".gitignore").write_text(".venv\n")
+    _git(root, "init", "-q")
+    _commit_all(root, "rc+c3 root")
+    b = tmp / "home" / ".cache" / "metaljax-bench"
+    _exe(b / "venvs/gemma/bin/python", "#!/bin/bash\nexit 0\n")
+    bins = tmp / "bin"
+    for name, text in (("pmset", STUB_PMSET), ("caffeinate", STUB_CAFFEINATE),
+                       ("bazel", STUB_BAZEL), ("top", STUB_TOP),
+                       ("zprint", STUB_ZPRINT)):
+        _exe(bins / name, text)
+    return root, lock, plugin, b / "logs" / "release-gate" / RC_GD
+
+
+@pytest.mark.parametrize("kill", ["driver", "stage"])
+def test_relprep_e_real_stage_c3_never_frees_a_loaded_model(tmp_path, kill):
+    """The real stage_c3.sh -> c3_row.sh -> mem_guard.sh under rc_gate_run.sh,
+    a stub model that stays loaded and takes 2 s to unload: a TERM to the
+    driver (the abort) or to stage_c3.sh alone never frees the lock while
+    the model is loaded (before the fix a killed stage_c3.sh exited at once,
+    the driver freed the lock and the model ran on without it)."""
+    root, lock, plugin, g = _rc_c3_root(tmp_path)
+    sha = __import__("hashlib").sha256(b"plugin").hexdigest()
+    env = _rc_env(tmp_path, FAKE_SHA=sha, FAKE_JSON_PY=sys.executable,
+                  FAKE_GUARD_LOG=str(tmp_path / "guard.log"),
+                  FAKE_MODEL_SECS="6" if kill == "stage" else "60")
+    p = _start(["bash", str(root / "scripts/release/rc_gate_run.sh"),
+                str(plugin), RC_GD, "C3", "row9,row8"], env)
+    try:
+        log = tmp_path / "calls.log"
+        assert _wait_for(lambda: any("r1-distill-32b" in c for c in _cells(log)),
+                         60), _stop(p)
+        time.sleep(1)
+        if kill == "driver":
+            os.kill(p.pid, signal.SIGTERM)
+        else:
+            steps = (g / "driver" / "steps.log").read_text()
+            pg = int(steps.split("(process group ")[1].split(")")[0])
+            os.kill(pg, signal.SIGTERM)         # stage_c3.sh only
+        time.sleep(1)
+        assert lock.is_dir() and f"RC gate {RC_GD}" in \
+            (lock / "owner").read_text(), "lock freed while the model ran"
+        out = p.communicate(timeout=120)[0]
+        calls = _cells(log)
+        ends = [c for c in calls if c.startswith("model exit r1-distill-32b")]
+        assert len(ends) == 1 and f"RC gate {RC_GD}" in ends[0], calls
+        assert ("(TERM)" in ends[0]) == (kill == "driver"), ends
+        assert not any("qwen36-35b-a3b" in c for c in calls), calls  # row 8
+        assert not lock.exists(), out
+        last = [l for l in out.splitlines() if l.strip()][-1]
+        want = ("overall=ABORTED phases=C3:aborted" if kill == "driver"
+                else "overall=FAIL phases=C3:143")
+        assert last.startswith(f"RC_GATE_DONE {want} "), out
+    finally:
+        _stop(p)
+
+
+def test_relprep_d_stage_c3_standalone_group_term_waits_for_the_model(tmp_path):
+    """stage_c3.sh on its own (it holds the lock), a TERM to its whole process
+    group (a Ctrl-C, a killed job): mem_guard.sh waits for its model to
+    unload and every script waits for its children, so the stage frees the
+    lock only after the model has exited (before the fix mem_guard.sh
+    exited at once and the lock went while the model still unloaded)."""
+    root, lock, plugin, g = _rc_c3_root(tmp_path)
+    st = str(root / "scripts" / "model_bench" / "stage_c3.sh")
+    env = _c3_env(tmp_path, plugin, METALJAX_GATE_IDENTITY=C3_IDENT,
+                  FAKE_MODEL_SECS="60")
+    p = _start(["bash", st, "row9,row8", str(tmp_path / "gate")], env)
+    try:
+        log = tmp_path / "cells.log"
+        assert _wait_for(lambda: any("r1-distill-32b" in c for c in _cells(log)),
+                         60), _stop(p)
+        time.sleep(1)
+        os.killpg(p.pid, signal.SIGTERM)
+        time.sleep(1)
+        assert lock.is_dir() and "stage_c3.sh" in (lock / "owner").read_text(), \
+            "lock freed while the model unloaded"
+        p.wait(timeout=60)
+        calls = _cells(log)
+        ends = [c for c in calls if c.startswith("model exit r1-distill-32b")]
+        assert len(ends) == 1 and "(TERM)" in ends[0] and \
+            "stage_c3.sh" in ends[0], calls          # unloaded inside the hold
+        assert not any("qwen36-35b-a3b" in c for c in calls), calls
+        assert _wait_for(lambda: not lock.exists(), 10), "lock left behind"
+    finally:
+        _stop(p)
+
+
+# ---- round 4: CAP first, the pause, what a phase inherits ------------------
+
+STUB_CAP_TEST = r'''import os
+def test_cap():
+    with open(os.environ["FAKE_LOG"], "a") as f:
+        f.write(f"gc_hook pytest | CAP={os.environ.get('METALJAX_TEST_BUFFER_CAP')} | GATE_LOCK={os.environ.get('METALJAX_GATE_LOCK')}\n")
+'''
+
+
+def _machine_sections(path):
+    """machine-state.txt as {label: text} ("--- <date> <time> <label>")."""
+    out = {}
+    for block in path.read_text().split("--- ")[1:]:
+        head, _, body = block.partition("\n")
+        out[head.split(" ", 2)[2]] = body
+    return out
+
+
+def test_relprep_e_rc_gate_run_cap_first_in_its_own_driver_dir(tmp_path):
+    """Oleg, 2026-11-22: the real-cap tests run FIRST.  CAP alone logs into
+    G/driver-cap/, and the gate after it (V,G,C3 into the same G) is NOT
+    refused; a second CAP-alone run into that G is (its driver-cap/ holds a
+    run).  CAP,V,G,C3 in one hold runs CAP first, then the 60 s pause, then
+    V, G, the pause, C3, logging into G/driver/.  `zprint iokit.OSSet` is
+    recorded at the start of every run and around CAP; a zprint that cannot
+    be read says so.  (Before round 4 CAP ran last, every run logged into
+    G/driver/ -- the gate after a CAP run was refused -- and zprint was
+    read around CAP only.)"""
+    root, lock, plugin, g = _rc_root(tmp_path)
+    (root / "tests" / "test_gc_hook.py").write_text(STUB_CAP_TEST)
+    _commit_all(root, "the real-cap test")
+    log = tmp_path / "calls.log"
+    # 1. CAP alone, Oleg at the machine
+    rc, last, out = _rc(root, plugin, "CAP", env=_rc_env(tmp_path, FAKE_OSSET="1813486"))
+    assert rc == 0 and last == (f"RC_GATE_DONE overall=PASS phases=CAP.pytest:0,"
+                                f"CAP.bazel_test:0 gates=n/a tree=unchanged "
+                                f"dir={g}"), out
+    assert (g / "driver-cap" / "steps.log").is_file() and \
+        not (g / "driver").exists(), out
+    calls = _cells(log)
+    assert [c.split(" | ")[0] for c in calls if not c.startswith(
+        ("caffeinate", "identity"))] == [
+        "gc_hook pytest", "bazel test //metal:buffer_layout_test "
+        "--test_env=METALJAX_TEST_BUFFER_CAP", "bazel shutdown"], calls
+    assert "CAP=real | GATE_LOCK=0" in calls[[c.split(" | ")[0] for c in calls]
+                                             .index("gc_hook pytest")], calls
+    sec = _machine_sections(g / "driver-cap" / "machine-state.txt")
+    for label in ("start", "before CAP.pytest", "after CAP.bazel_test"):
+        assert "zprint: iokit.OSSet" in sec[label] and "1813486" in sec[label], sec
+    assert (tmp_path / "sleeps.log").exists() is False, "a pause after CAP alone"
+    assert not lock.exists()
+    # 1b. round 5: CAP named again for the same G (CAP,V,G,C3 typed instead
+    # of V,G,C3) is refused -- a second real-cap run in the same boot adds a
+    # second wired leftover -- nothing run
+    n = len(_cells(log))
+    for phases in ("CAP,V,G,C3", "CAP,G"):
+        rc, last, out = _rc(root, plugin, phases, env=_rc_env(tmp_path))
+        assert rc == 2 and "CAP already ran for" in out and \
+            "the next step is V,G,C3" in out, (phases, out)
+        assert len(_cells(log)) == n and not (g / "driver").exists(), out
+    # 2. (after the reboot) the gate into the same G is not refused
+    log.unlink()
+    rc, last, out = _rc(root, plugin, "V,G,C3", env=_rc_env(tmp_path))
+    assert rc == 0 and last.startswith("RC_GATE_DONE overall=PASS phases="
+                                       "V.pytest:0,"), out
+    sec = _machine_sections(g / "driver" / "machine-state.txt")
+    assert "zprint: iokit.OSSet" in sec["start"] and "113486" in sec["start"], sec
+    assert "zprint" not in sec["before G"], sec
+    assert not any(c.startswith("bazel test //metal") for c in _cells(log))
+    # 3. a second CAP-alone run into that G: refused, nothing run
+    log.unlink()
+    rc, last, out = _rc(root, plugin, "CAP", env=_rc_env(tmp_path))
+    assert rc == 2 and "driver-cap holds an earlier run's driver logs" in out, out
+    assert not log.exists()
+    # 4. CAP,V,G,C3 in one hold (no reboot), zprint unreadable
+    (tmp_path / "sleeps.log").unlink()
+    gd2 = f"{RC_GD}-nocap-reboot"
+    g2 = g.parent / gd2
+    r = subprocess.run(["bash", str(root / "scripts/release/rc_gate_run.sh"),
+                        str(plugin), gd2, "CAP,V,G,C3"], capture_output=True,
+                       text=True, timeout=300,
+                       env=_rc_env(tmp_path, FAKE_ZPRINT_FAIL="1"))
+    lines = [l for l in r.stdout.splitlines() if l.strip()]
+    assert r.returncode == 0 and lines[-1] == (
+        f"RC_GATE_DONE overall=PASS phases=CAP.pytest:0,CAP.bazel_test:0,"
+        f"V.pytest:0,V.execute_test:0,V.ingest_test:0,V.bazel_test:0,G:0,C3:0 "
+        f"gates=PASS tree=unchanged dir={g2}"), r.stdout + r.stderr
+    assert not (g2 / "driver-cap").exists()
+    phases = [l.split("\t")[0] for l in
+              (g2 / "driver" / "phases.tsv").read_text().splitlines()]
+    assert phases == ["CAP.pytest", "CAP.bazel_test", "V.pytest",
+                      "V.execute_test", "V.ingest_test", "V.bazel_test", "G",
+                      "C3"], phases
+    steps = [l.split(" ", 2)[2] for l in
+             (g2 / "driver" / "steps.log").read_text().splitlines()]
+    i = next(n for n, l in enumerate(steps) if l.startswith("END   CAP.bazel_test"))
+    assert steps[i + 1] == "pause 60 s before V" and \
+        steps[i + 2].startswith("START V.pytest"), steps
+    assert "pause 60 s before C3" in steps, steps
+    assert (tmp_path / "sleeps.log").read_text().split() == ["60", "60"]
+    sec = _machine_sections(g2 / "driver" / "machine-state.txt")
+    for label in ("start", "before CAP.pytest", "after CAP.bazel_test"):
+        assert "zprint iokit.OSSet: could not be read (rc=1: zprint: " \
+            "insufficient privileges)" in sec[label], sec
+    names = [c.split(" | ")[0] for c in _cells(log)]
+    assert names.index("bazel shutdown") < names.index("pytest"), names
+    assert not lock.exists()
+
+
+def test_relprep_e_rc_gate_run_term_in_the_pause_acts_at_once(tmp_path):
+    """A TERM during the 60 s pause before C3 aborts at once (the pause
+    sleeps in the background; before round 4 a foreground `sleep 60`
+    delayed the trap until it ended): ABORTED, C3 never starts, the lock is
+    freed."""
+    root, lock, plugin, g = _rc_root(tmp_path)
+    env = _rc_env(tmp_path, FAKE_SLEEP_REAL="1")
+    p = _start(["bash", str(root / "scripts/release/rc_gate_run.sh"),
+                str(plugin), RC_GD, "G,C3"], env)
+    try:
+        steps = g / "driver" / "steps.log"
+        assert _wait_for(lambda: steps.exists() and "pause 60 s before C3" in
+                         steps.read_text(), 60), _stop(p)
+        t0 = time.time()
+        os.kill(p.pid, signal.SIGTERM)
+        out = p.communicate(timeout=20)[0]
+        assert time.time() - t0 < 15, out
+        last = [l for l in out.splitlines() if l.strip()][-1]
+        assert last == (f"RC_GATE_DONE overall=ABORTED phases=G:0 gates=PASS "
+                        f"tree=unchanged dir={g}"), out
+        assert not (tmp_path / "c3.started").exists(), out
+        assert not lock.exists(), out
+    finally:
+        _stop(p)
+
+
+def test_relprep_e_rc_gate_run_phases_inherit_what_bash_gives(tmp_path):
+    """The process-group wrapper changes nothing but the group: a phase sees
+    SIGPIPE at its default disposition (`yes | head -1` -> 141) and no
+    locale variable the launch did not have (the Python wrapper before round
+    4 left SIGPIPE ignored -- 1, "Broken pipe" -- and added LC_CTYPE=C.UTF-8
+    under env -i), and SIGINT / SIGQUIT at their default, as a stage run in
+    the foreground by 0.11.9's chain.sh (bash starts a background job with
+    both ignored; before round 5 every phase ran with them ignored)."""
+    root, lock, plugin, g = _rc_root(tmp_path)
+    rc, last, out = _rc(root, plugin, "G,C3", env=_rc_env(tmp_path))
+    assert rc == 0, out
+    probes = [c for c in _cells(tmp_path / "calls.log") if c.startswith("probe")]
+    assert probes == [
+        f"probe {who} pipe=141 lc_ctype=UNSET lc_all=UNSET lang=UNSET "
+        f"int=DEFAULT quit=DEFAULT"
+        for who in ("run_gates", "stage_c3")], probes
+    steps = (g / "driver" / "steps.log").read_text()
+    pg = int(steps.split("(process group ")[1].split(")")[0])
+    assert f"START G -> {g}/driver/gates.log (process group {pg})" in steps, steps
+
+
+# ---- round 5: the real caffeinate, stale flight logs, a TERM in the wait ---
+
+def test_relprep_e_launch_through_the_real_caffeinate_ends(tmp_path):
+    """The documented launches go through the REAL /usr/bin/caffeinate (a
+    power assertion for a second): `caffeinate -ims bash rc_gate_run.sh`
+    for CAP and for V,G,C3, and step 11's `caffeinate -ims bash
+    stage_c3.sh`.  caffeinate runs the command in its own pid and forks a
+    helper that becomes a CHILD of the driver (of the stage) and lives as
+    long as it does: each must still end, print its last line and free the
+    lock (before round 5 release() and c3_unlock waited for that helper
+    forever, the lock held; the stub caffeinate could not show it)."""
+    caf = "/usr/bin/caffeinate"
+    if not os.access(caf, os.X_OK):
+        pytest.skip("no /usr/bin/caffeinate")
+    root, lock, plugin, g = _rc_root(tmp_path)
+    (root / "tests" / "test_gc_hook.py").write_text(STUB_CAP_TEST)
+    _commit_all(root, "the real-cap test")
+    rcs = str(root / "scripts/release/rc_gate_run.sh")
+    for phases, want in (("CAP", "phases=CAP.pytest:0,CAP.bazel_test:0 "),
+                         ("V,G,C3", "phases=V.pytest:0,")):
+        p = _start([caf, "-ims", "bash", rcs, str(plugin), RC_GD, phases],
+                   _rc_env(tmp_path))
+        try:
+            out = p.communicate(timeout=90)[0]
+        finally:
+            _stop(p)
+        last = [l for l in out.splitlines() if l.strip()][-1]
+        assert p.returncode == 0 and last.startswith(
+            f"RC_GATE_DONE overall=PASS {want}"), out
+        assert "lock KEPT" not in out and not lock.exists(), out
+
+    croot, clock, cplugin = _c3_root(tmp_path / "c3")
+    st = str(croot / "scripts" / "model_bench" / "stage_c3.sh")
+    env = _c3_env(tmp_path / "c3", cplugin, METALJAX_GATE_IDENTITY=C3_IDENT)
+    p = _start([caf, "-ims", "bash", st, "row9", str(tmp_path / "c3" / "gate")],
+               env)
+    try:
+        out = p.communicate(timeout=90)[0]
+    finally:
+        _stop(p)
+    assert p.returncode == 0 and "STAGE C3 END [row9] failed_cells=0" in out, out
+    assert "kept while children still run" not in out and not clock.exists(), out
+    assert len(_cells(tmp_path / "c3" / "cells.log")) == 1
+
+
+def test_relprep_d_stage_c3_never_waits_on_a_stale_flight_log(tmp_path):
+    """c3_models_gone counts a flight log's pid only while it is still that
+    cell's model: a stale flight log in the gate directory (an earlier run
+    into the same G; pids wrap every 20-35 min) naming a pid that now
+    belongs to a LIVE scripts/model_bench/ process started after the log,
+    or naming the stage itself (a wrapper that wrote it, then exec'd the
+    stage), does not make the stage wait (before round 5 it waited forever,
+    holding the lock)."""
+    root, lock, plugin = _c3_root(tmp_path)
+    st = str(root / "scripts" / "model_bench" / "stage_c3.sh")
+    gd = tmp_path / "gate"
+    (gd / "c3").mkdir(parents=True)
+    env = _c3_env(tmp_path, plugin, METALJAX_GATE_IDENTITY=C3_IDENT)
+    stale = gd / "c3" / "old-cell-1122-010101-flight.log"
+    stale.write_text("# guard budget_gb=80 pid=0 cmd=x\n")
+    time.sleep(1.5)                     # the pid is reused after the log
+    other = subprocess.Popen(["bash", "-c", "while :; do /bin/sleep 1; done",
+                              "scripts/model_bench/monitor-loop"])
+    try:
+        with open(stale, "w") as f:     # (the same file: its birth stays)
+            f.write(f"# guard budget_gb=80 sys_gb=100 rss_gb=110 period=1 "
+                    f"pid={other.pid} cmd=x\n")
+        r = subprocess.run(["bash", st, "row9", str(gd)], capture_output=True,
+                           text=True, env=env, timeout=60)
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert other.poll() is None     # it was alive all along
+    finally:
+        other.kill()
+        other.wait()
+    driver = (gd / "c3" / "driver.log").read_text()
+    assert "WAIT before" not in driver, driver
+    assert len(_cells(tmp_path / "cells.log")) == 1
+    assert not lock.exists()
+    # a flight log naming the stage's own pid (written by its wrapper)
+    gd2 = tmp_path / "gate2"
+    wrap = ('mkdir -p "$1/c3"; echo "# guard budget_gb=80 sys_gb=100 rss_gb=110 '
+            'period=1 pid=$$ cmd=x" > "$1/c3/self-1122-010101-flight.log"; '
+            'exec bash "$2" row9 "$1"')
+    r = subprocess.run(["bash", "-c", wrap, "_", str(gd2), st],
+                       capture_output=True, text=True, env=env, timeout=60)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "WAIT before" not in (gd2 / "c3" / "driver.log").read_text()
+    assert not lock.exists()
+
+
+def test_relprep_d_stage_c3_term_in_the_model_wait_keeps_the_lock(tmp_path):
+    """A standalone stage (it holds its own lock) TERMed while it waits for
+    a model orphaned by a hand-KILLed mem_guard.sh: the stage's exit waits
+    for that model before it frees the lock, and no later cell starts
+    (before round 5 the lock went at once, the model still loaded and
+    unguarded: it is no child of the stage, so c3_unlock did not see it)."""
+    root, lock, plugin, g = _rc_c3_root(tmp_path)
+    st = str(root / "scripts" / "model_bench" / "stage_c3.sh")
+    log = tmp_path / "cells.log"
+    gd = tmp_path / "gate"
+    env = _c3_env(tmp_path, plugin, METALJAX_GATE_IDENTITY=C3_IDENT,
+                  FAKE_MODEL_SECS="15")
+    p = _start(["bash", st, "row9,row8", str(gd)], env)
+    try:
+        spec = "r1-distill-32b"
+        assert _wait_for(lambda: any(spec in c for c in _cells(log)), 60), \
+            _stop(p)
+        found = []
+        assert _wait_for(lambda: found.append(_guard_pid(
+            "mem_guard.sh 80 ", f"/{gd.name}/c3/{spec}-")) or
+            found[-1] is not None, 10), _stop(p)
+        os.kill(found[-1], signal.SIGKILL)       # the guard only, by hand
+        drv = gd / "c3" / "driver.log"
+        assert _wait_for(lambda: drv.exists() and "WAIT before row8" in
+                         drv.read_text(), 30), _stop(p)
+        os.kill(p.pid, signal.SIGTERM)           # the stage
+        time.sleep(4)
+        model_done = lambda: any(c.startswith(f"model exit {spec} (done)")
+                                 for c in _cells(log))
+        assert not model_done() and lock.is_dir() and \
+            "stage_c3.sh" in (lock / "owner").read_text(), \
+            "lock freed while the orphaned model was loaded"
+        out = p.communicate(timeout=60)[0]
+        calls = _cells(log)
+        done = [c for c in calls if c.startswith(f"model exit {spec} (done)")]
+        assert len(done) == 1 and "stage_c3.sh" in done[0], calls  # in the hold
+        assert not any("qwen36-35b-a3b" in c for c in calls), calls  # no row 8
+        assert not lock.exists(), out
+    finally:
+        _stop(p)

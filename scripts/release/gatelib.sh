@@ -238,10 +238,41 @@ gate_recheck_plugin() {  # step-name
 # ---- machine lock -------------------------------------------------------
 # The convention for GPU-exclusive work on this machine (same protocol as
 # scripts/model_bench/final_run.sh).  NOT used by model_gate.sh: final_run.sh
-# takes the lock per cell itself, and an outer holder would deadlock it.
-# Set METALJAX_GATE_LOCK=0 to skip (e.g. when the caller already holds it).
+# takes the lock per cell itself.  Set METALJAX_GATE_LOCK=0 to skip (when the
+# caller already holds it); final_run.sh honours the same switch, so one
+# outer hold can cover every step of run_gates.sh.  The switch takes 0 or 1
+# (unset = 1) and nothing else, and 0 only while a lock with an owner file
+# exists whose owner is a CALLER of this step -- the owner file's first field
+# (the holder's pid) is this process or one of its ancestors, as
+# scripts/model_bench/c3_lock.sh's c3_switch_check: a typo, or a 0 typed
+# outside a lock-holding script, would run the step with no lock, or beside
+# another job that holds it.  A refusal exits the step (2).
 gate_lock() {
-  [ "${METALJAX_GATE_LOCK:-1}" = "1" ] || { gate_say "lock: disabled"; return 0; }
+  case "${METALJAX_GATE_LOCK:-1}" in
+    1) ;;
+    0) local owner op p mine
+       if [ -d "$MJ_LOCK" ] && [ -s "$MJ_LOCK/owner" ]; then
+         owner=$(head -1 "$MJ_LOCK/owner" 2>/dev/null); op=${owner%% *}; p=$$; mine=0
+         while [ -n "$p" ] && [ "$p" -gt 1 ] 2>/dev/null; do   # (pid 1 is never a caller)
+           [ "$p" = "$op" ] && { mine=1; break; }
+           p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
+         done
+         if [ "$mine" = 1 ]; then
+           gate_say "lock: held by the caller ($owner)"
+           return 0
+         fi
+         gate_say "ERROR: METALJAX_GATE_LOCK=0 but $MJ_LOCK is held by '$owner'," \
+                  "not by a caller of this step (0 = a caller holds the machine lock;" \
+                  "unset it to take the lock here)"
+         exit 2
+       fi
+       gate_say "ERROR: METALJAX_GATE_LOCK=0 but nobody holds $MJ_LOCK" \
+                "(0 = the caller holds the machine lock; unset it to take the lock here)"
+       exit 2 ;;
+    *) gate_say "ERROR: METALJAX_GATE_LOCK=$METALJAX_GATE_LOCK" \
+                "(0 = the caller holds the machine lock, 1 or unset = take it here)"
+       exit 2 ;;
+  esac
   local waited=0
   until mkdir "$MJ_LOCK" 2>/dev/null; do
     if [ $waited -eq 0 ]; then gate_say "lock: waiting for $MJ_LOCK ..."; fi

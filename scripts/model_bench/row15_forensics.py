@@ -282,6 +282,8 @@ def main():
     emit({"probe": "run", "bench": args.bench, "layers": layers,
           "prefill_len": prefill_len, "load_s": load_s,
           "plugin": os.environ.get("METALJAX_PLUGIN_PATH", "(stage1 default)"),
+          # the release gate's identity (stage_c3.sh row15d checks it)
+          "gate_identity": os.environ.get("METALJAX_GATE_IDENTITY"),
           "metaljax_file": metaljax.__file__,
           "metaljax_version": getattr(metaljax, "__version__", "?")})
 

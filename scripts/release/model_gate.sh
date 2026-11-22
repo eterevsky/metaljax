@@ -16,12 +16,17 @@
 #       that newly fail
 #
 # LOCKING: this wrapper deliberately takes NO lock.  final_run.sh grabs
-# /tmp/metaljax-bench.lock around EVERY cell and releases between cells —
-# that per-cell protocol is the design, and an outer holder would deadlock
-# it.  final_run.sh already runs its cells strictly sequentially; we run it
-# once, in the foreground, and never in parallel with anything else.
+# /tmp/metaljax-bench.lock around EVERY cell and releases between cells,
+# unless METALJAX_GATE_LOCK=0 (exported by a caller that holds the lock for
+# the whole gate, as for steps 2 and 3): then it takes none and runs every
+# cell inside the caller's hold.  (Before that switch an outer holder
+# deadlocked final_run.sh, and per-cell takes let other jobs run between
+# cells.)  final_run.sh runs its cells strictly sequentially; we run it once,
+# in the foreground, and never in parallel with anything else.
 #
-# Wall time: 2-4 h (gpt-oss-20b alone loads for ~8 min).
+# Wall time: 22.2 min at 0.11.9 (release-gate/2026-09-27/steps.tsv).  The
+# big-memory rows (8, 9, 10, 12, 15, 17, 21) are not in final_run.sh and
+# not judged here: scripts/model_bench/stage_c3.sh measures them.
 #
 # --smoke SKIPS final_run.sh entirely and exercises the merge + compare +
 # table code against the existing ~/.cache/metaljax-bench/logs/final_run.jsonl*

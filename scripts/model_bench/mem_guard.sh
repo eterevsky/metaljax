@@ -58,7 +58,13 @@ PERIOD=${GUARD_PERIOD:-0.5}
 
 "$@" &
 CHILD=$!
-trap 'kill -TERM $CHILD 2>/dev/null; exit 130' INT TERM
+# Interrupted (a killed gate, an abort): stop the child the way fire() does
+# (TERM, KILL after 5 s) and WAIT for it, so this script never exits while
+# its model is still loaded -- the callers keep the machine lock exactly as
+# long as this script lives (stage_c3.sh, rc_gate_run.sh).
+trap 'kill -TERM $CHILD 2>/dev/null; ( sleep 5; kill -KILL $CHILD 2>/dev/null ) & K=$!
+      wait $CHILD 2>/dev/null; RC=$?; kill $K 2>/dev/null
+      echo "# interrupted: child exit=$RC" >> "$LOG" 2>/dev/null; exit 130' INT TERM
 
 mkdir -p "$(dirname "$LOG")"
 : > "$LOG"

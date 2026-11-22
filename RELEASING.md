@@ -70,8 +70,35 @@ cd plugin-native && METALJAX_TEST_BUFFER_CAP=real \
 
 That costs the machine ~1.7 GB of kernel memory until the next reboot (17 cap
 children and one fill); `zprint iokit.OSSet` shows the pool it draws on
-(~1.28M records is all of it), so reboot before the overnight gates if it
-is already high.
+(~1.28M records is all of it).
+
+**For a release candidate they run FIRST, before the gate** (Oleg,
+2026-11-22: "Rather run them first, while I'm next to the machine."):
+
+1. the release candidate is frozen (its bundle `P`);
+2. with Oleg at the machine, the real-cap tests run on `P` as an
+   invocation of their own, `scripts/release/rc_gate_run.sh "$P"
+   "$GATE_DATE" CAP` (the launch line below, phase list `CAP`): under the
+   machine lock, with the identity check, `zprint iokit.OSSet` before and
+   after, and `bazel shutdown` at the end; its logs go to
+   `<gate dir>/driver-cap/`; to abort it, `kill -TERM <driver pid>` (the
+   first line of `driver-cap/steps.log`), then `bazel shutdown` in
+   `plugin-native`, as "To abort" below;
+3. recommended: Oleg reboots. That frees the 1.7 GB the big model rows'
+   envelopes do not budget for. A reboot wipes `/tmp` — the machine lock
+   directory with it, and the session scratchpads; the frozen bundle, the
+   gate directory and the bazel output bases survive;
+4. the gate proper runs afterwards, unattended: `rc_gate_run.sh "$P"
+   "$GATE_DATE" V,G,C3 [rows]` into the same gate directory (its logs in
+   `<gate dir>/driver/`; the CAP run does not block it; `CAP,V,G,C3` for
+   that `GATE_DATE` is refused, CAP having run already). Its
+   `machine-state.txt` starts with `zprint iokit.OSSet`, which shows the
+   pool is low again after the reboot.
+
+Without the reboot the same hold may be `CAP,V,G,C3` instead: CAP first,
+the 60 s pause, then the rest; the gate report then says the gate ran with
+the leftover. Outside a release candidate (a change to the cap's recovery
+paths) the two commands above are enough.
 
 ### 2–4. Release gates (overnight, one command)
 
@@ -94,13 +121,111 @@ exits 0; after re-running one step, the gate's verdict is
 above), over every step's record in that directory. One gate directory
 measures ONE identity: a step refuses (exit 2) a directory whose
 `plugin.txt` holds another binary's records — after a re-freeze use
-`GATE_DATE=<date>-<tag>`. Budget **6–8 h**.
+`GATE_DATE=<date>-<tag>`. Budget **about 1-1.5 h**: 0.11.9's run took 64 min
+(jax 24.0 min, texmo 17.8 min, models 22.2 min; its `steps.tsv`), and
+0.12.0a1's jax step 35.7 min.
+
+**The overnight run of a release candidate is ONE machine-lock hold** over
+the local suites (step 1), this command and the big-memory model rows,
+driven by `scripts/release/rc_gate_run.sh` from a clean environment, as a
+background job of the main agent's own Bash tool (`run_in_background`, so
+the agent is told when it exits; a workflow-hosted agent kills its
+background children):
+
+```bash
+env -i HOME="$HOME" PATH="$PATH" USER="$USER" TMPDIR="${TMPDIR:-/tmp}" \
+  nohup bash scripts/release/rc_gate_run.sh "$P" "$GATE_DATE" V,G,C3 \
+  > ~/.cache/metaljax-bench/logs/release-gate/rc-"$GATE_DATE".out 2>&1
+```
+
+(no trailing `&`: the Bash tool backgrounds it; `nohup` keeps a hangup from
+aborting the run; no outer `caffeinate`: the driver keeps the machine awake
+itself, and a launch through one still ends since fix round 5, when the
+driver stopped waiting for caffeinate's helper.) The real-cap run of step 1
+comes BEFORE it, with Oleg at
+the machine: the same line with the phase list `CAP` (output
+`rc-"$GATE_DATE"-cap.out`), then the recommended reboot (step 1). Phases
+always run in the order CAP, V, G, C3; CAP only when named.
+
+It refuses (exit 2, nothing run) an inherited `RELEASE_GATE_DIR` /
+`GATE_DATE` / measured knob, and other variables that move a download or a
+measurement (`XDG_*` — huggingface_hub's cache is
+`$XDG_CACHE_HOME/huggingface` —, `LC_*`, `LANG`, `BASH_ENV`, `ENV`,
+`BASH_FUNC_*`, `SHELLOPTS`, `BASHOPTS`, `CDPATH`, `GLOBIGNORE`, `GIT_DIR` &
+co., proxies, CA bundles, …: a deny-list; the `env -i` launch is what makes
+the environment clean), battery power, a plugin outside a frozen bundle,
+tracked changes, an existing gate directory or driver directory, a phase
+list with blanks or empty items, CAP for a `GATE_DATE` whose `driver-cap/`
+exists (CAP once per boot), a bad C3 row list; keeps the
+machine awake (`caffeinate -ims -w <pid>`); takes the lock once (a 2 ms
+waiter that writes the owner file itself) and runs every phase with
+`METALJAX_GATE_LOCK=0`, each in a process group of its own (made by
+`/usr/bin/perl`, which also puts SIGINT / SIGQUIT back to their default —
+bash starts a background job with both ignored — so a phase starts as
+0.11.9's chain.sh started its stages, in the foreground); checks the
+identity over the four step interpreters inside the hold; shuts the bazel
+server down after `bazel test`; pauses 60 s after CAP and before C3 (as
+0.11.9's chain did); logs every phase's time, exit code, process group and
+the machine's memory, power and bazel servers around it, and `zprint
+iokit.OSSet` at the start and around CAP (one that cannot be read says so),
+to `<gate dir>/driver/` — `<gate dir>/driver-cap/` for a run of CAP alone,
+so the gate after it is not refused; continues past a failed phase; once
+HEAD or the tracked tree moved, starts no later phase; its last line is
+`RC_GATE_DONE overall=<PASS|FAIL|ABORTED> phases=… gates=… tree=… dir=…`.
+
+**To abort: `kill -TERM <driver pid>` and nothing else** (the pid is in the
+first line of `<gate dir>/driver/steps.log`, `<gate dir>/driver-cap/steps.log`
+for the CAP run). The driver TERMs the running
+phase's process group, waits until no process of it is left (mem_guard.sh
+and the stage_c3 scripts wait for their model to exit), starts no later
+phase, frees the lock and prints `RC_GATE_DONE overall=ABORTED …`; further
+signals are ignored meanwhile. The abort may take up to about two minutes to
+complete (a model unloading — mem_guard.sh KILLs it after 5 s —, then, during
+C3, the stage's 60 s wait after a model; the identity probe); in the 60 s
+pause it acts at once. Never kill workload
+scripts by name first, and never KILL `mem_guard.sh` or a cell script: a
+killed `run_gates.sh` or `stage_c3.sh` orphans what runs under it. Then
+check that nothing of the group is left (`ps -axo pid,pgid,command | awk -v
+g=<pgid> '$2 == g'`, the pgid is the `process group` of the phase's START
+line) and that the lock is gone. After an abort during CAP or V run `bazel
+shutdown` in `plugin-native` (an abort skips the phase's own `bazel
+shutdown`, and the test actions belong to the bazel server, outside the
+phase group) and check that no bazel test action is left. Keep
+the Claude app and the main agent's session open until `RC_GATE_DONE`: a
+session end may abort the run, or KILL the driver and leave a stale lock.
+
+**A stale lock** (no `RC_GATE_DONE` line at all: the driver is still running
+— `ps -p <driver pid>` first — or was killed with KILL; a KILLed driver's
+phases run on to their end under its token).
+Remove `/tmp/metaljax-bench.lock` only when BOTH hold:
+
+- (a) no process of the run is left: for every `START` line of
+  `steps.log`, `ps -axo pid,pgid,command | awk -v g=<pgid> '$2 == g'` is
+  empty, and `pgrep -fl 'final_run|run_gates|stage_c3|c3_|mem_guard|run_bench|adapter_|run_model'`
+  lists nothing of it;
+- (b) either the owner's pid (the first field of `…/owner`) is dead
+  (`ps -p <pid>` finds nothing), or there is no owner file, it is still
+  missing 10 s later, and no lock-taking job is running (the same `pgrep`):
+  a lock without an owner file is not by itself stale — every take writes
+  the owner just after its `mkdir`, and older scripts take the lock with a
+  plain `mkdir`.
+
+Then `rm -f /tmp/metaljax-bench.lock/owner; rmdir /tmp/metaljax-bench.lock`,
+and say so in the run log.
 
 Cheap plumbing check before trusting an overnight run:
 
 ```bash
-scripts/release/run_gates.sh --smoke      # ~15 min, filtered/skipped workloads
+scripts/release/run_gates.sh --smoke      # under a minute (12 s on 2026-11-22), filtered/skipped workloads
 ```
+
+The smoke proves the plumbing (every step writes its record, `summary.py`
+consolidates, the exit code follows the verdict), not the tree: its overall
+verdict can read REGRESSION on a healthy binary. Its texmo leg times ONE
+sub-millisecond config, cold (2026-11-22: 0.339 ms against 0.311-0.313 in six
+standalone re-draws on the same binary), and its model leg audits whatever
+`B/logs/final_run.jsonl` the last battery left (on 2026-11-22: 0.11.9's, whose
+row 7 read 16.6 against the ledger's 13.2). Read the per-step records.
 
 Individual steps (each is also fire-and-forget on its own, and each accepts
 `--smoke`):
@@ -196,7 +321,7 @@ turn into skips loses coverage at the subtest level: the baseline carries
 `sub_executed` / `sub_skipped` per file.
 `scripts/release/gatetools_test.py` is the tooling's self-test (no GPU).
 
-#### Step 3 — texmo (`scripts/release/texmo_gate.sh`, ~2 h)
+#### Step 3 — texmo (`scripts/release/texmo_gate.sh`, ~18 min)
 
 1. `plugin-native/texmo_gate.py benchmarks/texmo-suite.csv` — whole-model
    correctness vs jax-CPU over every suite configuration, through the
@@ -232,7 +357,7 @@ native arm (`TEXMO_SUITE_ANCHOR`).
 
 Commit the new topconfs JSONL under `notes/data/`.
 
-#### Step 4 — models (`scripts/release/model_gate.sh`, 2–4 h)
+#### Step 4 — models (`scripts/release/model_gate.sh`, ~22 min at 0.11.9)
 
 Wraps `scripts/model_bench/final_run.sh`, then audits:
 
@@ -255,7 +380,13 @@ Wraps `scripts/model_bench/final_run.sh`, then audits:
 
 **Locking:** `final_run.sh` grabs `/tmp/metaljax-bench.lock` per cell (owner
 file; it only ever removes a lock it holds) — the wrapper deliberately adds no
-outer lock (it would deadlock). Nothing else may touch the GPU while it runs.
+outer lock. With `METALJAX_GATE_LOCK=0` (a caller holding the lock for the
+whole gate, the same switch steps 2 and 3 honour) it takes none, so one outer
+hold covers the battery and nothing can run between its cells; 0 is accepted
+only while the lock's owner pid is the script or one of its ancestors (as
+in steps 2 and 3 and the big-row scripts since fix round 5: a 0 beside
+another job's lock is refused). Nothing else
+may touch the GPU while it runs.
 `final_run.sh` runs the scripts of its own tree and prints each cell's
 environment; the identity's Python side is hashed for all three venvs it uses.
 
@@ -264,6 +395,45 @@ it (the wrapper rotates the old side file away first). Its old trailing texmo
 re-baseline is gone (step 3 owns the sweep); the wrapper still guards the
 retired anchor `notes/data/texmo-topconfs-final.jsonl` against being
 rewritten.
+
+#### The big-memory rows (`scripts/model_bench/stage_c3.sh`, ~55 min at 0.11.9)
+
+Rows 8, 9, 10, 12, 15, 17 and 21 are not in `final_run.sh` and step 4 does
+not judge them. `stage_c3.sh [rows] <gate dir>` measures them on the same
+bundle, one guarded process per cell, each at the envelope Oleg approved
+(mem_guard budget, system / RSS guards, governor, stream throttle,
+compile-bytes cap, settle prechecks and sleeps, decode lengths,
+METALJAX_DEBUG: the 0.11.9 stage C3's, set per cell; an inherited one is
+refused), then row 7's two standalone re-draws (`c4r7`; `c4r3` and `c4r17b`
+on request). The maxtext rows run on `maxtext/venv012`. Row 20 is excluded
+(2026-09-28) and does not exist there. Records and logs go to
+`<gate dir>/c3/`, indexed in `cells.tsv` (time, tag, bench id, exit status,
+outcome, identity, record, flight log); every record carries
+`METALJAX_GATE_IDENTITY`. The outcome is `ok` or why the cell has no
+number (`NO RECORD`, `NO NUMBER: ok=false …` — run_bench.py exits 0 on a
+RESOURCE_EXHAUSTED —, `NO NUMBER: no RESULT line`, `IDENTITY …`); such a
+cell, or one that exited non-zero, fails the stage (exit 1, `CELL <tag> NOT
+OK` in `c3/driver.log`). The cells are judged by hand against `models.md`'s
+last release column, > 10 % slower = regressed, as in
+`notes/release-gates-0.11.9.md` "Stage C3"; a guard kill or a clean
+RESOURCE_EXHAUSTED is a no-panic data point, never a pass. `rc_gate_run.sh`
+runs it as phase `C3` inside its hold; on its own it takes the lock for the
+whole stage (`METALJAX_GATE_LOCK=0` only when a caller of the script holds
+it: refused when no lock with an owner exists, or when the owner's pid is
+not the script or one of its ancestors — another job's lock). No script of
+the stage exits while its cell's model is loaded, so a killed stage never
+frees the lock early; and before each cell, and before it ends, the stage
+waits until no model process of an earlier cell is left (the pid in its
+flight log's header, counted only while it is still that process: a
+`scripts/model_bench/` command, not the stage or an ancestor of it, started
+no later than the flight log — pids wrap every 20-35 min, and a stale log of
+an earlier run into the same gate directory must not hang the stage), then
+60 s more when it did wait, so a `mem_guard.sh` or cell script KILLed by
+hand does not start the next cell beside a loaded model; the stage's own
+exit (a TERM included) waits the same way before it frees a lock it took.
+`mem_guard.sh` KILLed in the milliseconds between starting its model and
+writing the flight log's header leaves a model no log names: one more
+reason never to KILL it.
 
 ### 4.5 Docs
 
@@ -439,7 +609,7 @@ and `TEXMO_PREV_RELEASE=` empty):
 |---|---|---|
 | `METALJAX_PLUGIN_PATH` | none — required | the plugin inside the frozen release bundle; every gate step refuses to run unless `scripts/release/plugin_identity.py check --probe` finds every library the plugin loads, and its mlx.metallib, inside the bundle, statically AND as dyld really loads it in each step interpreter; the identity (plugin + MLX + metallib + the metaljax Python files the step's interpreter resolves) is logged to `$GATE_DIR/plugin.txt`, re-checked after each step, and compared across steps by summary.py |
 | `METALJAX_PLUGIN_SHA256` / `METALJAX_GATE_IDENTITY` | set by gatelib | pin the expected digest / identity for later steps |
-| `METALJAX_GATE_LOCK` | 1 | take `/tmp/metaljax-bench.lock` around steps 2 and 3 |
+| `METALJAX_GATE_LOCK` | 1 | take `/tmp/metaljax-bench.lock` around steps 2 and 3 and per cell in `final_run.sh`; `0` = the caller holds it for the whole run (accepted only while a lock with an owner file exists whose owner pid is the script or one of its ancestors, in every script since fix round 5); any value but 0 / 1 is refused |
 | `TEXMO_PREV_RELEASE` | `notes/data/texmo-topconfs-2026-09-27.jsonl` (0.11.9 gate) | the only TEXMO_ variable a release gate may inherit, and only EMPTY: turns the last-release comparison OFF, reported as WARN; move the default in `texmo_gate.sh` (and `texmo_gate_report.py` DEFAULT_REFS) after a release ships |
 | `RELEASE_GATE_DIR` | `~/.cache/metaljax-bench/logs/release-gate/<date>` | where every gate artifact goes |
 | `GATE_DATE` | today | just the directory name (use for re-runs: `2026-08-04-rerun`) |

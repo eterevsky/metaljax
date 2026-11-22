@@ -35,6 +35,12 @@
 set -uo pipefail
 HERE=$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")
 . "$HERE/gatelib.sh"
+# Every step runs in its own process and re-sources gatelib.sh, which takes
+# GATE_DATE from `date` when it is not in the environment: without these
+# exports a run started before midnight put the steps that start after it
+# into the next day's directory (their records missing here: ERROR).
+export GATE_DATE
+export RELEASE_GATE_DIR=$GATE_DIR
 
 SMOKE=""
 ONLY=""

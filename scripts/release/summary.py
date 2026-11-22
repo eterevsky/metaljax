@@ -340,7 +340,14 @@ def main():
                 for k, v in (p["interpreters"] or {}).items())
             for p in plugins) + f". Loader sha256 `{p0['loader_sha256'][:16]}`.")
         L.append("")
-        envs = {json.dumps(p["env"], sort_keys=True) for p in plugins}
+        # the three variables gatelib.sh itself exports after the first
+        # step's check are left out here as in the listing below; with them
+        # every gate read "differs between steps"
+        pinned = ("METALJAX_PLUGIN_PATH", "METALJAX_PLUGIN_SHA256",
+                  "METALJAX_GATE_IDENTITY")
+        envs = {json.dumps({k: v for k, v in (p["env"] or {}).items()
+                            if k not in pinned}, sort_keys=True)
+                for p in plugins}
         L.append("Environment at each step start (the recorded families -- "
                  "METALJAX_ MJDBG_ MLX_ JAX_ XLA_ DYLD_ TEXMO_ MODEL_ BENCH_ "
                  "KERAS_ MAXTEXT_ CHECK_TOL; refused unless allowlisted in "
