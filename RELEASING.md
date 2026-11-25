@@ -70,7 +70,16 @@ cd plugin-native && METALJAX_TEST_BUFFER_CAP=real \
 
 That costs the machine ~1.7 GB of kernel memory until the next reboot (17 cap
 children and one fill); `zprint iokit.OSSet` shows the pool it draws on
-(~1.28M records is all of it).
+(~1.28M records is all of it).  At the real cap `buffer_layout_test` still
+re-executes itself under the interposer, with Metal's cap left alone: its
+host transfers at the cap need the interposer's switch that refuses Metal's
+no-copy wraps (a wrap is not counted against the cap), and it fails if the
+interposer is missing or lowered the cap after all.  Its pass line is
+`PASS: 335 checks, 0 failures` after `limit: filling a cap of 499000
+(Metal's own, ...)`.  `--test_env=METALJAX_TEST_BUFFER_CAP=real-dry` checks
+that setup (the interposer in the process, Metal's own cap, the switch)
+without filling the cap; it is not the real-cap run, and its last line says
+so.
 
 **For a release candidate they run FIRST, before the gate** (Oleg,
 2026-11-22: "Rather run them first, while I'm next to the machine."):

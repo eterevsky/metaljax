@@ -186,6 +186,20 @@ int NoCopyRefused() {
   return n == nullptr ? -1 : __atomic_load_n(n, __ATOMIC_RELAXED);
 }
 
+// Whether rsrc_limit_interpose.dylib is in this process (a symbol lookup
+// only: nothing of it runs).
+bool InterposerLoaded() {
+  return dlsym(RTLD_DEFAULT, "metaljax_test_refuse_nocopy") != nullptr;
+}
+
+// How many lookups of Metal's cap the interposer answered (-1 without it):
+// 0 when METALJAX_TEST_RSRC_LIMIT was not set, i.e. the cap is Metal's own.
+int RsrcLimitAnswers() {
+  const int* n = static_cast<const int*>(
+      dlsym(RTLD_DEFAULT, "metaljax_test_rsrc_limit_answers"));
+  return n == nullptr ? -1 : __atomic_load_n(n, __ATOMIC_RELAXED);
+}
+
 // A one-argument StableHLO program, compiled by the client the way the C
 // API's wrapper hands it one (a parsed module).  Null on failure, reported.
 std::unique_ptr<xla::PjRtLoadedExecutable> CompileText(
@@ -239,21 +253,46 @@ int64_t ActiveWhen(const std::function<bool(int64_t)>& ok) {
 // METALJAX_TEST_BUFFER_CAP=real asks for Metal's own.
 constexpr size_t kLoweredCap = 49900;
 
-bool RealCapAsked() {
+// METALJAX_TEST_BUFFER_CAP: unset (or anything else) = the lowered cap;
+// `real` = Metal's own cap, filled (~92 MB of kernel memory until a reboot:
+// RELEASING.md step 1, with Oleg at the machine); `real-dry` = real mode's
+// SETUP only -- the re-execution under the interposer with Metal's cap left
+// alone, the interposer's no-copy switch, one transfer through it off the
+// cap -- and NO fill, so that setup can be checked at no cost to the machine.
+// A real-dry run says so in its last line; it is not the real-cap run.
+enum class CapMode { kLowered, kReal, kRealDry };
+
+CapMode CapModeAsked() {
   const char* mode = std::getenv("METALJAX_TEST_BUFFER_CAP");
-  return mode != nullptr && std::string(mode) == "real";
+  if (mode == nullptr) return CapMode::kLowered;
+  if (std::string(mode) == "real") return CapMode::kReal;
+  if (std::string(mode) == "real-dry") return CapMode::kRealDry;
+  return CapMode::kLowered;
 }
 
-// Re-execute this binary under rsrc_limit_interpose.dylib (the file's header
-// says why a test must not fill Metal's real cap), once, before MLX has read
-// its resource limit: with METALJAX_TEST_RSRC_LIMIT set, the process already
-// is that re-execution -- or a run by hand under the interposer.  The library
-// is METALJAX_TEST_INTERPOSER (bazel test: a runfiles path, relative to the
-// test's working directory), else the one bazel built beside this binary or
-// in its runfiles.  Returns only when it could not re-execute, which the cap
-// check before the fill reports as a failure.
-void LowerTheCap(char** argv) {
-  if (RealCapAsked() || std::getenv("METALJAX_TEST_RSRC_LIMIT") != nullptr)
+// Re-execute this binary under rsrc_limit_interpose.dylib, once, before MLX
+// has read its resource limit -- in EVERY mode.  At the lowered cap (the
+// default) with METALJAX_TEST_RSRC_LIMIT set, which the interposer answers
+// MLX's lookup of the cap with (the file's header says why a test must not
+// fill Metal's real cap).  At the real cap without it: the interposer then
+// leaves the lookup to the system (Metal's own cap) and changes nothing until
+// the test turns its no-copy switch on, which the host-transfer checks at the
+// cap need (a transfer's no-copy wrap is not counted against the cap, so
+// without the switch those transfers succeed at any cap).  No re-execution
+// when the process already is one (METALJAX_TEST_REEXECUTED; also when it
+// lost the library on the way, which the checks then report), when
+// METALJAX_TEST_RSRC_LIMIT is set (the lowered re-execution, or a run by hand
+// that named its own cap), or at the real cap when the interposer is already
+// in (a run by hand under it).  The library is METALJAX_TEST_INTERPOSER
+// (bazel test: a runfiles path, relative to the test's working directory),
+// else the one bazel built beside this binary or in its runfiles.  Returns
+// only when it could not re-execute, which the checks before the fill report
+// as a failure.
+void UnderTheInterposer(char** argv) {
+  const bool lower = CapModeAsked() == CapMode::kLowered;
+  if (std::getenv("METALJAX_TEST_REEXECUTED") != nullptr ||
+      std::getenv("METALJAX_TEST_RSRC_LIMIT") != nullptr ||
+      (!lower && InterposerLoaded()))
     return;
   char exe[PATH_MAX];
   uint32_t size = sizeof(exe);
@@ -272,8 +311,10 @@ void LowerTheCap(char** argv) {
     if (realpath(c.c_str(), real) == nullptr || access(real, R_OK) != 0)
       continue;
     setenv("DYLD_INSERT_LIBRARIES", real, 1);
-    setenv("METALJAX_TEST_RSRC_LIMIT", std::to_string(kLoweredCap).c_str(),
-           1);
+    setenv("METALJAX_TEST_REEXECUTED", "1", 1);
+    if (lower)
+      setenv("METALJAX_TEST_RSRC_LIMIT", std::to_string(kLoweredCap).c_str(),
+             1);
     std::fflush(stdout);
     std::fflush(stderr);
     execv(exe, argv);
@@ -281,8 +322,10 @@ void LowerTheCap(char** argv) {
     return;
   }
   std::fprintf(stderr,
-               "buffer_layout_test: no rsrc_limit_interpose.dylib to lower "
-               "Metal's cap with (METALJAX_TEST_INTERPOSER, or beside %s)\n",
+               "buffer_layout_test: no rsrc_limit_interpose.dylib to %s "
+               "(METALJAX_TEST_INTERPOSER, or beside %s)\n",
+               lower ? "lower Metal's cap with"
+                     : "refuse no-copy wraps with at the real cap",
                exe);
 }
 
@@ -290,7 +333,7 @@ void LowerTheCap(char** argv) {
 
 int main(int argc, char** argv) {
   (void)argc;
-  LowerTheCap(argv);
+  UnderTheInterposer(argv);
   std::unique_ptr<xla::PjRtClient> client = metaljax::CreateMetalClient();
   xla::PjRtDevice* device = client->addressable_devices().front();
   xla::PjRtMemorySpace* memory = *device->default_memory_space();
@@ -749,15 +792,73 @@ int main(int argc, char** argv) {
   // of them at once -- ~92 MB of wired kernel memory for a fill to the real
   // cap (~499k), until a reboot, and ~650 such processes leave the machine
   // unable to allocate Metal buffers at all
-  // (logs/jax0120/donfollow/p2/r/leak*.log).  `LowerTheCap` re-executed this
-  // process under rsrc_limit_interpose.c, which lowers the cap MLX reads;
-  // METALJAX_TEST_BUFFER_CAP=real fills the real one instead.  A cap that
-  // did not come down is a FAILURE, not a skip: these are no-panic-contract
-  // checks, and `bazel test //...` is where a release runs them.
+  // (logs/jax0120/donfollow/p2/r/leak*.log).  `UnderTheInterposer`
+  // re-executed this process under rsrc_limit_interpose.c, which lowers the
+  // cap MLX reads; METALJAX_TEST_BUFFER_CAP=real fills the real one instead,
+  // still under the interposer (its lookup left to the system), whose no-copy
+  // switch the host transfers at the cap need.  A cap that did not come down,
+  // or a real-mode process without the interposer (or with the cap lowered
+  // after all), is a FAILURE, not a skip: these are no-panic-contract checks,
+  // and `bazel test //...` (and RELEASING.md step 1, at the real cap) is
+  // where a release runs them.
+  const CapMode mode = CapModeAsked();
   const size_t cap = std::get<size_t>(
       mlx::core::gpu::device_info(0).at("resource_limit"));
-  const bool fill_cap = cap <= 60000 || RealCapAsked();
-  Check(fill_cap,
+  if (mode != CapMode::kLowered) {
+    const char* which =
+        mode == CapMode::kReal ? "METALJAX_TEST_BUFFER_CAP=real"
+                               : "METALJAX_TEST_BUFFER_CAP=real-dry";
+    Check(InterposerLoaded(),
+          absl::StrCat("limit: ", which, ", but rsrc_limit_interpose.dylib is "
+                       "not in the process: the host-transfer checks at the "
+                       "cap need its no-copy switch (the test re-executes "
+                       "itself under it in every mode: "
+                       "METALJAX_TEST_INTERPOSER, or beside the binary)"));
+    Check(RsrcLimitAnswers() == 0 && cap > 60000,
+          absl::StrCat("limit: ", which, ", but the cap is ", cap,
+                       " and the interposer answered MLX's lookup of it ",
+                       RsrcLimitAnswers(), " times (METALJAX_TEST_RSRC_LIMIT "
+                       "set?): not Metal's own cap"));
+    checked += 2;
+  }
+  if (mode == CapMode::kRealDry) {
+    // Real mode's setup, off the cap: the switch takes, and a transfer with
+    // its wrap refused is MLX's allocating copy, right values, callback once.
+    const int on = RefuseNoCopy(true);
+    const int refused0 = NoCopyRefused();
+    const std::vector<float> threes(64, 3.0f);
+    int calls = 0;
+    std::string escaped;
+    auto put = Put(client.get(), threes.data(), xla::F32, {64}, memory, &calls,
+                   &escaped);
+    const int refused = NoCopyRefused() - refused0;
+    RefuseNoCopy(false);
+    bool right = put.ok() && calls == 1 && escaped.empty();
+    if (right) {
+      xla::Literal out(xla::ShapeUtil::MakeShape(xla::F32, {64}));
+      right = Await((*put)->ToLiteral(&out)).ok();
+      for (int i = 0; right && i < 64; i++)
+        right = out.data<float>()[i] == 3.0f;
+    }
+    Check(on == 0, absl::StrCat("limit (real-dry): the interposer's no-copy "
+                                "switch (", on, ")"));
+    Check(refused >= 1,
+          absl::StrCat("limit (real-dry): the transfer's no-copy wrap was not "
+                       "refused (", refused, ")"));
+    Check(right, absl::StrCat("limit (real-dry): a transfer with its wrap "
+                              "refused, off the cap: ",
+                              put.status().ToString(), " callbacks=", calls,
+                              " escaped='", escaped, "'"));
+    checked += 3;
+    std::printf("limit: real-dry: cap %zu, interposer %s, cap lookups it "
+                "answered %d, no-copy switch %d, %d wrap(s) refused; the cap "
+                "NOT filled\n",
+                cap, InterposerLoaded() ? "in the process" : "NOT loaded",
+                RsrcLimitAnswers(), on, refused);
+  }
+  const bool fill_cap =
+      mode == CapMode::kReal || (mode == CapMode::kLowered && cap <= 60000);
+  Check(fill_cap || mode == CapMode::kRealDry,
         absl::StrCat("limit: Metal's live-buffer cap is ", cap,
                      ", not lowered: rsrc_limit_interpose.dylib did not load "
                      "(bazel builds //metal:rsrc_limit_interpose.dylib beside "
@@ -766,7 +867,9 @@ int main(int argc, char** argv) {
   if (fill_cap) {
     std::printf("limit: filling a cap of %zu (%s)\n", cap,
                 cap <= 60000 ? "lowered by rsrc_limit_interpose.dylib"
-                             : "Metal's own, METALJAX_TEST_BUFFER_CAP=real");
+                             : "Metal's own, METALJAX_TEST_BUFFER_CAP=real, "
+                               "under rsrc_limit_interpose.dylib for its "
+                               "no-copy switch");
     namespace mx = mlx::core;
     const std::vector<uint8_t> host = HostValues(xla::F32, 4, n);
     const std::vector<int64_t> col = {0, 1, 2};
@@ -1075,7 +1178,11 @@ int main(int argc, char** argv) {
     }
   }
 
-  std::printf("%s: %d checks, %d failures\n", failures ? "FAIL" : "PASS",
-              checked, failures);
+  std::printf("%s: %d checks, %d failures%s\n", failures ? "FAIL" : "PASS",
+              checked, failures,
+              CapModeAsked() == CapMode::kRealDry
+                  ? " (METALJAX_TEST_BUFFER_CAP=real-dry: real mode's setup "
+                    "only, the cap NOT filled -- not the real-cap run)"
+                  : "");
   return failures ? 1 : 0;
 }

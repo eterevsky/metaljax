@@ -25,8 +25,10 @@ Who loads it:
     test //...` keeps every check at no cost to the machine.  A plain cc_test
     `env` could not: bazel's test wrapper runs through /bin/bash, which SIP
     protects, and dyld strips DYLD_* from a protected process.
-METALJAX_TEST_BUFFER_CAP=real makes both run at the real cap instead.  By
-hand:
+METALJAX_TEST_BUFFER_CAP=real makes both run at the real cap instead (the
+pytest children without the interposer; buffer_layout_test still under it,
+without METALJAX_TEST_RSRC_LIMIT, so the lookup goes to the system and only
+the no-copy switch below is used).  By hand:
 
   clang -dynamiclib -o /tmp/rsrc_limit.dylib \
       plugin-native/metal/rsrc_limit_interpose.c

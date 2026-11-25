@@ -502,7 +502,9 @@ cc_binary(
 # to Metal's live-buffer cap runs at a lowered cap: the test re-executes
 # itself under the interposer above (METALJAX_TEST_INTERPOSER names it in the
 # runfiles), and fails rather than skip if the cap did not come down
-# (METALJAX_TEST_BUFFER_CAP=real fills the real one instead).
+# (METALJAX_TEST_BUFFER_CAP=real fills the real one instead, still under the
+# interposer with the cap left alone: the host transfers at the cap need its
+# no-copy switch; `real-dry` checks that setup without filling the cap).
 # `local` for the same reasons as above (Metal device, MLX kernel cache).
 cc_test(
     name = "buffer_layout_test",
