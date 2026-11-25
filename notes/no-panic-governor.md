@@ -110,8 +110,10 @@ Two places use it:
 
 ### 2.2 The governor
 
-`runtime/memory.cc`. Reads the machine (`host_statistics64`: free, file-backed,
-wired+anonymous+compressor; `kern.memorystatus_vm_pressure_level`) as well as
+`runtime/memory.cc`. Reads the machine (wired+anonymous+compressor from the
+kernel's rate-limited `host_statistics64` copy, moved by the motion of free,
+file-backed and purgeable, which it reads LIVE from sysctls -- `read_machine`;
+`kern.memorystatus_vm_pressure_level`) as well as
 the process (`task_info`, P27's `phys_footprint`), samples at most every
 `METALJAX_MEM_SAMPLE_US` (20 ms) so a decode step pays a compare, and is asked
 at four points: **every transfer** (before the staging allocation), **every
@@ -151,6 +153,65 @@ cache after a few big loads — and trimming a training step's pool there would
 cost the maxtext row 1.8x for a machine that is not in trouble.
 
 `METALJAX_MEM_GOVERNOR=0` turns all of it off.
+
+**macOS 27 (2026-11-25).** On Darwin 27 `vm.page_free_count` is the global
+free queue alone; the kernel's own free (`free_count - speculative`, vm_stat's
+"Pages free") also counts the per-CPU free queues (`vm.page_free_cpu_count`)
+and, on memory-tagging hardware, four tag-storage classes
+(`vm.mte.free.kernel_tagged`, `vm.mte.free.cpu_kernel_tagged`,
+`vm.mte.cell.inactive`, `vm.mte.free.cpu_claimed`). On fresh answers the copy's
+free and the six-term sum agree within a few MB (19 of 31 idle answers to the
+page, the rest within 4.2 MB; a second probe's median 2 pages). Read with the
+first sysctl alone, every reading put those free pages in `claimed`: ~0.44 GB
+measured five minutes after the first macOS 27 gate preview, which the
+preview's own numbers match (ingest_test refused -441/-483/-439 MB short of
+METALJAX_MEM_SYS_MB, the floor engaged ~460 MB early), 1.6-1.7 GB three hours
+later -- however many tag-storage cells are free. From Darwin 27 `free` is the
+sum; Darwin 26 is unchanged (`logs/jax0120/release/rc/os27/ingest27/`).
+
+- **Which terms** (`runtime/free_terms.h`, `free_terms_test`): the per-CPU
+  queue on any Darwin 27+ Mac, the four `vm.mte.*` only where
+  `hw.optional.arm.FEAT_MTE*` says there is tag storage (an M1-M4 has none,
+  and is not told about names it lacks). A missing term is left out of the
+  sum -- free low, claimed high, the lines early: the safe direction -- and
+  said once on stderr only where it should have existed.
+- **`METALJAX_MEM_FREE_SYSCTLS`** (comma-separated sysctl names; a repeated
+  name counts once; a list with no readable name is said and ignored)
+  replaces the list: the way out on a kernel this list does not know, and how
+  the two fallbacks were exercised.
+- **Not guarded:** one term list serves every Darwin from 27 on
+  (`darwin_major >= 27`; 28, 29 and later get Darwin 27's list), and nothing
+  checks the sum against the kernel's own free at run time. Neither failure
+  direction is reported:
+  - *Free high (lines passed late):* a later kernel folds a term back into
+    `vm.page_free_count`, two of the six terms come to overlap, or a term is
+    redefined. The free-based lines take it directly and hardest: the free
+    floor, 1/16 of RAM (8 GiB here; soft line, headroom), and the squeeze
+    line, a quarter of it (2 GiB here; MLX's pool, `governor_fits`); claimed
+    moves `METALJAX_MEM_SYS_MB` (96 GiB here) by the same amount. A fold-back
+    is what the five extra terms hold -- 0.44-1.8 GB measured idle, ~1.2 GB
+    on 2026-11-26, nearly all free tag-storage cells -- bounded by the tag
+    storage (1/32 of RAM, 4 GiB here) plus tens of MB for the other three
+    (26-35, 23-29 and 8 MB measured). From that ~1.2 GB to the bound: 15-50%
+    of the floor and 55-200% of the squeeze line, which past 2 GiB never
+    trips on free (only the kernel's pressure level is left). A 16 GB
+    memory-tagging Mac keeps the ratios: 1 GiB floor, 256 MiB squeeze line,
+    0.5 GiB of tag storage. An overlap or redefinition has no bound.
+  - *Free low (every line early):* a later kernel adds a free class the list
+    does not name -- the macOS 27 failure again, silently; only a named term
+    the kernel lacks is said.
+  - The Darwin 27 list for hardware without memory tagging (M1-M4: base +
+    per-CPU) is inferred from the M5's kernel, never measured on it.
+
+  `METALJAX_MEM_FREE_SYSCTLS` is the way out; a check against the kernel's
+  own count is follow-up work.
+- **Not verified:** whether every free tag-storage cell, now counted free, can
+  back a wired GPU allocation as an ordinary free page can (it is what the
+  kernel's own free count and vm_stat call free, and ingest_test's references
+  agree; at most the 4 GiB of tag storage, ~1.6 GB of it free when measured).
+  `vm.page_cpu_pageable_external_count` (file-backed pages on per-CPU queues)
+  read 0 idle and through a 2 GB uncached file read, and the copy's file count
+  matched `vm.page_pageable_external_count` alone, so it is not summed.
 
 ## 3. The ladder
 

@@ -15,6 +15,7 @@
 # originals for the Stage 1 extension).
 
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -79,5 +80,25 @@ cc_library(
     # a build failure, not a phase-3 mystery), and the gil-free test's
     # opcode-by-name lookups need the registry even before anything calls it.
     alwayslink = 1,
-    deps = ["@mlx"],
+    deps = [
+        ":free_terms",
+        "@mlx",
+    ],
+)
+
+# What the memory governor sums as the machine's free pages (memory.cc
+# `read_machine`): pure, so the test below drives every branch -- the Darwin
+# 26 / 27 / no-memory-tagging term lists, the override and the missing-term
+# warnings -- on any machine.
+cc_library(
+    name = "free_terms",
+    hdrs = ["free_terms.h"],
+    includes = ["."],
+)
+
+cc_test(
+    name = "free_terms_test",
+    size = "small",
+    srcs = ["free_terms_test.cc"],
+    deps = [":free_terms"],
 )

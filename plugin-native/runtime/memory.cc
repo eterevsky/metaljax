@@ -45,6 +45,7 @@
 //     anyway, because a WRITABLE file mapping is the one case where dropping
 //     cached pages could lose data.
 
+#include "free_terms.h"
 #include "program.h"
 #include "stage_pool.h"
 
@@ -67,6 +68,7 @@
 #include <unistd.h>
 
 #include <set>
+#include <vector>
 
 #include <mlx/mlx.h>
 
@@ -208,46 +210,169 @@ int memory_pressure_level() {
 // Should the sysctls ever fail, the reading is the copy's alone (`live`
 // false), which is the overshoot class this replaced -- so it is said once
 // on stderr, whatever the debug settings.
+//
+// MACOS 27 SPLIT THE FREE LIST. From Darwin 27 (macOS 27.2.1 measured, on
+// the M5's memory-tagging hardware) `vm.page_free_count` is the global free
+// queue alone, while the copy's `free_count - speculative_count` -- what
+// `vm_stat` prints as "Pages free" -- also counts five more kinds of free
+// page, each its own sysctl: the per-CPU free queues
+// (`vm.page_free_cpu_count`), free kernel-tagged pages, global and per-CPU
+// (`vm.mte.free.kernel_tagged`, `vm.mte.free.cpu_kernel_tagged`), the free
+// tag-storage cells (`vm.mte.cell.inactive`) and the tag-storage pages a CPU
+// queue holds claimed for data (`vm.mte.free.cpu_claimed`; these last two are
+// the copy's own `free_tag_storage_pages`). On fresh answers of the kernel
+// the copy's free and page_free_count plus those five agree within a few MB
+// -- the pages that move between the answer and the reads: 19 of 31 idle
+// answers to the page, the rest within 268 pages (4.2 MB; logs/jax0120/
+// release/rc/os27/ingest27/gapprobe3-idle.jsonl); a second probe's median 2
+// pages (review/idle.jsonl). page_free_count alone falls short by however
+// many tag-storage cells are free, which is not a constant: 0.44 GB measured
+// five minutes after the gate's preview (gapprobe-1.jsonl; the preview's own
+// -441/-483/-439 MB and its floor ~460 MB early say the same), 1.6-1.7 GB
+// three hours later (gapprobe3-idle.jsonl, review/idle.jsonl). Read with
+// page_free_count alone, that shortfall lands in `claimed` above: every
+// reading that much high, METALJAX_MEM_SYS_MB refusing and the free floor
+// engaging that much early -- what ingest_test's "not short of it" checks
+// caught on the first macOS 27 run. So from Darwin 27 `free` is the sum.
+// Before it (macOS 26.6.2 measured, fix3/dev/livectr-idle.log)
+// page_free_count alone matched the copy to the page, and nothing there
+// changes. Which terms a kernel gets, and what is said when one is missing,
+// is `free_terms::choose` (free_terms.h): the per-CPU queue on any Darwin
+// 27+ Mac, the four tag-storage terms only on memory-tagging hardware
+// (hw.optional.arm.FEAT_MTE*; an M1-M4 has no tag storage to count), and a
+// missing term is left out of the sum -- free low, the safe direction --
+// and said once only where it should have existed. METALJAX_MEM_FREE_SYSCTLS
+// (comma-separated sysctl names) replaces the list: a way out on a kernel
+// this file does not know yet, and how the fallbacks are tested.
+//
+// WHAT IS NOT GUARDED: one term list serves every Darwin from 27 on
+// (`darwin_major >= 27`: 28, 29 and later get Darwin 27's list), and nothing
+// checks the sum against the kernel's own free at run time. A later kernel
+// can break it in either direction, and neither is reported:
+//   - free read HIGH (claimed low: the lines are passed late) -- a term folded
+//     back into page_free_count, any two of the six terms coming to overlap,
+//     or a term redefined. The free-based lines take that directly and
+//     hardest: the free floor, 1/16 of RAM (8 GiB here: the soft line,
+//     `headroom_of`), and the squeeze line, a quarter of the floor (2 GiB
+//     here: `being_squeezed`, i.e. MLX's pool, and `governor_fits`); claimed
+//     moves METALJAX_MEM_SYS_MB (3/4 of RAM, 96 GiB here) by the same
+//     amount. A fold-back is what the five extra terms hold: 0.44-1.8 GB
+//     measured idle on 27.2.1, ~1.2 GB when this was written (2026-11-26),
+//     nearly all of it free tag-storage cells. The two tag-storage terms
+//     cannot exceed the tag storage, 1/32 of RAM (the vm.mte.cell.* states
+//     sum to 4 GiB here); the other three (per-CPU free, kernel-tagged free
+//     global and per-CPU) read 26-35, 23-29 and 8 MB in every sample. From
+//     that ~1.2 GB to the bound: 15-50% of the floor and 55-200% of the
+//     squeeze line -- past 2 GiB the squeeze line never trips on free at
+//     all, and only the kernel's pressure level is left to trip it. Smaller
+//     machines keep the ratios: a 16 GB memory-tagging Mac has a 1 GiB
+//     floor, a 256 MiB squeeze line and 0.5 GiB of tag storage. An overlap
+//     or a redefinition has no such bound.
+//   - free read LOW (claimed high: every line early) -- a later kernel that
+//     adds a free class this list does not name. That is exactly the macOS
+//     27 failure, again with no message: only a NAMED term the kernel lacks
+//     is said.
+// The Darwin 27 list for a machine without memory tagging (M1-M4: base +
+// per-CPU) is inferred from the M5's kernel and has never been measured on
+// that hardware. METALJAX_MEM_FREE_SYSCTLS is the way out; a check against
+// the kernel's own count is follow-up work.
+//
+// Page counts above, file-backed: Darwin 27 also has
+// `vm.page_cpu_pageable_external_count` (file-backed pages on per-CPU
+// queues). It read 0 in every sample on 27.2.1 -- idle, and all 293 of a
+// 2 GB uncached file read's (ingest27/round2/m4-fileread.jsonl) -- while the
+// copy's `external_page_count` matched `vm.page_pageable_external_count`
+// alone, to the page on every new answer, so it is not added; were it ever
+// nonzero and part of the copy's count, `file` would read low and claimed
+// high by it -- early.
 namespace {
+
+// The live counts: the free terms (`free_terms::choose`) summed, then
+// file-backed, then purgeable.
+struct LiveTerm {
+  int mib[CTL_MAXNAME] = {};
+  u_int len = 0;
+};
 
 struct LiveCounts {
   bool ok = false;
-  int mib[3][4] = {};
-  u_int len[3] = {};
+  std::vector<LiveTerm> free;   // summed
+  LiveTerm file, purgeable;
 };
+
+int darwin_major() {
+  char rel[32] = {};
+  size_t n = sizeof(rel) - 1;
+  if (sysctlbyname("kern.osrelease", rel, &n, nullptr, 0) != 0) return 0;
+  return std::atoi(rel);
+}
+
+bool has_mte() {
+  for (const char* name :
+       {"hw.optional.arm.FEAT_MTE", "hw.optional.arm.FEAT_MTE2",
+        "hw.optional.arm.FEAT_MTE4"})
+    if (sysctl_i64(name, 0) != 0) return true;
+  return false;
+}
+
+bool resolve(const char* name, LiveTerm* t) {
+  size_t n = CTL_MAXNAME;
+  if (sysctlnametomib(name, t->mib, &n) != 0) return false;
+  t->len = static_cast<u_int>(n);
+  return true;
+}
+
+bool read_one(const LiveTerm& t, int64_t* out) {
+  uint64_t v = 0;   // the counts are 4 or 8 bytes wide
+  size_t len = sizeof(v);
+  if (sysctl(const_cast<int*>(t.mib), t.len, &v, &len, nullptr, 0) != 0 ||
+      (len != 4 && len != 8))
+    return false;
+  *out = len == 4 ? static_cast<int64_t>(static_cast<uint32_t>(v))
+                  : static_cast<int64_t>(v);
+  return true;
+}
 
 const LiveCounts& live_counts() {
   static const LiveCounts kLive = [] {
     LiveCounts c;
-    const char* const names[3] = {"vm.page_free_count",
-                                  "vm.page_pageable_external_count",
-                                  "vm.page_purgeable_count"};
-    c.ok = true;
-    for (int i = 0; i < 3 && c.ok; i++) {
-      size_t n = 4;
-      c.ok = sysctlnametomib(names[i], c.mib[i], &n) == 0;
-      c.len[i] = static_cast<u_int>(n);
+    const char* env = std::getenv("METALJAX_MEM_FREE_SYSCTLS");
+    LiveTerm probe;
+    int64_t trial = 0;
+    // A usable term exists AND reads as a 4- or 8-byte count now: a name
+    // that resolves to something else (a string, a struct) would fail every
+    // later read and switch the live reading off.
+    const free_terms::Choice choice = free_terms::choose(
+        darwin_major(), has_mte(), env ? env : "",
+        [&](const char* name) {
+          return resolve(name, &probe) && read_one(probe, &trial);
+        });
+    for (const std::string& name : choice.terms) {
+      LiveTerm t;
+      if (resolve(name.c_str(), &t)) c.free.push_back(t);
     }
+    if (!choice.warning.empty())
+      std::fprintf(stderr, "[metaljax-native] %s\n", choice.warning.c_str());
+    c.ok = !c.free.empty() &&
+           resolve("vm.page_pageable_external_count", &c.file) &&
+           resolve("vm.page_purgeable_count", &c.purgeable);
     return c;
   }();
   return kLive;
 }
 
-// The three live counts, in pages: free, file-backed, purgeable.
+// The three live counts, in pages: free (the sum of this kernel's free
+// terms, above), file-backed, purgeable.
 bool read_live(int64_t out[3]) {
   const LiveCounts& c = live_counts();
   if (!c.ok) return false;
-  for (int i = 0; i < 3; i++) {
-    uint64_t v = 0;   // the free and file-backed counts are 4 bytes wide
-    size_t len = sizeof(v);
-    if (sysctl(const_cast<int*>(c.mib[i]), c.len[i], &v, &len, nullptr, 0) !=
-            0 ||
-        (len != 4 && len != 8))
-      return false;
-    out[i] = len == 4 ? static_cast<int64_t>(static_cast<uint32_t>(v))
-                      : static_cast<int64_t>(v);
+  out[0] = 0;
+  for (const LiveTerm& t : c.free) {
+    int64_t v = 0;
+    if (!read_one(t, &v)) return false;
+    out[0] += v;
   }
-  return true;
+  return read_one(c.file, &out[1]) && read_one(c.purgeable, &out[2]);
 }
 
 }  // namespace
@@ -293,7 +418,8 @@ MemSample read_machine() {
       if (!said.exchange(true))
         std::fprintf(stderr,
                      "[metaljax-native] memory governor: the live page counts "
-                     "(vm.page_free_count and two more) are unreadable; "
+                     "(the free terms, file-backed and purgeable) are "
+                     "unreadable; "
                      "METALJAX_MEM_SYS_MB and the free floor fall back to the "
                      "kernel's rate-limited copy, which can be a second "
                      "late\n");
