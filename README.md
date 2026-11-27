@@ -3,7 +3,7 @@
 
 metaljax lets unmodified JAX code run on Apple-silicon GPUs:
 
-```python
+```console
 $ JAX_PLATFORMS=metal python -c \
     "import jax.numpy as jnp; a = jnp.array([1, 2, 3]); print(2 * a, (2*a).device)"
 [2 4 6] MetalDevice(id=0)
@@ -17,49 +17,68 @@ hood a native plugin lowers the compiled StableHLO programs onto
 via Metal. The wheel carries its own patched MLX runtime, so nothing else
 needs installing.
 
-**Status**: beta; **0.12.0a1 is an alpha pre-release** of the jax 0.12
-line (see *What's new in 0.12.0a1*). Twenty real models — LLM decode
+**Status**: beta; **0.12.0** is the first final release of the jax 0.12
+line (see *What's new in 0.12.0*). Twenty real models — LLM decode
 (dense, MoE, quantized), a vision encoder, diffusion, LoRA and
-full-parameter training — ran end-to-end through unmodified JAX code at
-0.11.9, and are re-measured on the binary of every final release (the table under
+full-parameter training — run end-to-end through unmodified JAX code, and
+are re-measured on the binary of every final release (the table under
 *Benchmarks*, the ledgers [`models.md`](models.md) and
 [`STATUS.md`](STATUS.md); test counts and performance per release and per
-alpha in [`PROGRESS.md`](PROGRESS.md)). At 0.11.9, training steps beat
+alpha in [`PROGRESS.md`](PROGRESS.md)). At 0.12.0, training steps beat
 PyTorch's MPS backend on both training rows; decode trails the
-Metal-native inference stacks (mlx-lm, llama.cpp) by 1.1–1.9×. Every
+Metal-native inference stacks (mlx-lm, llama.cpp) by 1.1–1.9×, except
+model row 10 (DeepSeek-V2-Lite), which this release decodes about 2×
+slower than 0.11.9 did (see *Known costs in 0.12.0*). Every
 final release is gated by the pinned JAX test suite, a whole-model
-correctness sweep against the CPU backend, and the model battery (0.11.9,
-on jax 0.11.2: 99.53 % of the suite passing, 106/106); an alpha is checked
-with a subset of that gate, listed below. Coverage gaps remain —
+correctness sweep against the CPU backend, and the model battery (0.12.0,
+on jax 0.12.0.1: 99.58 % of the suite passing, 106/106); an alpha is checked
+with a subset of that gate (see [`PROGRESS.md`](PROGRESS.md)). Coverage gaps remain —
 unsupported constructs are declined at compile time, naming the op. If a
 Metal backend ever lands upstream in the JAX ecosystem, this package will
 be deprecated in its favor.
 
-## What's new in 0.12.0a1
+## What's new in 0.12.0
 
-The first build for jax 0.12: it requires jax/jaxlib 0.12.0.x (tested
-against 0.12.0.1) and no longer supports jax 0.11. It is an **alpha**,
-published so the progress of the 0.12 line is visible, and checked with
-only part of the release gate (see *Not checked* below); 0.12.0 gets the
-full gate. The test counts and performance of each alpha, next to every
-earlier release, are in [`PROGRESS.md`](PROGRESS.md). Measured on the
-0.12.0a1 binary (`2efd079f`) before upload: the pinned jax 0.12.0.1 suite
-29,575 passed / 126 failed on its 163 top-level files, against the 0.11.9
-binary's 29,486 / 185 on the same files (plus 7 passed in `third_party/`,
-which earlier runs did not run: 29,582 in all, 99.58 %); `tests/` 5,918
-passed / 140 xfailed / 0 failed; texmo correctness 106/106; texmo speed
-1.1506× the anchor sweep (0.11.9: 1.1392×; against 0.11.9's own sweep
-1.0100×); model rows (alpha / the 0.11.9 plugin run under this alpha's
-Python loader, same session): row 2 decode 56.2 / 56.2 ms/tok, row 4
-decode 16.7 / 16.9 ms/tok, row 11 decode 5.1 / 5.1 ms/tok, row 16 forward
-(batch 1) 37.41 / 41.67 ms, row 18 training step 112.8 / 113.0 ms.
+The first release for jax 0.12: it requires jax/jaxlib 0.12.0.x (tested
+against 0.12.0.1) and no longer supports jax 0.11. It follows the alpha
+0.12.0a1 and went through the full release gate. **Version numbers follow
+jax's first three parts**: metaljax 0.12.0 is built and tested against jax
+0.12.0.x, although jax itself is at 0.12.0.1. A fourth part (0.12.0.1,
+0.12.0.2, …) counts metaljax's own releases on the same jax line and is
+unrelated to jax's fourth part.
 
-**macOS 26.5 or newer.** The wheel is now tagged `macosx_26_0_arm64`, so
-pip installs it only on macOS 26 and later. Its binaries declare macOS
-26.5 or later (the bundled MLX 26.5.2), and the jax 0.12 line has been
-run only on macOS 26.6.2. The `macosx_14_0` tag the wheels carried
-through 0.11.9 was wrong since 0.11.5: the plugins of 0.11.5, 0.11.6 and
-0.11.9 already declare macOS 26.5 or later.
+Measured by the release gate on this release's binary (`07ccf7b6`; macOS
+27.2.1 on an M5 Max, 2026-11-26): the pinned jax 0.12.0.1 suite 29,582
+passed / 126 failed (99.58 %; 0.11.9 on jax 0.11.2: 99.53 %), every
+failure on the list of expected ones; `tests/` 5,930 passed / 140 xfailed
+/ 0 failed; texmo correctness 106/106; texmo speed 1.18× the anchor sweep
+and 1.03× 0.11.9's release sweep; on the model rows (the table under
+*Benchmarks*), 19 of 20 rows decode or step within 3 % of 0.11.9 or
+faster (rows 6 and 16 take about 12 % less time, row 8 10 % less, within
+its own run-to-run spread), and row 10 about 2× slower (see *Known costs
+in 0.12.0*). The alpha's numbers are in
+[`PROGRESS.md`](PROGRESS.md).
+
+**macOS 26.5 or newer; the release gate ran on macOS 27.2.1.** The wheel
+is tagged `macosx_26_0_arm64`, so pip installs it only on macOS 26 and
+later. The bundled MLX libraries declare macOS 26.5.2 as their minimum;
+the plugin library itself declares 27.2, the macOS SDK it was built with
+(as did the alpha's plugin, which ran on macOS 26.6.2). The `macosx_14_0` tag the wheels carried through 0.11.9 was wrong since
+0.11.5: the plugins of 0.11.5, 0.11.6 and 0.11.9 already declare macOS
+26.5 or later. The development machine (M5 Max, 128 GiB) moved from macOS
+26.6.2 to 27.2.1 (26B131) on 2026-11-25, before the release gate: the
+gate, and every 0.12.0 number in this README, ran on macOS 27.2.1. On
+macOS 26 the release was checked once, without the gate: on 2026-11-27 a
+wheel with this release's plugin, MLX runtime and loader was installed on
+a Mac mini (M4, 32 GiB, macOS 26.6.2, Python 3.13) and ran this
+repository's `tests/`: 5,891 passed, the same 140 expected failures as on
+the M5, and 23 skipped (20 need a C compiler that machine lacks, 3 need
+16–26 GB of device memory). Two of the passes are from a second run: the
+first time, with the desktop session's other programs holding most of the
+32 GiB, the memory governor refused them with `RESOURCE_EXHAUSTED` (see
+*Known limitations*). The jax suite, texmo and the model rows did not run
+on macOS 26. The 0.11.9 numbers this README compares with were measured
+on macOS 26.6.2.
 
 **jax 0.12**
 
@@ -90,9 +109,16 @@ through 0.11.9 was wrong since 0.11.5: the plugins of 0.11.5, 0.11.6 and
   arguments: one that kept its argument used to read recycled memory
   (`debug.callback(saved.append, x)` over 3 calls gave `[7, 7, 7]`).
 
-**The vendored MLX moves to v0.32.4** (our fork, 31 fix branches; the
+**The vendored MLX moves to v0.32.4** (our fork, 32 fix branches; the
 series and its notes are in `notes/patches/`):
 
+- **Cold first calls back near 0.11.9's.** MLX v0.32.1 gave its complex
+  type implicit conversions to vectors in a header that every Metal source
+  MLX compiles at run time includes, and each compile took about twice as
+  long: 0.12.0a1's first calls were 1.6–2.1× slower than 0.11.9's when the
+  OS's cache of compiled Metal code was cold. Our fork makes those
+  conversions explicit (fix branch 32); what remains is in *Known costs in
+  0.12.0*.
 - **Fixed: two fused kernels sharing one name ("MLX bug #8").** MLX named
   a fused kernel by a hash of its constants' texts written back to back
   with no separator (and of its input wiring, likewise), so two different
@@ -142,7 +168,43 @@ series and its notes are in `notes/patches/`):
   killed the process (in XLA's exporter; XLA:CPU too) and now returns None;
   Metal's buffer cap met by a compile or an argument conversion, and MLX
   allocation failures that survive the recovery steps, are
-  `RESOURCE_EXHAUSTED` (were INTERNAL).
+  `RESOURCE_EXHAUSTED` (were INTERNAL). Since the alpha, a refusal by
+  Metal (its buffer cap, an allocation, a command queue or a shared event
+  it will not make) is `RESOURCE_EXHAUSTED` at every entry point: a host
+  transfer, a host read, a device copy, a compile, a thread's first use of
+  the plugin and a program's first call raise it as `JaxRuntimeError`, a
+  steady jit call as `ValueError` (jax's dispatch raises that for any
+  failed execute). Before, these were a bare `RuntimeError` or
+  `ValueError` with MLX's own text (a compile on a fresh thread:
+  INTERNAL), and a refused transfer leaked its staging block.
+
+**Memory**
+
+- **Host transfers stage through the plugin's own pool.** Through the
+  alpha a transfer's staging block (which becomes the device array's
+  storage) came from malloc, and macOS's allocator keeps freed blocks of
+  2 MiB to 4 GiB cached inside the process, where the memory governor
+  counted them but could not give them back: near a memory line it
+  refused work that fit (under a budget 2,560 MB above the process's
+  starting footprint, after a 2 GB array was put and deleted, the next
+  2 GB put was refused). Blocks of 2 MiB or more now come from the
+  plugin's own pool, which the governor counts and empties at its hard
+  line; the pool also unmaps a block unused for 10 s, and everything on
+  the system's memory-pressure notification. `METALJAX_STAGE_POOL_MB`
+  (4096) bounds what it keeps; `0` turns it off (malloc as before). Its
+  costs are under *Known costs in 0.12.0*.
+- **The memory governor reads free memory correctly on macOS 27.** From
+  macOS 27 the kernel counter the governor read for free pages covers the
+  global free queue only; the per-CPU free queues and, on chips with
+  memory tagging such as the M5, four kinds of free tag-storage pages are
+  counted elsewhere. The governor therefore saw the machine 0.4–1.9 GB
+  fuller than it was, and refused or paced work that much early (the
+  plugin's own ingest test failed three checks on macOS 27.2.1). It now
+  adds the kernel's free terms; on macOS 26 it reads as before.
+  `METALJAX_MEM_FREE_SYSCTLS` replaces the list of counters, for a kernel
+  that splits its free count differently. Not yet run on a Mac without
+  memory tagging on macOS 27 (the M1–M4 list is inferred); on macOS 26
+  it ran this repository's tests once, on an M4 (above).
 
 **Faster, or newly compiling**
 
@@ -161,59 +223,85 @@ series and its notes are in `notes/patches/`):
   update: MLX's arg reductions now apply XLA's NaN rule themselves (the
   first NaN wins), so the plugin's extra pass over the data is gone.
 - **Host → device transfers** of dense or row-contiguous arrays are
-  memcpys: a 4 MB f32 `device_put` 2328 → 137 µs. Loading the
-  gemma-4-12B bf16 checkpoint (model row 2: reading the files, rearranging
-  some weights on the host, and the transfers) took 28.8 and 18.8 s on
-  this alpha against 43.5 and 41.5 s on the 0.11.9 plugin in the same
-  session (each pair in the same position: run first, then run right
-  after the other build had read the same files). The
+  memcpys: a 4 MB f32 `device_put` 2328 → 137 µs. The
   memory governor now reads the
   machine's page counts live, so a fast load no longer runs hundreds of
   megabytes past its limits (processes sharing one ceiling can still pass
   it by one allowance each, about 0.2 GB for two).
 
-**Known costs in this alpha.** Unless a bullet says "not measured" or
-names another comparison, each cost was measured against the build before
-its change:
+**Known costs in 0.12.0.** The first five are what the release gate
+found or what changed since the alpha; the rest were measured for the
+alpha and no later change touched them. Unless a bullet says "not
+measured" or names another comparison, each cost was measured against the
+build before its change:
 
+- **model row 10 (DeepSeek-V2-Lite through MaxText) decodes about 2×
+  slower than in 0.11.9**, a regression: 42.3 and 40.8 ms/token in the
+  gate's two complete runs, against 20.3 at 0.11.9. The cause is known: jax 0.12
+  inlines `lax.scan` bodies into the program, XLA then moves their
+  constants out of the loop, and the plugin's constant folding stops at
+  the loop boundary, so MaxText's rotary-embedding table (40 MiB, built
+  from `jnp.arange`) is rebuilt in every layer loop on every call: 220
+  more kernel launches and about 19.5 ms more GPU time per decode step. A
+  fix is drafted (not yet reviewed, nor measured on this row); it is not
+  in this release, and treating this regression is planned shortly after
+  it. Other
+  programs whose scan bodies compute large tables from constants may pay
+  the same way (not measured). The row's checkpoint load also peaks
+  higher than at 0.11.9 (91–107 GiB on this 128 GiB machine, against
+  83–87 GiB), and the benchmark harness's own memory guard (not the
+  plugin) stopped 4 of its 6 runs in the gate during the load: the cell in
+  the table got a number in 2 of 3 runs, its variant with the random-key
+  split moved out of the timed loop in none of 3;
+- **on macOS 27, the first run of a program after the plugin binary
+  changes is slower**, in the steady state too, not only at its first
+  call: in the gate, model row 15 decoded at 347.0 ms/token on its first
+  run and 266.0 on a second run at the end of the gate, about an hour
+  later, row 21 at 154.4 and 141.9, row 8 at 24.6 and 21.2 (the table has
+  the second readings; 0.11.9: 265.5, 142.6 and 23.5). The first release candidate's gate showed the same on the
+  same three rows. The cause is not established; the system's caches of
+  compiled GPU code are the likely place. Measure twice after installing
+  or upgrading;
+- **peak memory of the two MaxText model rows grew**: row 15 peaked at
+  64 and 80 GiB in the gate's two runs, against 53 GiB at 0.11.9, and
+  row 10 at 91–107 GiB against 83–87 (the other big-memory rows, 3, 7, 8,
+  9, 12, 17 and 21, are within 2 GiB of 0.11.9). Measured on macOS
+  26.6.2, most of row 15's extra memory, and what row 10 holds while it
+  decodes, is the loader's own freed host arrays, kept by macOS's
+  allocator (see *Known limitations*); the staging pool adds to it,
+  because its blocks do not reuse what the loader freed (row 15 held about
+  12 GiB more with the pool than without it);
+- the staging pool (new since the alpha): a working set of host transfers
+  put and deleted over and over that is larger than the pool's 4096 MB
+  cap re-maps its blocks (six 1 GB arrays put and deleted per round: 91.9
+  → 160.6 ms, 1.75×; at parity with `METALJAX_STAGE_POOL_MB=8192`), and a
+  put of a pooled size more than 10 s after its block was last used maps
+  a fresh block (about +33 ms per GB on that put);
+- first calls and cold start: in the release gate, a process's first
+  calls took longer than in 0.11.9's gate: model row 18's (LoRA) first
+  training step 6.89 s against 5.44 s (+27 %), row 2's warm-up (compile
+  and first calls) 7.37 against 6.07 s (+21 %), row 4's 3.44 against
+  2.66 s, and texmo's first
+  calls 1.108× as long in geometric mean over 223 configurations. These
+  compare two gates on different macOS versions (27.2.1 against 26.6.2),
+  so the OS's share is not separated. Measured before the gate, on macOS
+  26.6.2 against the 0.11.9 plugin in fresh processes with every compile
+  forced cold (the case where a process's GPU kernels are not in the OS's
+  cache of compiled Metal code, for instance the first run after
+  installing or upgrading): each library compiles about 11 ms slower than
+  on 0.11.9's MLX, which added about +0.6 s (9.5 %) to row 18's first
+  step, +0.64 s (10 %) to row 2's first call and 1.034× to texmo's first
+  calls (over 51 configurations); warm, there was no difference;
 - signed integer `//` and `%`: 1.30–1.38× in a chain (MLX's
   `floor_divide` now floors; the plugin restores XLA's truncation); fused
   integer divide / remainder index math 1.16–1.37× (the `x / 0` rules);
-- cold start: when its kernels are not in the OS Metal shader cache (for
-  instance the first run after installing or upgrading), a process pays
-  more than on the previous MLX — the first training
-  step of texmo (the language-model training suite under *Training and
-  recurrent workloads*) 3.1 s against 0.5–0.6 s, three jax test files
-  17–50 s against 5–15 s; equal to the build before the MLX update once
-  warm (against 0.11.9, see the next bullet). A compiled pooling program's
-  first call pays up to +0.2–0.55 s the same way. In this alpha's own two
-  sweeps of texmo, the first configuration's first call took 4.0 s in the
-  first sweep and 0.29 s in the second (the 0.11.9 plugin, run twice
-  afterwards: 0.42 s and 0.18 s);
-- the first calls in a process are slower than on 0.11.9 on the model
-  rows, also on a second run made after a first run of the same programs.
-  Against the 0.11.9 plugin run under this alpha's Python loader in the
-  same session, each row measured twice, once in each order: 1.6–2.1× on
-  model rows 2, 4 and 16 (row 2, gemma-4-12B: the first 8-token
-  generation 11.0 s against 6.2–6.3 s; row 16: the first batch-1
-  forward), and model row 18's (LoRA) first training step 10.6–10.9 s
-  against 5.7–5.8 s; model row 11's two readings disagree (0.9× and
-  3.2×). Later first calls in the same processes are not slower: row
-  16's first batch-32 forward takes 0.72–0.73× as long, and rows 4 and
-  11's next two generation lengths take the same time. On texmo's small
-  models it is not settled: over the first 60 configurations of the speed
-  sweep, the alpha's second sweep reads 1.18× against the second of two
-  back-to-back runs of the 0.11.9 plugin made after it, and 1.01× against
-  the first. Speed after the first call is the same or better (model row
-  16 about 10 % faster), except the texmo configuration in the next
-  bullet. The cause is not established yet;
 - one of the 223 configurations of texmo's speed sweep
   (`bits.4.oh+bp|rnn.32.gelu-rnn.16.gelu-split.add(dense.16.gelu-rmsnorm, pass)`:
   two recurrent layers and a residual dense + RMSNorm branch; fp32, batch
-  32, length 256) takes 7 % longer per step than in 0.11.9's release sweep
-  (measured on jax 0.11.2; the 0.11.9 plugin was not run on it under jax
-  0.12), in both sweeps of this alpha (1.02 against 0.95 ms); the sweep
-  as a whole is 1.01× faster than 0.11.9's;
+  32, length 256) takes 6 % longer per step than in 0.11.9's release sweep
+  in the release gate (1.01 against 0.95 ms; 7 % in both sweeps of the
+  alpha; 0.11.9's sweep ran on jax 0.11.2 and macOS 26.6.2); the sweep as
+  a whole is 1.03× faster than 0.11.9's;
 - max-pool gradients / JVPs with a window dimension past 64: 1.03–1.11×
   (on the new MLX the window copy also replaces NaNs, to keep 0.11.9's
   rule that a NaN never wins the pick); a global 112×112 pool varies
@@ -264,34 +352,29 @@ its change:
 - artifacts exported with this version that use `lu_solve` do not run on
   an older plugin.
 
-**Not checked in this alpha, and not in it yet**
+**What the release gate ran, what it did not, and what is deferred**
 
-- Checked before upload: this repository's `tests/`, the plugin's two
-  contract suites (`execute_test.py`, `ingest_test.py`), the pinned jax
-  0.12.0.1 test suite, texmo's whole-model correctness sweep (106
-  configurations) and its 223-configuration performance sweep, and five
-  rows of the model table (2, 4, 11, 16, 18) next to the 0.11.9 plugin
-  run under this alpha's Python loader, in the same session. **Not run**
-  for the alpha: the other model rows, the big-memory model rows that
-  check for a clean out-of-memory error instead of a machine crash, the
-  comparison of the model rows with the CPU backend (speed, and whether
-  the generated tokens agree), texmo's bf16 speed sweep and its
-  106-configuration speed sweep, the buffer tests at Metal's real
-  resource limit, the plugin's C++ tests (they passed, 5 of 5, on the
-  commit before the version change, which builds the same plugin binary),
-  the `jax.export` harness sweep,
-  and the model-sized Metal command-buffer canaries (an 8B-model canary
-  and an overlap battery on model row 11; `tests/` keeps its smaller
-  command-buffer checks).
-- The list of expected jax-suite failures this alpha is judged against is
-  a draft, built from development runs rather than from a release binary.
-- Not in this alpha: a fix for `RESOURCE_EXHAUSTED` near the memory limit
-  caused by freed blocks the system allocator keeps cached; and clean
-  errors for a Metal refusal during a host transfer or on a thread's first
-  use of the plugin (the buffer-count cap, a refused command queue): today
-  these surface as a bare RuntimeError or ValueError with MLX's own text
-  (a compile on a fresh thread: INTERNAL) instead of `RESOURCE_EXHAUSTED`,
-  and a refused transfer leaks its staging block.
+- Ran, on this release's binary, on macOS 27.2.1: this repository's
+  `tests/`, the plugin's two contract suites (`execute_test.py`,
+  `ingest_test.py`), the plugin's C++ tests (8 of 8 passed; bazel took
+  four of the results from its cache, from an earlier run with identical
+  inputs, rather than running them again), the pinned jax 0.12.0.1 test suite, texmo's
+  whole-model correctness sweep (106 configurations) and its
+  223-configuration performance sweep, all 20 rows of the model table
+  (ten of them also on the CPU backend, six of those with the generated
+  tokens compared one by one), the big-memory rows that check for a clean
+  out-of-memory error instead of a machine crash, and the buffer tests at
+  Metal's real resource limit. On the project owner's instruction the
+  gate ran in order of risk (the test suites and the main model rows
+  first, then the big-memory rows from the least to the most memory, then
+  the real-limit tests, and last the second runs of rows 8, 15 and 21),
+  where the release procedure starts with the real-limit tests.
+- Not run: row 20 (left the suite at 0.11.9, see *Benchmarks*); the other
+  frameworks' cells of the comparison (mlx-lm, llama.cpp, torch-MPS),
+  which are from earlier runs; the release gate on macOS 26 (only this
+  repository's `tests/` ran there, on an M4). Not part of
+  the release gate: texmo's bf16 speed sweep, the `jax.export` harness
+  sweep and the model-sized Metal command-buffer canaries.
 - Deferred past 0.12.0, judged minor. The upstream jax tests known to
   touch them fail as expected or skip on Metal: the user XLA transform
   fails 4 `xla_transform_test` ids, on the expected-failure list; the
@@ -403,13 +486,12 @@ its change:
 ## Install
 
 ```bash
-pip install metaljax==0.12.0a1
+pip install metaljax
 ```
 
-A plain `pip install metaljax` still installs 0.11.9, the latest final
-release, which requires jax 0.11.x. To go back to 0.11.9, run
-`pip install "metaljax==0.11.9"`; its `jax<0.12` requirement moves jax,
-and with it jaxlib, back to 0.11.x.
+This installs 0.12.0, which requires jax 0.12.0.x. To stay on jax 0.11,
+run `pip install "metaljax==0.11.9"`; its `jax<0.12` requirement moves
+jax, and with it jaxlib, back to 0.11.x.
 
 Requirements: Apple-silicon Mac, macOS 26.5 or newer, Python 3.12+, jax
 0.12.0.x (installed automatically). No `mlx` install is needed — the
@@ -465,10 +547,15 @@ libmlx_metaljax.dylib         ── our vendored, privately install-named
 
 ## Requirements
 
-- Apple-silicon Mac (developed on an M5 Max, macOS 26.6.2, Xcode 27.2 —
-  any arm64 Mac on macOS 26.5 or newer with a recent Xcode should work).
+- Apple-silicon Mac (developed on an M5 Max with 128 GiB, macOS 27.2.1,
+  Xcode 27.2, where the 0.12.0 release gate ran; macOS 26.6.2 ran the
+  alpha and the development builds of 0.12.0 but not its release gate,
+  and a Mac mini M4 on macOS 26.6.2 ran this repository's tests from the
+  wheel — any arm64 Mac on macOS 26.5 or newer with a recent Xcode should
+  work).
 - [uv](https://docs.astral.sh/uv/) (only for creating the venv).
-- Python **3.14** and jax/jaxlib **0.12.0.x** (tested against 0.12.0.1,
+- Python **3.12+** (the development venv below uses 3.14) and jax/jaxlib
+  **0.12.0.x** (tested against 0.12.0.1,
   the pinned release, whose XLA commit the plugin is built against).
 
 ## Developing from source
@@ -505,8 +592,9 @@ compares against the JAX CPU backend:
 .venv/bin/python -m pytest tests/ -q
 ```
 
-Current suite: about 6,000 tests (6,034 at the MLX v0.32.4 update; the
-counts per release and alpha are in [`PROGRESS.md`](PROGRESS.md)) across
+Current suite: about 6,000 tests (6,070 at 0.12.0: 5,930 passed and 140
+expected failures; the counts per release and alpha are in
+[`PROGRESS.md`](PROGRESS.md)) across
 elementwise/transcendental ops,
 shapes and broadcasting, `dot_general`/einsum, reductions and cumulative
 ops, control flow (`while`/`cond`/`scan`), gather/scatter, sorting,
@@ -536,24 +624,21 @@ print(g, g.device)"
 
 ## Coverage and known gaps
 
-On the 0.11.9 release (jax 0.11.2, the pin of the 0.11 line), the test
-suite of the pinned jax release executed 28,814 tests with **99.53 %
-passing** — 28,679 passed / 135 failed (plus 6,120 skipped as the runner
-of the time counted them; `PROGRESS.md` recounts 6,905 from pytest's own
-lines), measured
-2026-09-27 on the release binary. The 0.12 line runs the suite of jax
-0.12.0.1; its results per alpha are in [`PROGRESS.md`](PROGRESS.md), and
-the rest of this paragraph describes the 0.11.2 run. Against the jax
-0.11.0 set of 0.11.7 and earlier (129 ids) nothing regressed: the 11 added ids
-are 9 complex-plane accuracy tests that jax-CPU fails identically, one f64
-test and one TPU-only layout test, and the two genuine new failures jax
-0.11.2 exposed were fixed (`notes/jax-0.11.2-pin.md`). It concentrates in
+On the 0.12.0 release (jax 0.12.0.1, the pin of the 0.12 line), the test
+suite of the pinned jax release executed 29,708 tests with **99.58 %
+passing** — 29,582 passed / 126 failed (plus 7,097 skipped and 35 error
+nodes), measured 2026-11-26 on the release binary. Every failure and
+error is on the list of expected ones
+(`notes/data/pinned-0.12.0.1-failures.txt`, each entry with its class and
+reason); two tests on that list now pass (the sparse tests the MLX fused-
+kernel-name fix cured; the list still names them). The failures concentrate in
 `export_harnesses_multi_platform_test` (44), `lobpcg_test` (27),
-`x64_context_test` (13 — the f64 policy below), `api_test` (5),
-`export_test` (5), `shape_poly_test` (4), `xla_transform_test` (4) and
-`async_collectives_test` (3). Every remaining failure has been
-individually examined and classified with evidence
-(`notes/jax-test-suite-2026-07.md`); they fall into three groups:
+`x64_context_test` (13 — the f64 policy below), `lax_test` (9),
+`api_test` (5), `export_test` (5), `shape_poly_test` (4) and
+`xla_transform_test` (4). (0.11.9, on jax 0.11.2: 28,679 passed / 135
+failed, 99.53 %.) Every remaining failure has been individually examined
+and classified with evidence (`notes/jax-test-suite-2026-07.md`, and the
+list above for the 0.12 pin); they fall into three groups:
 
 **Intentional (platform constraints, will not change):**
 
@@ -606,7 +691,7 @@ parity campaign and approved as-is; each carries evidence in
   platform allowlist (`buffer_callback.py` hard-codes cpu/cuda/rocm/oneapi)
   and hands the callback XLA-runtime buffer objects a plugin cannot make —
   not reachable from a plugin. (`emit_python_callback`, jax's other
-  allowlisted entry point, is answered for metal by the loader since 0.12.0a1,
+  allowlisted entry point, is answered for metal by the loader since 0.12.0,
   so `pure_callback`/`io_callback`/`debug.*`/checkify run jax's own
   lowering rules and hand the callback what CPU does: CPU `jax.Array`s,
   an empty mesh, jax's result checks. That needs the CPU backend listed,
@@ -661,13 +746,13 @@ nothing silently falls back to CPU or returns wrong dtypes.
 
 ## Using metaljax from another project
 
-Add `metaljax` to your dependencies (it declares `jax` itself; for this
-alpha, `"metaljax==0.12.0a1"`, since a bare `"metaljax"` resolves to
-0.11.9):
+Add `metaljax` to your dependencies (it declares `jax` itself; the bound
+below keeps you on the jax 0.12.0 line, and admits metaljax's own
+releases on it, 0.12.0.1 and later):
 
 ```toml
 [project]
-dependencies = ["metaljax==0.12.0a1"]
+dependencies = ["metaljax>=0.12.0,<0.12.1"]
 ```
 
 and set `JAX_PLATFORMS=metal,cpu` (or
@@ -692,9 +777,10 @@ metaljax = { path = "../metaljax", editable = true }
 
 ## Environment variables
 
-The knobs worth knowing. Every flag the code reads — including the
-recognizer A/B switches and the debug-only ones — is listed with its
-category in [`notes/env-flags.md`](notes/env-flags.md).
+The knobs worth knowing. More flags, including the recognizer A/B
+switches and the debug-only ones, are described with their categories in
+[`notes/env-flags.md`](notes/env-flags.md) (that list predates 0.12.0 and
+is not complete).
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -705,6 +791,8 @@ category in [`notes/env-flags.md`](notes/env-flags.md).
 | `METALJAX_MEM_BUDGET_MB` | ¾ of RAM | The governor's hard line on **this process's** footprint; past it a transfer or a program is refused. |
 | `METALJAX_MEM_SYS_MB` | ¾ of RAM | The governor's hard line on the **machine's** unreclaimable memory (wired + anonymous + compressor). Big checkpoint restores may need this raised (see *Known limitations*). |
 | `METALJAX_MEM_FREE_FLOOR_MB` | 1/16 of RAM | The soft line: the free list below which a load is paced and the page cache swept. |
+| `METALJAX_MEM_FREE_SYSCTLS` | *(unset)* | Comma-separated sysctl names that replace the governor's built-in list of free-page counters (`vm.page_free_count` alone through macOS 26; from macOS 27 also the per-CPU free queues and, on chips with memory tagging, the free tag-storage counters). For a kernel that splits its free count differently. |
+| `METALJAX_STAGE_POOL_MB` | `4096` | How much the host-transfer staging pool may keep of blocks whose arrays have died, for reuse by the next transfer. `0` turns the pool off (staging from malloc, as before 0.12.0). |
 | `METALJAX_COMPILE_BYTES_MB` | `65536` | Memory ceiling on a single fused trace (the op-count budget is `METALJAX_TRACE_BUDGET`). Over it, the program / while body / unrolled loop / chunked replay runs op by op instead. `0` disables the gate. |
 | `METALJAX_TRACE_BUDGET` | `20000` | Max ops in one fused trace. |
 | `METALJAX_EAGER_FLUSH_MB` | `1024` | Safety net for programs that run op by op: after this much estimated result data with no sync point, the engine settles what is live so the pending graph stays bounded. `0` disables it. |
@@ -750,46 +838,56 @@ scripts/                   benchmark, gate & release drivers
 
 ### Real models
 
-Twenty models through unmodified JAX code, all measured 2026-09-27/28 on
-the 0.11.9 release binary (`frozen-0119main-c8577cab`, jax 0.11.2), one GPU process at a
-time with a cool-down between rows. **Not re-measured for 0.12.0a1**: an
-alpha runs only rows 2, 4, 11, 16 and 18, next to the 0.11.9 plugin in the
-same session; rows 2 and 18 are tracked in [`PROGRESS.md`](PROGRESS.md).
-Every cell was timed through `np.asarray` (`jax.block_until_ready` is a
-no-op on this backend). **goal** is the best
+Twenty models through unmodified JAX code, all measured 2026-11-26 by the
+release gate on this release's binary (`frozen-0120rc2-07ccf7b6`, jax
+0.12.0.1, macOS 27.2.1, M5 Max with 128 GiB), one GPU process at a time
+with a cool-down between rows. The 0.11.9 column is that release's gate
+(2026-09-27/28, jax 0.11.2, the MaxText rows 10, 14, 15 and 19 on jax
+0.11.0, macOS 26.6.2). Every cell was timed through `np.asarray`
+(`jax.block_until_ready` is a no-op on this backend). **goal** is the best
 non-metaljax cell for that row at the **same precision and workload** —
 same checkpoint, prompt window, generated token count, batch, resolution
 and encoder set; custom kernels are fair game, different quantization is
-not. Provenance, per-row protocols, memory footprints, jax-CPU cells and
+not. The goal cells come from earlier runs; this gate did not re-measure
+them. Provenance, per-row protocols, memory footprints, jax-CPU cells and
 every caveat live in [`STATUS.md`](STATUS.md) and [`models.md`](models.md).
 
 Metric: LLM rows = warm decode ms/token; vision = forward ms; diffusion =
 ms/diffusion-step; training = ms/step. Lower is better; ratio < 1 means
 metaljax is ahead.
 
-| # | model | metric | **metaljax 0.11.9** | goal (framework) | ratio |
-|---|---|---|---:|---:|---:|
-| 1 | gemma4-31B bf16 | ms/tok | **123.2** | 111.2 llama.cpp | 1.11× |
-| 2 | gemma4-12B bf16 | ms/tok | **58.1** | 44.2 llama.cpp | 1.31× |
-| 3 | gemma4-26B-A4B bf16 (MoE) | ms/tok | **31.2** | 16.9 llama.cpp | 1.85× |
-| 4 | gemma4-E2B bf16 | ms/tok | **16.9** | 10.5 mlx-lm | 1.61× |
-| 5 | Qwen3-8B bf16 | ms/tok | **36.2** | 29.6 llama.cpp | 1.22× |
-| 6 | Llama-3.1-8B bf16 | ms/tok | **39.2** | 29.2 llama.cpp | 1.34× |
-| 7 | gpt-oss-20b (native MXFP4) | ms/tok | **13.2** | 8.8 mlx-lm | 1.50× |
-| 8 | Qwen3.6-35B-A3B (MoE) | ms/tok | **23.5** | 13.7 mlx-lm | 1.72× |
-| 9 | R1-Distill-32B bf16 | ms/tok | **198.3** | 114.9 llama.cpp | 1.73× |
-| 10 | DeepSeek-V2-Lite (maxtext) | ms/tok | **20.3** | 10.5 mlx-lm | 1.93× |
-| 11 | Qwen3-0.6B (keras-hub) | ms/tok | **5.1** | 3.2 mlx-lm | 1.59× |
-| 12 | Mixtral 8×7B bf16 | ms/tok | **70.5** | 53.5 mlx-lm | 1.32× |
-| 13 | gemma4-E2B keras-int4 | ms/tok | **6.0** | 4.5 mlx-lm 4-bit | 1.33× |
-| 14 | Qwen3-0.6B qwix-int8 | ms/tok | **26.3** | — | — |
-| 15 | Qwen3-8B qwix-int8 | ms/tok | **265.5** | — | — |
-| 16 | SigLIP 2 (b1 forward) | ms | **41.8** | 29.8 torch-MPS | 1.40× |
-| 17 | SD 3.5 Large @512² | ms/step | **457.2** | 553 torch-MPS | **0.83×** |
-| 17 | SD 3.5 Large @1024² | ms/step | **2103** | 3078 torch-MPS | **0.68×** |
-| 18 | LoRA gemma4-E2B train | ms/step | **115.1** | 135.6 torch-MPS | **0.85×** |
-| 19 | Qwen3-0.6B maxtext train | ms/step | **362.6** | 818 torch-MPS | **0.44×** |
-| 21 | Qwen3.8-27B bf16 | ms/tok | **142.6** | 98.2 llama.cpp | 1.45× |
+| # | model | metric | **metaljax 0.12.0** | 0.11.9 | goal (framework) | ratio |
+|---|---|---|---:|---:|---:|---:|
+| 1 | gemma4-31B bf16 | ms/tok | **126.3** | 123.2 | 111.2 llama.cpp | 1.14× |
+| 2 | gemma4-12B bf16 | ms/tok | **57.9** | 58.1 | 44.2 llama.cpp | 1.31× |
+| 3 | gemma4-26B-A4B bf16 (MoE) | ms/tok | **31.5** | 31.2 | 16.9 llama.cpp | 1.86× |
+| 4 | gemma4-E2B bf16 | ms/tok | **16.9** | 16.9 | 10.5 mlx-lm | 1.61× |
+| 5 | Qwen3-8B bf16 | ms/tok | **36.1** | 36.2 | 29.6 llama.cpp | 1.22× |
+| 6 | Llama-3.1-8B bf16 | ms/tok | **34.5** | 39.2 | 29.2 llama.cpp | 1.18× |
+| 7 | gpt-oss-20b (native MXFP4) | ms/tok | **13.0** | 13.2 | 8.8 mlx-lm | 1.48× |
+| 8 | Qwen3.6-35B-A3B (MoE) | ms/tok | **21.2** ¹ | 23.5 | 13.7 mlx-lm | 1.55× |
+| 9 | R1-Distill-32B bf16 | ms/tok | **204.0** | 198.3 | 114.9 llama.cpp | 1.78× |
+| 10 | DeepSeek-V2-Lite (maxtext) | ms/tok | **42.3** ² | 20.3 | 10.5 mlx-lm | 4.03× |
+| 11 | Qwen3-0.6B (keras-hub) | ms/tok | **5.1** | 5.1 | 3.2 mlx-lm | 1.59× |
+| 12 | Mixtral 8×7B bf16 | ms/tok | **69.2** | 70.5 | 53.5 mlx-lm | 1.29× |
+| 13 | gemma4-E2B keras-int4 | ms/tok | **5.8** | 6.0 | 4.5 mlx-lm 4-bit | 1.29× |
+| 14 | Qwen3-0.6B qwix-int8 | ms/tok | **25.6** | 26.3 | — | — |
+| 15 | Qwen3-8B qwix-int8 | ms/tok | **266.0** ¹ | 265.5 | — | — |
+| 16 | SigLIP 2 (b1 forward) | ms | **36.8** | 41.7 | 29.8 torch-MPS | 1.23× |
+| 17 | SD 3.5 Large @512² | ms/step | **454.4** | 457.2 | 553 torch-MPS | **0.82×** |
+| 17 | SD 3.5 Large @1024² | ms/step | **2089** | 2103 | 3078 torch-MPS | **0.68×** |
+| 18 | LoRA gemma4-E2B train | ms/step | **116.5** | 115.1 | 135.6 torch-MPS | **0.86×** |
+| 19 | Qwen3-0.6B maxtext train | ms/step | **369.5** | 362.6 | 818 torch-MPS | **0.45×** |
+| 21 | Qwen3.8-27B bf16 | ms/tok | **141.9** ¹ | 142.6 | 98.2 llama.cpp | 1.45× |
+
+¹ The second run of the row in the gate. Its first run, the first with
+the new plugin binary, read slower: row 8 24.6, row 15 347.0, row 21
+154.4 ms/token (see *Known costs in 0.12.0*).
+² The first of the row's two complete runs in the gate; the second read
+40.8 ms/token. Unlike rows 8, 15 and 21, this row showed no slow first
+run in the first release candidate's gate, so the first, less favourable
+reading stands. This release decodes row 10 about 2× slower than 0.11.9
+did; the cause and the coming fix are under *Known costs in 0.12.0*.
 
 Reading the table: metaljax is ahead of PyTorch-MPS on every training and
 diffusion row, and behind the dedicated Metal inference stacks on decode —
@@ -798,30 +896,33 @@ optimization target, and llama.cpp's hand-written kernels lead even
 mlx-lm on bf16. Rows without a goal cell have no like-for-like
 non-metaljax implementation (rows 14/15 are qwix-quantized JAX models).
 Several rows do not run on the JAX CPU backend at all at these sizes;
-where they do, the CPU cells are in `STATUS.md` (e.g. row 19: 1398 vs
-362.6 ms/step, row 16: 363.6 vs 41.7 ms, row 2: 312.1 vs 58.1 ms/token).
+where they do, the CPU cells (jax 0.12.0.1's, from the same gate) are in
+`STATUS.md` (e.g. row 19: 2001 vs 369.5 ms/step, row 16: 341.1 vs 36.8 ms,
+row 2: 313.8 (CPU in f32) vs 57.9 ms/token).
 Row 20 (Qwen3-235B-A22B 3-bit, 45.2 ms/tok at 0.11.8) left the suite at
 0.11.9: it needs ~104 GB of a 128 GB machine, more than a desktop session
 leaves free (`STATUS.md` fn 21).
 
 Correctness for these rows is gated the same night: greedy token streams
 are compared against the jax-CPU backend, and every divergence is
-accounted for (at the 0.11.9 gate: one certified-benign 1-bf16-ULP logit tie on
-gemma4-E2B, the accepted accumulation-order class; all other
-CPU-comparable rows agree exactly over 64 tokens).
+accounted for (at the 0.12.0 gate: gemma4-E2B parts from CPU at token
+51, as at 0.11.9's gate, where that divergence was certified benign as a
+1-bf16-ULP logit tie of the accepted accumulation-order class; the other
+five CPU-comparable rows agree exactly over 64 tokens).
 
 ### Training and recurrent workloads
 
 The acceptance workload, texmo, is a 106-config language-model training suite
 (dense, GRU/LSTM-family and linear-RNN cells, from tens of weights to
-several million) plus a 223-config performance sweep. At the 0.11.9
-release (jax 0.11.2; each alpha's results are in
+several million) plus a 223-config performance sweep. At the 0.12.0
+release (jax 0.12.0.1; every release's and alpha's results are in
 [`PROGRESS.md`](PROGRESS.md)):
 **106/106 correct** — one jitted training chunk per config executed on
 both backends from identical inputs, every output leaf compared against
 jax-CPU at a 1-ULP sensitivity-scaled tolerance — and the perf sweep is
-**1.14× faster** than the standing anchor over 223 matched configs (134
-configs improved >5 %, one regressed >5 %).
+**1.18× faster** than the standing anchor over 223 matched configs (141
+configs improved >5 %, one regressed >5 %) and 1.03× faster than
+0.11.9's release sweep.
 
 How it gets there: pure programs and counted-loop (`scan`/`fori_loop`)
 bodies are traced once into a fused Metal graph and replayed; small
@@ -889,14 +990,59 @@ sharding has no hardware), and denormals flushing to zero on the GPU.
 Performance and operational, not correctness:
 
 - **Decode trails the dedicated Metal inference stacks** by 1.1–1.9× on
-  the model table above; **prefill and model load trail by more** (see
-  STATUS.md's gap band). Decode is the optimized path.
-- **Large checkpoint restores can need the governor's machine line
-  raised.** The restore transient of the biggest rows sits above the
-  shipped `METALJAX_MEM_SYS_MB` default — row 10 (DeepSeek-V2-Lite) runs
-  at `METALJAX_MEM_SYS_MB=107520` on a 128 GB machine. Under the default
-  the governor refuses cleanly (`RESOURCE_EXHAUSTED`) rather than wedging
-  the machine, which is the contract, but the run does not start.
+  the model table above (row 10 by 4.0× in this release, see *Known costs
+  in 0.12.0*); **prefill and model load trail by more** (about 5× and
+  20–30× when last measured, 2026-08; not re-measured for 0.12.0). Decode
+  is the optimized path.
+- **The memory governor can refuse work that would still fit.** It is
+  there so that a program that outgrows the machine gets a clean
+  `RESOURCE_EXHAUSTED` instead of freezing macOS: as memory runs short it
+  paces host → device transfers, drops the page cache a load leaves
+  behind and trims the plugin's buffer caches, then waits up to 5 s at a
+  hard line, and refuses only if that is not enough. Its hard lines are ¾
+  of RAM for this process's footprint (`METALJAX_MEM_BUDGET_MB`) and ¾ of
+  RAM for everything the machine has claimed, wired, anonymous and
+  compressed, whoever holds it (`METALJAX_MEM_SYS_MB`).
+  Because the second line counts other applications, memory that could
+  still be paged out, and the freed blocks the system allocator keeps
+  cached (next item), the governor can refuse a load that would have
+  fitted, or that would merely have run slowly: in a synthetic test on
+  macOS 27.2.1 it refused at 57 GiB of live GPU buffers with 24 GiB
+  free, 25 GiB of the memory it counted being the allocator's stale
+  cache. Raise the two lines, or set `METALJAX_MEM_GOVERNOR=0` to turn
+  the governor off (and lose its protection). Large checkpoint restores
+  can need the machine line raised: row 10 (DeepSeek-V2-Lite) runs at
+  `METALJAX_MEM_SYS_MB=107520` on a 128 GB machine; under the default the
+  governor refuses it cleanly and the run does not start.
+  `METALJAX_MEM_FREE_SYSCTLS` replaces the kernel counters it reads for
+  free memory (see *What's new in 0.12.0*). The memory management is
+  being reworked to refuse as rarely as possible. Details:
+  [`notes/no-panic-governor.md`](notes/no-panic-governor.md).
+- **macOS's allocator keeps the large blocks a model loader frees.** A
+  checkpoint loader typically reads each tensor into a host array,
+  converts it, hands it to `jax.device_put` and drops it. macOS's
+  allocator caches freed large blocks inside the process, where they
+  count as the process's memory, for the system and for the governor. On
+  macOS 26.6.2 they stayed while the model decoded (46–47 GiB on the
+  MaxText rows 10 and 15); on macOS 27.2.1 the system takes them back by
+  itself, in three batches about 13–18, 25–30 and 37–42 s after the free
+  (46 GiB in a synthetic test). Setting `MallocLargeCache=0` in the
+  environment when the process starts turns that cache off. Measured on
+  macOS 26.6.2: row 15 then held 18 GiB after its load (its parameters
+  are 15.3 GiB) instead of 62–64 GiB, and peaked at 50–52 instead of
+  74–76 GiB; row 10 held 30–31 GiB instead of 77–78 while it decoded, and
+  peaked at 78 instead of 93 GiB. Not measured on macOS 27.
+- **macOS 27.2.1 froze twice in our synthetic tests right after a process
+  freed tens of GiB of large malloc blocks at once.** In about 32 runs
+  that freed 46 GiB of 1 GiB blocks, the machine stopped responding twice
+  and restarted on a kernel watchdog panic: once about 13 s after the
+  free, in a run that then filled GPU buffers through the plugin with the
+  memory governor off, and once at the free itself, in plain Python and
+  NumPy with no GPU and no plugin. 18–66 GiB of memory were free at the
+  time, so neither was an out-of-memory. Model loaders free host memory
+  in this way; the release gate's big model rows, whose loaders free tens
+  of GiB, did not meet it. Whether `MallocLargeCache=0` avoids it is not
+  known.
 - **A big quantized model pays a one-time pack wave.** Row 20
   (Qwen3-235B-A22B 3-bit), last run at 0.11.8, spent ~58 minutes packing
   quantized weights at a ~103 GB peak before steady decode (45.2 ms/token

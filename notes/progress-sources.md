@@ -5,7 +5,7 @@ maintainer machine R = /Users/oleg/metaljax), `B` = /Users/oleg/.cache/metaljax-
 `J` = /Users/oleg/.cache/metaljax-bench/logs/jax0120, `A` = J/alpha (B, J and A are run logs on that
 machine, not part of the repository). "file:N" = line N. `R/CLAUDE.md:N` is line N of CLAUDE.md
 at commit 2213e9a (`git show 2213e9a:CLAUDE.md`); the roadmap item named beside it is the stable
-reference. Reads were made on 2026-11-21/22. Nothing was re-measured: every value was copied from the file named, or
+reference. Reads were made on 2026-11-21/22 (the 0.12.0 section on 2026-11-26). Nothing was re-measured: every value was copied from the file named, or
 recomputed from committed / logged raw data by the script named (marked so).
 
 ## Columns that every release row shares
@@ -379,6 +379,67 @@ launches that ran only the identity check.
   failing: 161"), :13-14 (the two sparse spdot_general ids); `wc -l` of A1/jaxtests/failures.txt
   = 126 and errors.txt = 35. Judged against the DRAFT whitelist and baseline
   (R/notes/data/pinned-0.12.0.1-failures.txt and -counts.csv, A1/jax_suite.md:7-8).
+
+**0.12.0 (release, gate of 2026-11-26).** `G` = B/release-gate/2026-11-26, the release gate of the
+second release candidate (rc2): bundle ~/.cache/metaljax-bench/frozen-0120rc2-07ccf7b6, gate
+identity bcc1c2cfc9a3df0c3ca7f9e55fe78f7280c1332cec59ff9ba9cc00d2936da9a7. The gate ran in order
+of risk (J/release/rc2cut/gate/gate_by_risk.log): `scripts/release/rc_gate_run.sh <P> 2026-11-26
+V,G` (the test phase V and gate steps 2-4, logs in G/driver/), then `scripts/model_bench/stage_c3.sh`
+one row group at a time (G/c3/), then the real-cap tests (`rc_gate_run.sh ... CAP`, G/driver-cap/).
+Every cell below was printed with its source by
+J/release/docs0120/table_numbers.py (output J/release/docs0120/table_numbers.out), which also checks
+that every model record carries rc2's gate identity and plugin path.
+- date: G/jaxtests/run.json:85 (`"started": "2026-11-26 01:01:16"`). There is no release commit or
+  tag yet: the cell is the gate's run date, to be replaced by the tag commit's date if that differs.
+- commit 27c6812: G/driver/steps.log:1 ("HEAD 27c6812a912b..."); G/summary.md:3 ("tree `27c6812`").
+  rc2 = the first candidate (frozen-0120rc1-ed481336, built at 3a207f8, gated in
+  B/release-gate/2026-11-25) plus one commit, 27c6812 ("Memory governor on macOS 27: free is the sum
+  of the kernel's free terms"); between them main also gained dc01e7a, a test-only commit.
+- binary 0120rc2-07ccf7b6: G/summary.md:5 (plugin sha256 `07ccf7b6ba811de0`, MLX `c0b31bc23da2343b`,
+  metallib `3fe5b1a19a3d756a`, identity `bcc1c2cfc9a3df0c`); the full sha256
+  07ccf7b6ba811de027725a6230d82f287040883d333864ddee6d4ec3b5faba22 in G/jax_suite.md's environment
+  line (`METALJAX_PLUGIN_SHA256`).
+- jax tree, suite files 164: G/jaxtests/summary.csv has 164 rows, every one complete (no ⁱ);
+  G/jax_suite.md:3 (`jax-v0.12.0.1/tests` (164 test files)).
+- suite passed / failed / skipped / errors 29,582 / 126 / 7,097 / 35: sums of the four columns of
+  G/jaxtests/summary.csv (table_numbers.out section C); G/jax_suite.md:6 prints the same totals.
+- tests/ 5,930 / 140 / 0: G/driver/pytest.log:110 ("5930 passed, 140 xfailed, 6 warnings in
+  383.39s"); G/driver/steps.log:5 (`END V.pytest rc=0`). A/tools/pytest_xml_summary.py on
+  G/driver/pytest.xml with `--previous` = a1's pytest.xml (output
+  J/release/docs0120/tests-summary-rc2.txt): 5,930 / 140 / 0, 6,070 testcases, xfail ids added 0,
+  removed 0.
+- contract pass / pass: G/driver/execute_test.log:901 ("all cases match the CPU backend"),
+  G/driver/ingest_test.log:61 ("0 failed"); G/driver/steps.log:7, :9 (rc=0 each). Not a column: the
+  same phase's `bazel test //...` passed 8 of 8, of which 4 were executed and 4 served from bazel's
+  cache (G/driver/bazel_test.log, "Executed 4 out of 8 tests: 8 tests pass."). On the first
+  candidate's gate (B/release-gate/2026-11-25) ingest_test failed three governor checks on
+  macOS 27.2.1, the bug 27c6812 fixes.
+- texmo correctness 106/106: G/texmo_check.log:113 ("SUMMARY: 106 ok (20 via sensitivity scaling),
+  0 decline, 0 FAIL, 0 error, of 106"). The first candidate's gate read 105/106: db08-b4l1024 failed
+  once, an intermittent config that fails about 1 run in 100 on that candidate and on the 0.11.9
+  plugin alike: 4 FAIL in 360 runs on the candidate and 2 in 360 on the 0.11.9 plugin, in two
+  batches each (J/release/rc/os27/db08/steps.log: 60 runs, 1 and 0 FAIL; then 300 runs,
+  db08_rate_rc_300.out and db08_rate9_300.out, 3 and 2 FAIL), every FAIL the same blow-up
+  (worst=inf).
+- P1 1.1783 ᵐ: G/texmo_compare.log:4 ("metal ms/step : 1.1783x"), :1 (223 matched configs); sweep
+  header G/texmo_topconfs.log:2 ("configs=223 steps=256", the rc2 plugin and identity), :227
+  ("SUMMARY: 223 ok, 0 error"). The sweep file is G/texmo-topconfs-2026-11-26.jsonl.
+- P2 57.9 ᵐ: G/model_merged.jsonl:1 (`gemma4-12b-bf16`, metaljax, ok, `decode_ms_tok` 57.9,
+  `out_tokens` 128); G/model_gate.json row 2 `value` 57.9.
+- P3 116.5 ᵐ: G/model_merged.jsonl:19 (`lora-gemma4-e2b`, metaljax, ok, `step_ms`
+  116.46987...); G/model_gate.json row 18 `value`.
+- known failures: G/jax_suite.md:6 (126 failed / 35 errors), :9 ("NEW failures: 0 · NEW errors:
+  0 · ... fixed (remove from whitelist): 2 · still failing: 161"), :11-14 (the two sparse
+  spdot_general ids); `wc -l` of G/jaxtests/failures.txt = 126, errors.txt = 35. The whitelist and
+  its counts file were regenerated from G/jaxtests by `scripts/release/jax_suite_diff.py
+  G/jaxtests --emit-whitelist notes/data/pinned-0.12.0.1-failures.txt` (output
+  J/release/docs0120/emit-whitelist.out: "REMOVED" for those two ids, "wrote ... (126 failure
+  entries, 35 error entries ...) verdict of this run was PASS"); the regenerated pair is NOT committed with
+  the 0.12.0 documents (kept as J/release/docs0120/whitelist-regenerated.diff until Oleg has reviewed
+  it). Row 10: G/c3/cells.tsv lines 13-18
+  (main cell 42.34 ms/token at :13 and 40.82 at :17, one guard stop at :15; the presplit cell
+  NO NUMBER at :14, :16, :18), against 0.11.9's 20.31
+  (B/head-final/deepseek-v2-lite-g0119-r10-0927-232950.log:843). Row 20: models.md note ᵉ.
 
 ## Measured on jax 0.12 but not in the table (different protocol)
 

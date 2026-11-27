@@ -7,39 +7,44 @@ Headline metric per cell: LLM rows = warm decode ms/token; vision =
 forward ms; diffusion = ms/step; training = ms/step. ✗ = established
 impossible (with the measured reason). metaljax cells are the current
 release's gate values, measured on that release's binary; memory in
-parentheses is peak footprint where measured.
+parentheses is peak footprint where measured — for the metaljax cells in
+GiB, from the benchmark guard's flight log of the 0.12.0 gate (fn 12); the
+comparator cells keep the GB their own runs reported. The 0.12.0 metaljax
+cells and the re-measured jax-CPU cells ran on macOS 27.2.1; every
+comparator cell (mlx-lm, torch-MPS, llama.cpp) and the jax-CPU cells that
+were not re-measured are older, from macOS 26 (dates in their footnotes).
 
 | # | benchmark | jax CPU | metaljax | mlx-lm | torch-MPS | llama.cpp |
 |---|---|---|---|---|---|---|
-| 1 | gemma4-31B bf16 | ✗ f32=123 GB | **123.2** ¹² (63 GB) | 133.1 ⁷ | 148.7 | 111.2 ¹⁰ |
-| 2 | gemma4-12B bf16 | 312.1 (f32) | **58.1** ¹² (26 GB) | 58.3 ⁷ | 67.6 | 44.2 ¹⁰ |
-| 3 | gemma4-26B-A4B (MoE) | ✗ guard-killed @34 GB ⁶ | **31.2** ¹² | **17.0** | — | 16.9 ¹⁰ |
-| 4 | gemma4-E2B bf16 | 67.2 (bf16→f32) ⁵ | **16.9** ¹² | 10.5 ⁷ | — | — |
-| 5 | Qwen3-8B bf16 | 204.2 (bf16→f32) ⁵ | **36.2** (17 GB) | 30.4 | 38.1 | 29.6 ¹⁰ |
-| 6 | Llama-3.1-8B bf16 | 207.9 (bf16→f32) ⁵ | **39.2** ¹² | 29.4 | 35.5 | 29.2 ¹⁰ |
-| 7 | gpt-oss-20b | ✗ ¹ | **13.2** ¹² (34 GB) | **8.8** (13.8 GB, native MXFP4) | — | 6.7 ¹⁶ |
-| 8 | Qwen3.6-35B-A3B (MoE) | ✗ 144 GB | **23.5** (73 GB) | **13.7** | — | 15.3 ¹⁰ |
-| 9 | R1-Distill-32B | ✗ 131 GB | **198.3** (69 GB) | 131.8 | — | 114.9 ¹⁰ |
-| 10 | DeepSeek-V2-Lite (maxtext) | ✗ needs 50–105 GB ² | **20.3** ¹¹ (90 GB) | 10.5 | — | 10.7 ¹⁰ |
-| 11 | Qwen3-0.6B (keras-hub decode) | 28.6 | **5.1** ¹³ | 3.2 ¹³ | — | 3.4 ¹⁰ |
-| 12 | Mixtral 8×7B bf16 | ✗ | **70.5** ¹² (93 GB) | 53.5 ¹⁷ (93.4 GB) | — | — |
-| 13 | gemma4-E2B keras-int4 (packed) | 67.3 ⁸ | **6.0** ⁸ (48 GB load peak) | 4.5 ¹⁹ | — | — |
-| 14 | Qwen3-0.6B maxtext qwix-int8 | 143.2 | **26.33** | — | — | — |
-| 15 | *qwix-int8 Qwen3-8B* | 2118 | **265.5** (52 GB) | — | — | — |
-| 16 | SigLIP 2 (fwd b1 ms) | 363.6 | **41.74** | — | 29.8 (b32: 591) | — |
-| 17 | SD 3.5 Large (ms/diff-step) | ✗ ⁴ | **457.2** @512², **2102.8** @1024² | ✗ ⁹ | 553 @512², 3078 @1024² ⁹ ¹⁸ | — |
-| 18 | LoRA gemma4-E2B train (ms/step) | 1442 | **115.1** ¹² | — | 135.6 ³ | — |
-| 19 | Qwen3-0.6B maxtext train (ms/step) | 1398 | **362.6** | — | 818 ²⁰ | — |
+| 1 | gemma4-31B bf16 | ✗ f32=123 GB | **126.3** ¹² | 133.1 ⁷ | 148.7 | 111.2 ¹⁰ |
+| 2 | gemma4-12B bf16 | 313.8 (f32) | **57.9** ¹² | 58.3 ⁷ | 67.6 | 44.2 ¹⁰ |
+| 3 | gemma4-26B-A4B (MoE) | ✗ guard-killed @34 GB ⁶ | **31.5** ¹² (52 GiB) | **17.0** | — | 16.9 ¹⁰ |
+| 4 | gemma4-E2B bf16 | 67.1 (bf16→f32) ⁵ | **16.9** ¹² | 10.5 ⁷ | — | — |
+| 5 | Qwen3-8B bf16 | 202.9 (bf16→f32) ⁵ | **36.1** ¹² | 30.4 | 38.1 | 29.6 ¹⁰ |
+| 6 | Llama-3.1-8B bf16 | 201.7 (bf16→f32) ⁵ | **34.5** ¹² | 29.4 | 35.5 | 29.2 ¹⁰ |
+| 7 | gpt-oss-20b | ✗ ¹ | **13.0** ¹² (35 GiB) | **8.8** (13.8 GB, native MXFP4) | — | 6.7 ¹⁶ |
+| 8 | Qwen3.6-35B-A3B (MoE) | ✗ 144 GB | **21.2** ¹² (74 GiB) | **13.7** | — | 15.3 ¹⁰ |
+| 9 | R1-Distill-32B | ✗ 131 GB | **204.0** ¹² (68 GiB) | 131.8 | — | 114.9 ¹⁰ |
+| 10 | DeepSeek-V2-Lite (maxtext) | ✗ needs 50–105 GB ² | **42.3** ¹¹ (92 GiB) | 10.5 | — | 10.7 ¹⁰ |
+| 11 | Qwen3-0.6B (keras-hub decode) | 28.1 | **5.1** ¹³ | 3.2 ¹³ | — | 3.4 ¹⁰ |
+| 12 | Mixtral 8×7B bf16 | ✗ | **69.2** ¹² (95 GiB) | 53.5 ¹⁷ (93.4 GB) | — | — |
+| 13 | gemma4-E2B keras-int4 (packed) | 68.4 ⁸ | **5.8** ⁸ | 4.5 ¹⁹ | — | — |
+| 14 | Qwen3-0.6B maxtext qwix-int8 | 105.0 | **25.61** ¹² | — | — | — |
+| 15 | *qwix-int8 Qwen3-8B* | 2118 ¹² | **266.0** ¹² ²² (64–80 GiB) | — | — | — |
+| 16 | SigLIP 2 (fwd b1 ms) | 341.1 | **36.80** ¹² | — | 29.8 (b32: 591) | — |
+| 17 | SD 3.5 Large (ms/diff-step) | ✗ ⁴ | **454.4** @512², **2088.8** @1024² ¹² (21 / 26 GiB) | ✗ ⁹ | 553 @512², 3078 @1024² ⁹ ¹⁸ | — |
+| 18 | LoRA gemma4-E2B train (ms/step) | 1344 | **116.5** ¹² | — | 135.6 ³ | — |
+| 19 | Qwen3-0.6B maxtext train (ms/step) | 2001 | **369.5** ¹² | — | 818 ²⁰ | — |
 | 20 | *aspirational* Qwen3-235B-A22B 3-bit (mlx quant) | ✗ | excluded ²¹ | **28.0** (102.9 GB, load 12 s) | — | — |
-| 21 | Qwen3.8-27B bf16 (dense hybrid) | ✗ ¹⁴ | **142.6** (57 GB) | **106.4** ¹⁵ | — | 98.2 ¹⁰ |
+| 21 | Qwen3.8-27B bf16 (dense hybrid) | ✗ ¹⁴ | **141.9** ¹² (56 GiB) | **106.4** ¹⁵ | — | 98.2 ¹⁰ |
 
 **mlx-lm gap band (same Metal library underneath — the optimization
-target):** 31B **0.93×** (123.2 vs 133.1); 12B ~parity (58.1 vs a
-dated 58.3 ⁷); Qwen3-8B 1.19× (36.2 vs 30.4); Llama 1.33× (39.2 vs 29.4);
-gpt-oss 1.5× (13.2 vs 8.8 — native MXFP4 both sides); MoE 1.8× (31.2
-vs 17.0); Qwen3.8-27B 1.34× (142.6 vs 106.4). llama.cpp leads mlx-lm a further
-~1.25× on bf16 — the kernel frontier. metaljax prefill trails ~5×;
-load ~20–30×.
+target):** 31B **0.95×** (126.3 vs 133.1); 12B ~parity (57.9 vs a
+dated 58.3 ⁷); Qwen3-8B 1.19× (36.1 vs 30.4); Llama 1.17× (34.5 vs 29.4);
+gpt-oss 1.5× (13.0 vs 8.8 — native MXFP4 both sides); MoE 1.85× (31.5
+vs 17.0); Qwen3.8-27B 1.33× (141.9 vs 106.4). The mlx-lm cells ran on
+macOS 26, the metaljax cells on macOS 27.2.1. llama.cpp leads mlx-lm a
+further ~1.25× on bf16 — the kernel frontier.
 
 ## Footnotes
 
@@ -77,9 +82,9 @@ load ~20–30×.
    harness routes the int4 FFN through the quantized layers and gathers
    embedding rows before unpacking (scripts/model_bench/int4_fix.py,
    METALJAX_BENCH_INT4_FIX / _INT4_EMB=0 reproduce the original): the
-   CPU cell is that variant at the row protocol on jax 0.11.2 (67.3, 128
-   tokens; its stream equals metaljax's 64/64); the
-   0.11.9 cell (6.0, 128 tokens) is the variant on the release binary; the
+   CPU cell is that variant at the row protocol on jax 0.12.0.1 in the
+   0.12.0 gate (68.4; its first 64 tokens equal metaljax's); the
+   0.12.0 cell (5.8) is the variant on the release binary; the
    0.11.7 cell (77.0) timed the broken graph.  Packed int4
    stays packed on metaljax (2.7 vs 10.2 GB).
 9. Row 17 comparators: torch via the ungated diffusers mirror
@@ -107,26 +112,50 @@ load ~20–30×.
     where llama.cpp leads mlx-lm by only 1.08× (98.2 vs 106.4).
 11. Row 10 protocol: runs with `METALJAX_MEM_SYS_MB=107520` (its
     documented envelope; the shipped default sits under this row's
-    restore transient). The cell decodes the manifest prompt (50 DeepSeek
-    tokens in a 64-slot prefill) for 128 tokens, loop-only average of 127
-    steps, on the 0.11.9 release binary (20.31, jax 0.11.0 maxtext venv) — the
-    comparators' workload; the harness variant `MAXTEXT_RNG_PRESPLIT=1`
-    (the RNG split hoisted out of the timed loop) reads 19.10 on the same
-    binary. The checkpoint load peaks 99–111 GB against the 105 GB
-    projected guard, so about a third of its cells die at load (never
-    during decode, never a panic) and are rerun.
-12. The 0.11.9 cells: gate of 2026-09-27/28 on the release binary, jax 0.11.2
-    (the maxtext rows 10/14/15/19 on jax 0.11.0: no released flax imports on
-    0.11.2); the jax-CPU cells are jax 0.11.2's.  Greedy agreement vs jax-CPU:
-    rows 2/5/6/11/13 exact 64/64; row 4 parts at 51/64 (the certified-benign
-    tie); every metaljax stream equals the 0.11.8 records
-    (notes/release-gates-0.11.9.md).  In-battery vs standalone (the
-    suite-context class): row 3 31.2 vs 28.2 / 28.2; row 6 39.2 vs
-    34.5 / 34.6; row 18 115.1 vs 113.8 / 113.6 (the in-battery cells are the
-    table's, as in 0.11.7).  Standalone cells: row 7, whose battery run read
-    16.6 once against 13.1-13.3 in ten re-runs on the 0.11.8 and 0.11.9
-    binaries alike; row 12, refused cleanly in the gate's sequence while a
-    browser held ~7 GB of the machine (70.5 alone).
+    restore transient) under the benchmark's memory guard (`mem_guard.sh`:
+    budget 105 GiB, system line 110 GiB; it prints them as "GB"). The cell
+    decodes the manifest prompt (50 DeepSeek tokens in a 64-slot prefill)
+    for 128 tokens, loop-only average of 127 steps — the comparators'
+    workload. **The 0.12.0 cell is a regression: 42.34 ms/token, 2.1× slower
+    than 0.11.9's 20.31** (release rule 2; Oleg accepted shipping over it
+    on 2026-11-27, with the fix to follow shortly after the release; cause
+    and fix: models.md note ᴿ and notes/release-gates-0.12.0.md). The cell
+    is the first of the main cell's
+    two complete runs in the gate; the other read 40.82 (2.0×). The guard
+    stopped 1 of the main cell's 3 attempts during the checkpoint restore
+    (its projection of the footprint's growth crossed the budget); the two
+    that completed peaked at 92 and 96 GiB. The harness variant
+    `MAXTEXT_RNG_PRESPLIT=1` (the RNG split hoisted out of the timed loop)
+    has no 0.12.0 number: the guard stopped all 3 of its attempts during
+    the restore, twice at the system line and once on its projection, at
+    peaks of 96–107 GiB. Every stop was the guard's; there was no panic and
+    no out-of-memory error. Release binary, jax 0.12.0.1 (maxtext venv012),
+    macOS 27.2.1; the memory growth against 0.11.9 is fn 22.
+12. The 0.12.0 cells: the gate of 2026-11-26 on the release binary (bundle
+    `frozen-0120rc2-07ccf7b6`, plugin sha256 07ccf7b6…, gate identity
+    bcc1c2cf…), built at 27c6812; jax 0.12.0.1 in every venv (the maxtext
+    rows 10/14/15/19 included); **macOS 27.2.1** (26B131). The gate ran
+    in order of risk: the test phase and gate steps 2–4 (step 4 = the
+    battery, `final_run.sh`), then the big rows one group at a time from
+    least to most memory (`stage_c3.sh`), then the real-cap tests.
+    The jax-CPU cells of rows 2, 4, 5, 6, 11, 13, 14, 16, 18, 19 are the
+    battery's CPU legs on jax 0.12.0.1. The big rows have no CPU arm in the
+    gate: row 15's 2118 is from the row's first measurements (July–August
+    2026, jax 0.11.0).
+    Greedy agreement vs jax-CPU: rows 2/5/6/11/13 exact 64/64; row 4 parts
+    at 51/64 (the certified-benign tie). In-battery vs standalone (the suite-context class): row 3 31.5 vs
+    28.6 / 28.6; row 7 13.0 vs 13.2 / 13.1; row 17 @1024² 2088.8 in sequence
+    vs 2079.6 (the in-battery and in-sequence cells are the table's).
+    Re-draws: on macOS 27.2.1 the first run of a program with a new plugin
+    binary read slow on three big rows — row 15 347.0 ms/token against 266.0
+    on its re-draw, row 8 24.6 against 21.2, row 21 154.4 against 141.9 —
+    and those cells are the re-draws, run at the end of the same gate on the
+    same binary (both readings in the gate's `c3/cells.tsv`; the cause is not
+    established). Memory: peak footprint of the cell's own run (rows 3 and
+    7: their standalone re-draws; row 15: fn 22); the battery records no
+    memory, so rows 1, 2, 4-6, 11, 13, 14, 16, 18, 19 have none. Row 12 ran in
+    the gate's sequence under its approved 110 GiB envelope. No panic in the
+    gate.
 13. Row 11 harness: keras-hub `Qwen3CausalLM` on `hf://Qwen/Qwen3-0.6B`
     (bench id `qwen3-06b-keras`), replacing the maxtext decode harness
     under the best-available-implementation rule (Oleg, 2026-09-01) —
@@ -137,8 +166,10 @@ load ~20–30×.
     (same-day control 12.22 ms/tok). The mlx-lm cell is the same
     128-token window (3.2 / 3.2, 2026-09-06; the earlier 3.0 was a
     64-token generate).
-    Release cell: 5.1 ms/tok on the release binary (128 tokens; stream
-    identical to the 0.11.8 record); jax-CPU 28.6 on jax 0.11.2.
+    Release cell: 5.1 ms/tok on the 0.12.0 release binary (128 tokens; its
+    first 64 tokens equal jax-CPU's); jax-CPU 28.1 on jax 0.12.0.1. The
+    maxtext arm in the same gate: 7.91 ms/tok on Metal, 64.9 on jax-CPU
+    (64 tokens after a 5-token prompt).
 14. Row 21 CPU: 55.6 GB of bf16 weights plus the checkpoint's own page
     cache reaches ~116 GB of 128; two guarded attempts (the second with
     the load throttled to 0.4 GB/s) were killed during the load at RSS
@@ -181,4 +212,12 @@ load ~20–30×.
     leaves ~10 GB for everything else, and this machine no longer idles that
     low with the desktop session open (11.5–14 GB, also after a reboot).
     Its last cell was 45.2 ms/tok (0.11.8, 103 GB); models.md keeps its
-    history.
+    history. The 0.12.0 gate did not run it.
+22. Row 15 memory: peak footprint 64 GiB on the gate's first run and 80 GiB
+    on its re-draw (the cell's run), against 53 GiB at 0.11.9, and 62–64 GiB
+    held after the checkpoint load until the process ends. Row 10: 92 GiB
+    in the cell's run and 96 in the other complete run, against 83 GiB at
+    0.11.9 (its runs and stops: fn 11). These two MaxText rows are the only ones whose memory
+    grew (release rule 2: named as a regression in the gate report); every
+    other big row peaks within 2 GiB of its 0.11.9 run. Cause and
+    measurements: notes/release-gates-0.12.0.md.

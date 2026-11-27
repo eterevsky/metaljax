@@ -63,6 +63,7 @@ binary before its upload.
 | 2026-11-21 | main before the MLX update | 2213e9a · merge16-0d61e669 | jax-v0.12.0.1 | n/r | n/r | n/r | n/r | n/r | 4,684 / 113 / 0 | pass / pass | 106/106 | n/r | n/r | n/r | no whole-suite run on this binary: 40 per-file runs (merges 14-16) cover 32 distinct files; 131 files last ran on merge12. Draft whitelist: 128 ids + 35 ERROR entries = the 11-11 set minus 1 id that passed in those reruns (notes/data/pinned-0.12.0.1-failures.txt, committed in 2b9cc57) |
 | 2026-11-21 | MLX-update arm R7 (the validated arm of 4e01ed2) | 2213e9a + staged MLX v0.32.4 fork · R7-1cf85765 | jax-v0.12.0.1 | 163 | 29,575 | 126 | 7,097 | 35 | 5,900 / 134 / 0 | pass (3 runs) / pass | 106/106 | n/r | n/r | n/r | 126 = draft whitelist minus the 2 sparse spdot ids |
 | 2026-11-22 | **0.12.0a1** | 82ba37a · 0120a1-2efd079f | jax-v0.12.0.1 | 164 | 29,582 | 126 | 7,097 | 35 | 5,918 / 140 / 0 | pass / pass | 106/106 | 1.1506 | 56.2 ᵖ | 112.8 ᵖ | 126 ids + 35 ERROR (jax_suite.md); new vs whitelist 0, now passing 2. Found by this run: the first calls in a process take 1.6–2.1× as long as on the 0.11.9 plugin on model rows 2, 4, 16 and 18 (README, *Known costs*) |
+| 2026-11-26 | 0.12.0 | 27c6812 · 0120rc2-07ccf7b6 | jax-v0.12.0.1 | 164 | 29,582 | 126 | 7,097 | 35 | 5,930 / 140 / 0 | pass / pass | 106/106 | 1.1783 ᵐ | 57.9 ᵐ | 116.5 ᵐ | 126 ids + 35 ERROR (jax_suite.md); new vs whitelist 0, now passing 2 (still on the committed list; its regeneration awaits Oleg's review). Model row 10 (DeepSeek-V2-Lite) decodes 2.1× slower than at 0.11.9 and its RNG-presplit cell has no number, and rows 15 and 10 peak higher in memory (row 15 64-80 GiB against 53, row 10 91-107 against 83-87): regressions under release rule 2, released over on Oleg's answer of 2026-11-27; row 20 excluded (notes/release-gates-0.12.0.md) |
 
 **Legend.** Paths under `~/.cache/metaljax-bench/logs/` are the maintainer machine's run logs, not
 part of the repository.
@@ -95,7 +96,7 @@ part of the repository.
 - **contract** compares only as pass / fail (the case list grows).
 - **texmo correctness.** ᵗ = Stage-1 `texmo_check.py`, 104 configs (0.11.2: 96 ok + 8 known, run by an
   agent in a worktree). 106/106 = `plugin-native/texmo_gate.py` on the native plugin, from 0.11.4.
-- **P1** = geomean of anchor ms/step ÷ new ms/step (>1 = faster). Unmarked (0.11.6-0.11.9, a1): 223
+- **P1** = geomean of anchor ms/step ÷ new ms/step (>1 = faster). Unmarked (0.11.6-0.11.9, a1; 0.12.0 is marked ᵐ for its OS only): 223
   configs, `bench_texmo_pjrt.py` 256-step chunks, HEADLINE of `texmo_topconfs_compare.py` against
   `notes/data/topconfs16k-metal-2026-08-22.jsonl`. ᵃ 163 configs against the previous sweep: 0.11.2
   vs the 0.11.1+fixes dev sweep and 0.11.3 vs 0.11.2's (`texmo_topconfs.py`, Stage-1 route,
@@ -112,3 +113,8 @@ part of the repository.
   recorded one by context alone.
 - **Venv jax** (P1-P3): 0.11.0 to 0.11.7, 0.11.2 for 0.11.8-0.11.9, 0.12.0.1 from a1, so a1's step
   mixes jax-side and plugin-side causes (the same file's §2: the paired arm).
+- ᵐ a timing measured on macOS 27.2.1 (26B131); every earlier row ran on macOS 26 (0.11.9 and a1
+  on 26.6.2), so the step from 0.11.9 or a1 to 0.12.0 mixes the OS with the plugin and jax. Every
+  cell of the 0.12.0 row ran on macOS 27.2.1; the mark sits on the timings (P1-P3), the cells an OS
+  change can move by itself, and not on the test counts, which compare as before. 0.12.0's
+  P2 / P3 are battery cells from its release gate, like 0.11.9's, not alpha-panel readings (ᵖ).

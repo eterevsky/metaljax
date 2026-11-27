@@ -14,6 +14,7 @@ run that gates a release or an optimization.*
 | 2026-08-15 | P22 release measurement, Stage 1 (engine route) | 1.071⁴ | 0.97 | 0.58 | 0.66 | 0.72 | 163/163 | ~/.cache/metaljax-bench/logs/p22-release-measure/topconfs-stage1-engine.jsonl |
 | 2026-08-15 | **P22, phase-2 native plugin** (PJRT route, frozen dylib) | 1.002⁵ | 0.97 | 0.58 | 0.65 | 0.71 | texmo_gate 106/106 | notes/data/p22-release-measure-2026-08-15.{csv,json} |
 | 2026-08-16 | **P23 RC, native** (PJRT route, `frozen-rc-ed355691`) | 1.000⁶ | 0.92 | 0.58 | 0.65 | 0.71 | texmo_gate 106/106 | notes/data/p23-dispatch-2026-08-16.{csv,json} |
+| 2026-11-26 | **0.12.0 release gate** (223-configuration sweep, `frozen-0120rc2-07ccf7b6`) | 1.034⁷ | — | — | — | — | texmo_gate 106/106 | notes/data/texmo-topconfs-2026-11-26.jsonl |
 
 ¹ Two same-day runs merged: the buffer-cap correctness fix between
 them cost geomean 0.980 (−0.5% small configs → −4% largest class,
@@ -84,3 +85,17 @@ training step's compiled body and chunked replay. One line; the three rows are
 now **0.998 / 0.999 / 0.985** of Stage 1, the suite geomean **1.005** with
 106/106 rows within 1.2x, and the plan census is unchanged. RC binary
 `frozen-rc-ed355691`; `execute_test` 536/536, gate 106/106.
+
+⁷ A different sweep from the rows above: the release gate's 223-configuration
+set (`bench_texmo_pjrt.py`, 256-step chunks, through PJRT), on jax 0.12.0.1
+and macOS 27.2.1, on the 0.12.0 release binary (rc2,
+`frozen-0120rc2-07ccf7b6`). "vs prev" here is
+against the previous release's sweep of the same set (0.11.9,
+notes/data/texmo-topconfs-2026-09-27.jsonl, jax 0.11.2, macOS 26.6.2):
+**1.0343×** faster in geomean, 52 configurations faster by more than 5 %, one
+slower by more than 5 % (README, *Known costs in 0.12.0*). Against the
+standing anchor of that set (notes/data/topconfs16k-metal-2026-08-22.jsonl):
+**1.1783×**. The weight-class medians are left empty: the classes above
+describe the 163-configuration set. No row was appended here between
+2026-08-16 and this one; the release sweeps of that period are PROGRESS.md's
+P1 column. Gate report: notes/release-gates-0.12.0.md.

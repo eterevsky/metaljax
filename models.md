@@ -72,12 +72,14 @@ Notes:
   and battery-protocol re-runs on the 0.11.8 and 0.11.9 binaries alike) and
   row 12 (refused cleanly in sequence while a browser held ~7 GB of the
   machine; 70.5 alone). Rows 3, 6 and 18 keep their in-battery cells with the
-  standalone readings in STATUS.md fn 12, the 0.11.7 convention.
+  standalone readings in notes/release-gates-0.11.9.md (*Standalone
+  re-draws*), the 0.11.7 convention.
   The 0.11.8 column was measured 2026-09-23 and the 0.11.9 column 2026-09-27/28,
   both on jax 0.11.2 (the maxtext rows 10, 14, 15, 19 on jax 0.11.0: no
   released flax imports on 0.11.2); rows 8, 9, 12 under the memory governor.
-- **The 0.12.0 column** was measured 2026-11-26 on the release candidate rc2
-  (`frozen-0120rc2-07ccf7b6`, built at 27c6812), on jax 0.12.0.1 in every venv
+- **The 0.12.0 column** was measured 2026-11-26 on the release binary (the
+  second release candidate, `frozen-0120rc2-07ccf7b6`, built at 27c6812, which
+  Oleg chose as 0.12.0 on 2026-11-27), on jax 0.12.0.1 in every venv
   (the maxtext rows 10, 14, 15, 19 included) and on **macOS 27.2.1** (26B131);
   every earlier column ran on macOS 26 (0.11.9 on 26.6.2), so a step from
   0.11.9 to 0.12.0 mixes the plugin, jax 0.12 and the OS. Rows 8, 9, 12 under
@@ -104,9 +106,10 @@ Notes:
   loop on every call (220 more kernel launches and about 19.5 ms more GPU time
   per decode step, measured on the first release candidate, which differs
   from this binary only in the memory governor). A plugin fix is drafted,
-  not yet reviewed, and is NOT in this binary. Whether 0.12.0 ships over this
-  regression is Oleg's decision (release rule 2); as of 2026-11-27 it is not
-  made. The row's second cell, the harness variant with the RNG split
+  not yet reviewed, and is NOT in this binary. Oleg accepted shipping 0.12.0
+  over this regression on 2026-11-27 (release rule 2), with the fix to follow
+  shortly after the release (notes/release-gates-0.12.0.md, *Verdict*).
+  The row's second cell, the harness variant with the RNG split
   hoisted out of the timed loop (`MAXTEXT_RNG_PRESPLIT=1`, 19.1 at 0.11.9),
   has no 0.12.0 number: the benchmark's memory guard stopped all 3 of its
   attempts during the checkpoint load, on both release candidates; the main

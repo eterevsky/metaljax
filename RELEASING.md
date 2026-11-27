@@ -33,9 +33,9 @@ cd /Users/oleg/metaljax
 .venv/bin/python -m pytest tests/
 ```
 
-All green, no skips you did not expect. Baseline: **6,034 tests** at
-the MLX v0.32.4 update (5,900 passed + 134 xfailed, 4e01ed2); the case
-list grows, so compare failed and xfailed ids, not totals. Everything runs through
+All green, no skips you did not expect. Baseline: **6,070 tests** at
+0.12.0 (5,930 passed + 140 xfailed, the release gate of 2026-11-26); the
+case list grows, so compare failed and xfailed ids, not totals. Everything runs through
 the plugin, so pin the binary under test with `METALJAX_PLUGIN_PATH` when
 it matters.
 
@@ -131,8 +131,9 @@ above), over every step's record in that directory. One gate directory
 measures ONE identity: a step refuses (exit 2) a directory whose
 `plugin.txt` holds another binary's records — after a re-freeze use
 `GATE_DATE=<date>-<tag>`. Budget **about 1-1.5 h**: 0.11.9's run took 64 min
-(jax 24.0 min, texmo 17.8 min, models 22.2 min; its `steps.tsv`), and
-0.12.0a1's jax step 35.7 min.
+(jax 24.0 min, texmo 17.8 min, models 22.2 min; its `steps.tsv`),
+0.12.0a1's jax step 35.7 min, and 0.12.0's run 53 min (jax 16.9 min,
+texmo 17.7 min, models 18.3 min; the gate of 2026-11-26).
 
 **The overnight run of a release candidate is ONE machine-lock hold** over
 the local suites (step 1), this command and the big-memory model rows,
@@ -373,8 +374,8 @@ Wraps `scripts/model_bench/final_run.sh`, then audits:
 - merges the `[maxtext] … RESULT {json}` lines from
   `final_run.jsonl.maxtext` into records shaped like `final_run.jsonl`;
 - `scripts/model_bench/compare_tokens.py` — bf16 greedy streams must match
-  CPU. Certified-benign tie-flip rows (`gemma4-e2b-bf16`, `llama31-8b-bf16`
-  — STATUS.md footnote 21) are warnings; a divergence on any other row is a
+  CPU. Certified-benign tie-flip rows (`gemma4-e2b-bf16`, `llama31-8b-bf16`;
+  the current one, row 4 at token 51/64, is in STATUS.md footnote 12) are warnings; a divergence on any other row is a
   gate fail, and so is a bf16 pair without both legs ok with token_ids;
 - per-row timing table vs the LAST RELEASE's column of `models.md`, named
   by `LEDGER_BASELINE` in `scripts/release/model_gate_report.py` (today

@@ -2,7 +2,8 @@
 
 ## Goal
 Build a JAX backend that runs on Apple-silicon GPUs via Metal, on this machine
-(M5 Max; macOS 26.6.2, Xcode 27.2 as of 2026-11). North star: **everything the `~/texmo`
+(M5 Max, 128 GiB; macOS 27.2.1 (26B131), Xcode 27.2 as of 2026-11-25; every
+0.11.9 baseline was measured on macOS 26.6.2). North star: **everything the `~/texmo`
 project runs on CPU must run on Metal, preferably faster** (texmo trains many
 small language models: dense/GRU-style layers, norms, softmax/CE loss, Adam,
 `lax.scan`, RNG). Milestone zero: `a = jnp.array([1, 2, 3]); print(2 * a)`
@@ -81,7 +82,12 @@ executes on the Metal device through plain `jax.numpy`.
 - **Version tracks jax** (Oleg, 2026-10-28): metaljax 0.x.y is built and
   tested against jax 0.x.y and depends on that jax line only (0.12.0:
   `jax>=0.12.0,<0.12.1`). (History: 0.4.x jumped straight to 0.11.0 to
-  start tracking the pin.)
+  start tracking the pin.) **X.Y.Z.T** (Oleg, 2026-11-25): "let's aim to
+  follow X.Y.Z version of Jax exactly, but we can have separate minor T
+  version in X.Y.Z.T, that doesn't follow JAX version. So our version can
+  be 0.12.0 even though upstream JAX is on 0.12.0.1." X.Y.Z comes from the
+  pinned jax, ignoring jax's own fourth part; a metaljax-only release on
+  an unchanged jax X.Y.Z takes the next T (0.12.0 -> 0.12.0.1 -> 0.12.0.2).
 - **Alphas during pin moves** (Oleg, 2026-11-21: "we should release alpha
   version with partial implementation. Track the number of passing tests
   and the performance. This would make the process less opaque."): a pin
@@ -553,14 +559,45 @@ executes on the Metal device through plain `jax.numpy`.
    Also in 0.11.6: bf16 msl fast paths (the 25× topconfs cliff → 0.99
    geomean vs fp32; `notes/topconfs16k-sweep-2026-08-22.md`) and the
    16-bit scatter-add fix.
-24. **jax 0.12 move → metaljax 0.12.0 (in progress; alphas first).** Pin
+24. **jax 0.12 move → metaljax 0.12.0 (gated; 0.12.0 = rc2, chosen by
+   Oleg 2026-11-27; TestPyPI upload approved; the PyPI upload, tag and
+   push still need his go-ahead).** Pin
    jax/jaxlib 0.12.0.1 (XLA d8679698, PJRT C API 0.116, VHLO 1.22;
    `notes/jax-0.12-pin.md`); the gap to stock jax 0.12.0.1 measured and
    closed item by item (`notes/gap-vs-jax-0.12.0.1-2026-11-11.md`); the
    vendored MLX rebased to v0.32.4 (32 fix branches, `notes/patches/`);
    the release gate rebuilt around one frozen bundle
-   (`scripts/release/`). 0.12.0a1 is the first build of the line;
-   `PROGRESS.md` tracks each alpha.
+   (`scripts/release/`). 0.12.0a1 was the first build of the line;
+   `PROGRESS.md` tracks each alpha. Since a1: Metal refusals are
+   RESOURCE_EXHAUSTED at every PJRT entry (b2219fd), the host-transfer
+   staging pool (931ed4e), MLX fork branch 32 (cold compiles, fa7a170),
+   version 0.12.0 (3a207f8). Two release candidates, both gated on macOS
+   27.2.1 in order of risk (Oleg, 2026-11-25: "While I'm away, start the
+   0.12 release suite, starting with the less risky benchmarks and ending
+   with the most risky ones."; RELEASING.md describes one hold that starts
+   with the real-cap tests): rc1 =
+   `frozen-0120rc1-ed481336` (built at 3a207f8; gate
+   `logs/release-gate/2026-11-25`: ingest_test failed 3 governor checks on
+   macOS 27, texmo met the intermittent db08-b4l1024); rc2 =
+   `frozen-0120rc2-07ccf7b6` (identity bcc1c2cf…, built at 27c6812 = rc1
+   + the macOS 27 governor fix; gate `logs/release-gate/2026-11-26`: test
+   phase PASS, jax 29,582 / 126, texmo 106/106, battery 0 rows >10 %
+   slower, real cap PASS; C3: row 10 regressed, rows 15 and 10 grew in
+   memory). Rule 2: row 10 decodes 2.1x slower than 0.11.9 (cell 42.34
+   ms/tok, the first of its two complete runs; the other 40.82, 2.0x;
+   jax 0.12 inlines scan bodies, FoldConstants stops at
+   the loop boundary; fix drafted, uncommitted, in worktree j012-foldhoist,
+   NOT in either candidate) and its presplit cell got no number (guard-killed at load 3
+   of 3 on both candidates); row 15's peak 64-80 GiB against 53 and row
+   10's 91-107 against 83-87. Oleg, 2026-11-27: "Sounds good to promote
+   rc2 to 0.12.0 with the view to treat row 10 regression shortly after
+   launch." -- so 0.12.0 = rc2, to be released over these (gate verdict
+   REGRESSION, judged by hand on the big rows -- the tooling read WARN;
+   gate report `notes/release-gates-0.12.0.md`, whose Verdict section
+   says which items his words name). The regenerated jax whitelist pair
+   is NOT committed: his review of it is still open.
+   Follow-ups: the fold fix first (0.12.0.1), the allocator flush, the
+   memory-governor overhaul.
 
 ## Environment note
 - venv is **Python 3.14.4** (texmo needs PEP-649 lazy annotations; jaxlib
@@ -617,6 +654,41 @@ executes on the Metal device through plain `jax.numpy`.
 - All PJRT events are born ready — `jax.block_until_ready` is a **no-op** on
   this backend, so time through `np.asarray` (or `mx::eval`), never through
   block_until_ready.
+- **macOS 27 split the kernel's free-page count** (found 2026-11-25 by
+  ingest_test, fixed in 27c6812): from Darwin 27 `vm.page_free_count` is
+  the global free queue only; the kernel's free (vm_stat "Pages free") also
+  holds `vm.page_free_cpu_count` and, on memory-tagging hardware (the M5),
+  four `vm.mte.*` tag-storage terms. Reading the first alone, the governor
+  counted 0.4-1.9 GB of free pages as claimed and refused / paced that
+  early. `runtime/free_terms.h` now sums the terms per Darwin version
+  (Darwin 26 unchanged), and `METALJAX_MEM_FREE_SYSCTLS` replaces the list.
+  Not guarded: nothing checks the sum against the kernel's own count at
+  run time, and the non-MTE Darwin 27 list (M1-M4) is inferred, not
+  measured (`notes/no-panic-governor.md` section 2.2).
+- **First runs with a new plugin binary read slow on macOS 27**: in both
+  0.12.0 gates, a model row's first run with the candidate's binary decoded
+  7-31 % slower than a re-draw of the same cell at the end of the gate,
+  43-83 min later and after the real-cap tests (row 15t 347-349 vs 266
+  ms/tok, row 21 154.4 vs 141.9-142.4, row 8 24.6 vs 21.2-23.0), steady
+  state included, not just warm-up. Cause not established (OS compile
+  caches suspected). Re-draw a row before judging it, and record both
+  readings (the gates' `c3/cells.tsv` hold both).
+- **macOS 27.2.1 can freeze after very large frees** (kernel watchdog
+  panics #10 and #11, 2026-11-25; record
+  `~/.cache/metaljax-bench/logs/jax0120/release/rc/shakedown-2026-11-25.md`
+  sections 8-9): 2 of ~32 synthetic runs that freed 46 GiB of 1 GiB malloc
+  blocks froze the machine with 18-66 GiB free, one of them in plain
+  Python + numpy with no GPU and no plugin, so not a metaljax bug, but
+  model loaders free memory this way. The 27.2.1 allocator returns freed
+  large blocks on a timer (~13 / 25 / 37 s after the free); 26.6.2 kept
+  them while the MaxText rows decoded (`MallocLargeCache=0` turns the
+  cache off; measured on 26 only). Neither gate met the freeze. **Panic
+  experiments go to a second Mac, not the main machine** (Oleg proposed
+  it, 2026-11-25: "It's awkward that you are running on the same machine.
+  Maybe you could keep running here, but test via ssh on `mini`?"; the
+  main agent then committed to running none here): `mini` (Mac
+  mini M4, 32 GiB, `ssh mini.local`, still on macOS 26.6.2 as of
+  2026-11-27, when it ran tests/ from the 0.12.0 wheel: 5,891 passed), was set up for them; passwords and sudo there are Oleg's.
 - *HISTORICAL (Stage 1, retired 0.11.6):* the trampoline shim's C-ABI
   requirements (Device_GetAttributes' non-null deleter,
   AddressableDeviceLogicalIds, the hand-encoded DeviceAssignmentProto), the
