@@ -441,6 +441,23 @@ that every model record carries rc2's gate identity and plugin path.
   NO NUMBER at :14, :16, :18), against 0.11.9's 20.31
   (B/head-final/deepseek-v2-lite-g0119-r10-0927-232950.log:843). Row 20: models.md note ᵉ.
 
+### jax 0.12.1 move, first run (2026-11-30): the 0.12.0 binary on jax 0.12.1
+
+F = `~/.cache/metaljax-bench/logs/jax0121/first-contact`. Not a gate: one top-level agent ran the released
+plugin (`frozen-0120rc2-07ccf7b6`, loader from the tree at 9bc67c9) in a new environment
+(`venvs/jax0121`: jax / jaxlib 0.12.1 and `hypothesis`, every other package as `.venv`; F/venv-freeze.txt),
+under the machine lock in batches while other agents worked, on macOS 27.2.1.
+- Suite: 169 files (168 top-level in `jax-v0.12.1/tests` + `third_party/scipy/line_search_test.py`), each
+  through `run_jax_tests.run_file` as the gate runs it, driven by F/suite_batch.py; totals 38,685 collected /
+  28,658 passed / 2,274 failed / 7,753 skipped / 35 errors from F/first-contact.md (per file: F/per-file.tsv).
+  New failures and their groups: F/new-failures.tsv (2,148; each re-run on Metal with tracebacks and on CPU
+  in the same environment: CPU 2,132 passed, 16 skipped, 0 failed).
+- tests/: all of `tests/` in 5 batches, 5,812 passed / 122 failed (2 of them strict XPASS) / 136 xfailed;
+  F/tests/failures.tsv; the CPU-reference changes were confirmed by CPU-only probes in both environments
+  (F/cpu-*.txt), on representative forms, not on every id.
+- Not run: execute_test, ingest_test, the bazel tests, texmo, any model row, any timing. The suite's wall
+  time is not a measurement.
+
 ## Measured on jax 0.12 but not in the table (different protocol)
 
 - **Row 2, 8-token decode.** J/ingest/fix1/model/*.jsonl, fix2/model/*.jsonl and fix3/model/*.jsonl:
