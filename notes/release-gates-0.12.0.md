@@ -171,10 +171,20 @@ to review it or drop it from the commit). So the regenerated pair is NOT committ
 the committed pair stays the draft of 2026-11-21 that the gate judged against (163 entries, the two
 fixed ids still on it; a rerun reports them as fixed, which is not a failure), and the regenerated pair
 is kept for his review as `~/.cache/metaljax-bench/logs/jax0120/release/docs0120/whitelist-regenerated.diff`.
-He had been told before answering that the list has not had an id-by-id pass by him: against 0.11.8's
-list it has 48 new entries, all classified in the gap review of 2026-11-11 (35 error nodes the old runner
-counted but never listed, 9 complex-plane accuracy tests that fail identically on CPU, 4 f64 tests under
-the keep-raising policy). Not put to him: 54 of the 161 entries cite no approval of his. (0.11.9 on jax-v0.11.2: 28,679 / 135; the trees differ, so the
+He had been told before answering that the list has not had an id-by-id pass by him, and that against
+0.11.8's list it has 48 new entries, all classified in the gap review of 2026-11-11 (35 error nodes the old
+runner counted but never listed, 9 complex-plane accuracy tests that fail identically on CPU, 4 f64 tests
+under the keep-raising policy). That count was taken against the wrong file (corrected 2026-11-29):
+`pinned-0.11.8-failures.txt` is the list for the jax-v0.11.0 tree (129 ids), while 0.11.8 and 0.11.9 were
+judged against `pinned-0.11.2-failures.txt` (135 ids, jax-v0.11.2 tree), which already held the 9
+complex-plane tests. Against that list the regenerated one has 39 new entries, 122 carried over and 13
+gone. The 39: the 35 error nodes, which 0.11.9's run had too without listing them (33 teardown errors
+of compilation-cache tests, 2 collection errors for the missing `hypothesis`), and 4 f64 tests that are
+new in jax 0.12 (`checkify_test` `test_enable_x64_inner_scope0/1`,
+`lax_autodiff_test` `testAsinhAcoshGradLargeValuesFloat640/1`). The 13: 12 pass in this gate's run (checkify
+2, jaxpr_effects 1, layout 3, profiler_session 3, shard_map 1, sparse BCOO 2), and
+`testAcoshGradLargeValuesFloat64` no longer exists: jax 0.12 parametrized it into the two
+`testAsinhAcosh…` arrivals. Not put to him: 54 of the 161 entries cite no approval of his. (0.11.9 on jax-v0.11.2: 28,679 / 135; the trees differ, so the
 counts compare only within one tree.)
 
 ## Stage B — texmo → **PASS**
