@@ -69,8 +69,31 @@ _spec.loader.exec_module(PI)
 # The ledger column every model row is judged against: the LAST RELEASE's
 # label in models.md's header.  Move it after a release ships (with
 # texmo_gate.sh's TEXMO_PREV_RELEASE and texmo_gate_report.py DEFAULT_REFS),
-# reviewed like any code change.
-LEDGER_BASELINE = "0.11.9"
+# reviewed like any code change.  0.12.0 since that release shipped; it
+# judges only the ROW_BENCH rows below.  Rows 10 and 15,
+# whose 0.12.0 regressions Oleg accepted for that release only, are not
+# among them: the big-memory rows are judged by hand, row 10's speed and
+# the peak memory of rows 10 and 15 against 0.11.9 (RELEASING.md, "The
+# big-memory rows").
+LEDGER_BASELINE = "0.12.0"
+# The frozen bundle the LEDGER_BASELINE release was built from: every record
+# of texmo_gate_report.py's DEFAULT_REFS["prev_release"] must carry its
+# plugin path (gatetools_test.py checks it).  Move it WITH LEDGER_BASELINE.
+LAST_RELEASE_BUNDLE = "frozen-0120rc2-07ccf7b6"
+# Rows the LEDGER_BASELINE release shipped over an accepted regression on
+# (0.12.0: Oleg, 2026-11-27; notes/release-gates-0.12.0.md, Verdict).  None
+# may enter ROW_BENCH while listed (gatetools_test.py checks it).  Row 10:
+# speed (42.3 ms/token at 0.12.0 against 20.3 at 0.11.9) and peak memory;
+# row 15: peak memory only, which this report does not measure (its 0.12.0
+# speed cell, 266.0 against 265.5, is a valid baseline).  Remove a row with
+# its RELEASING.md exception.
+ACCEPTED_REGRESSION_ROWS = (10, 15)
+# Rows whose SPEED reference stays on an older ledger column (a subset of
+# ACCEPTED_REGRESSION_ROWS): the step-4 table shows that column's figure,
+# named in the cell, never the LEDGER_BASELINE cell, which holds the accepted
+# regression.  A ledger that has such a row but not the held column (or no
+# figure in it) is a gate FAIL.
+HELD_BASELINE = {10: "0.11.9"}
 DEFAULT_REGRESS_TOL = 0.10
 DEFAULT_TOKEN_KNOWN = "gemma4-e2b-bf16,llama31-8b-bf16"
 REGRESS_TOL = DEFAULT_REGRESS_TOL
@@ -176,6 +199,10 @@ def token_leg_problems(by_key):
 # Rows absent from this map are not produced by final_run.sh (blocked cells:
 # 8, 9, 10, 12, 15, 17, 20) and are reported as "not in this run".
 # UPDATE THIS MAP whenever final_run.sh's row list or models.md changes.
+# Never add an ACCEPTED_REGRESSION_ROWS row (10, 15) here while RELEASING.md's
+# 0.11.9 exception for it stands: this map judges against LEDGER_BASELINE,
+# whose row-10 cell is the accepted 2.1x regression
+# (notes/release-gates-0.12.0.md, Verdict); gatetools_test.py checks it.
 ROW_BENCH = {
     1:  ("gemma4-31b-bf16", "decode_ms_tok"),
     2:  ("gemma4-12b-bf16", "decode_ms_tok"),
@@ -353,10 +380,33 @@ def main():
                              f"{LEDGER_BASELINE!r} (LEDGER_BASELINE, the last "
                              f"release): no baseline to judge against")
         col_label = f"{LEDGER_BASELINE} (MISSING)"
+    # rows held on an older column (HELD_BASELINE): shown with that column's
+    # figure, never the LEDGER_BASELINE cell (the accepted regression)
+    held_col = {}
+    for num, column in sorted(HELD_BASELINE.items()):
+        if num not in ledger:
+            continue
+        held_col[num] = column
+        hlabel, hrows = parse_ledger(ns.ledger, column)
+        hprev = hrows.get(num, (None, None))[1] if hlabel is not None else None
+        if hprev is None:
+            knob_problems.append(
+                f"the ledger {ns.ledger} has no {column!r} figure for row "
+                f"{num} (HELD_BASELINE: its {LEDGER_BASELINE} cell is an "
+                f"accepted regression, not a baseline)")
+        ledger[num] = (ledger[num][0], hprev)
     table, regressed, newly_failing, newly_passing = [], [], [], []
     for num in sorted(ledger):
         name, prev = ledger[num]
         bench = ROW_BENCH.get(num)
+        if num in held_col:
+            table.append((num, name, prev, None, None,
+                          f"not in final_run.sh; judged by hand vs "
+                          f"{held_col[num]}"
+                          + (f" = {prev:g}" if prev is not None else "")
+                          + f" ({LEDGER_BASELINE} accepted regression, "
+                          f"RELEASING.md big-memory rows)"))
+            continue
         if not bench:
             table.append((num, name, prev, None, None, "not in final_run.sh"))
             continue
@@ -459,6 +509,8 @@ def main():
     L.append("|---|---|---:|---:|---:|---|")
     for num, name, prev, val, delta, note in table:
         p = "—" if prev is None else f"{prev:g}"
+        if num in held_col:
+            p += f" ({held_col[num]})"
         v = "—" if val is None else f"{val:.4g}"
         d = "—" if delta is None else f"{delta:+.1%}"
         L.append(f"| {num} | {name} | {p} | {v} | {d} | {note} |")
@@ -523,7 +575,9 @@ def main():
             "warnings": warns,
             "ledger_column": col_label,
             "rows": [{"row": n, "name": nm, "prev": p, "value": v,
-                      "delta": d, "note": no} for n, nm, p, v, d, no in table],
+                      "delta": d, "note": no,
+                      "prev_column": held_col.get(n, LEDGER_BASELINE)}
+                     for n, nm, p, v, d, no in table],
             "regressed": [{"row": n, "name": nm, "prev": p, "value": v,
                            "delta": d} for n, nm, p, v, d in regressed],
             "newly_failing": [{"row": n, "name": nm, "note": no}

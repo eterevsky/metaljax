@@ -37,18 +37,22 @@
 #     commit it under notes/data/ with the next release's raw data.
 #
 # LAST-RELEASE COMPARISON (0.12.0, release rule 2).  The standing anchor
-# above is the 2026-08-22 run; 0.11.9's gate measured 1.139x faster than it,
-# so a 10 % regression against the last release would still clear the 3 %
-# geomean bar.  The sweep is therefore ALSO compared, with the same
-# thresholds, against the last release's own gate run on its release binary:
-# $TEXMO_PREV_RELEASE, default notes/data/texmo-topconfs-2026-09-27.jsonl
-# (0.11.9 gate, frozen-0119main-c8577cab, jax 0.11.2).  A regression against
-# either is a gate failure, and so is an anchor or last-release config the
-# new sweep lacks.  TEXMO_PREV_RELEASE= (empty) turns the second comparison
-# off -- loudly: WARN in the log, the report and the record.  Move TEXMO_PREV_RELEASE to this release's sweep
-# after it ships.  (jax 0.12 changed the IR of some configs -- 22 norm/rmsnorm
-# backward configs reorder AD sums -- so a delta there may be jax's, not the
-# plugin's: attribute it before calling it either way.)
+# above is the 2026-08-22 run; 0.11.9's gate measured 1.139x faster than it
+# and 0.12.0's 1.178x, so a 10 % regression against the last release would
+# still clear the 3 % geomean bar.  The sweep is therefore ALSO compared,
+# with the same thresholds, against the last release's own gate run on its
+# release binary: $TEXMO_PREV_RELEASE, default
+# notes/data/texmo-topconfs-2026-11-26.jsonl (0.12.0 gate,
+# frozen-0120rc2-07ccf7b6, jax 0.12.0.1, macOS 27.2.1; 0.11.9's
+# texmo-topconfs-2026-09-27.jsonl, jax 0.11.2 on macOS 26.6.2, until 0.12.0
+# shipped).  A regression against either is a gate failure, and so is an
+# anchor or last-release config the new sweep lacks.  TEXMO_PREV_RELEASE=
+# (empty) turns the second comparison off -- loudly: WARN in the log, the
+# report and the record.  Move TEXMO_PREV_RELEASE to this release's sweep
+# after it ships.  (A pin move or an OS change between the reference and the
+# new sweep can move a config by itself -- jax 0.12 reordered the AD sums of
+# 22 norm/rmsnorm backward configs -- so attribute a delta before calling it
+# the plugin's either way.)
 #
 # Wall time: (a) ~40-60 min, (b) ~1-1.5 h.
 #
@@ -60,7 +64,8 @@
 #   $GATE_DATE.jsonl (commit it), made only AFTER the report exists (fix
 #   round 5); the step refuses to start (exit 2) when that path -- or the
 #   sweep's -- resolves to a file git tracks (GATE_DATE=2026-09-27 would
-#   have overwritten the last release's reference).  GATE_DATE is just a
+#   have overwritten 0.11.9's reference, GATE_DATE=2026-11-26 would
+#   overwrite 0.12.0's).  GATE_DATE is just a
 #   name: an alpha snapshot runs with RELEASE_GATE_DIR=<alpha dir>
 #   GATE_DATE=0.12.0a1, without --smoke.
 #
@@ -95,9 +100,9 @@ gate_require_plugin texmo_gate || exit 2
 SUITE_CSV=${TEXMO_SUITE_CSV:-$MJ_ROOT/benchmarks/texmo-suite.csv}
 TOPCONFS=${TEXMO_TOPCONFS:-$MJ_ROOT/top_confs.jsonl}
 ANCHOR=${TEXMO_ANCHOR:-$MJ_ROOT/notes/data/topconfs16k-metal-2026-08-22.jsonl}
-# The last release's own sweep (0.11.9 gate run; see the header).
-TEXMO_PREV_RELEASE=${TEXMO_PREV_RELEASE-$MJ_ROOT/notes/data/texmo-topconfs-2026-09-27.jsonl}
-TEXMO_PREV_LABEL=${TEXMO_PREV_LABEL:-0.11.9 release gate (frozen-0119main-c8577cab, jax 0.11.2)}
+# The last release's own sweep (0.12.0 gate run; see the header).
+TEXMO_PREV_RELEASE=${TEXMO_PREV_RELEASE-$MJ_ROOT/notes/data/texmo-topconfs-2026-11-26.jsonl}
+TEXMO_PREV_LABEL=${TEXMO_PREV_LABEL:-0.12.0 release gate (frozen-0120rc2-07ccf7b6, jax 0.12.0.1, macOS 27.2.1)}
 # Not used by this gate's compare leg; recorded so the suite-perf anchor
 # has one home.  (0.11.5 release native arm.)
 TEXMO_SUITE_ANCHOR=${TEXMO_SUITE_ANCHOR:-$HOME/.cache/metaljax-bench/logs/release-0.11.5/suite106-native.jsonl}

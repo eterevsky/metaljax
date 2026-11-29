@@ -81,7 +81,13 @@
 # 2 refused; 75 the lock was not obtained in 4 h.  A failing cell never
 # stops the later rows.  The cells are judged by hand against models.md's
 # last release column (model_gate_report.py does not read them), as at
-# 0.11.9 (notes/release-gates-0.11.9.md, "Stage C3").
+# 0.11.9 (notes/release-gates-0.11.9.md, "Stage C3"), EXCEPT rows 10 and 15,
+# whose 0.12.0 regressions Oleg accepted for that release only: row10m's
+# speed against 0.11.9's 20.3 ms/token (presplit 19.1), never 0.12.0's
+# 42.3; peak memory against 0.11.9's flight logs, row 15t 53 GiB (26-28
+# held after the load), row 10 83 GiB (presplit 87).  RELEASING.md ("The
+# big-memory rows") says where the numbers come from and when the
+# exception ends.
 # an inherited SHELLOPTS (errexit would end the stage silently at the first
 # failing command) or BASHOPTS: refused before anything can fail
 if env | grep -qE '^(SHELLOPTS|BASHOPTS)='; then

@@ -83,6 +83,7 @@ import csv
 import importlib.util
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -1329,8 +1330,11 @@ def _supports(script, flag):
     return flag in h.stdout
 
 
+# "prev" follows the report's tracked default (the last release's sweep): a
+# release-mode report refuses any other --prev-release file
+TEXMO_DEFAULT_REFS = _load("texmo_gate_report_refs", TEXMO_REPORT).DEFAULT_REFS
 TEXMO_REFS = {"anchor": ROOT / "notes/data/topconfs16k-metal-2026-08-22.jsonl",
-              "prev": ROOT / "notes/data/texmo-topconfs-2026-09-27.jsonl",
+              "prev": ROOT / TEXMO_DEFAULT_REFS["prev_release"],
               "suite": ROOT / "benchmarks/texmo-suite.csv",
               "top": ROOT / "top_confs.jsonl"}
 needs_texmo_refs = pytest.mark.skipif(
@@ -1479,9 +1483,160 @@ def test_texmo_gate_defaults_match_report():
         assert f"$MJ_ROOT/{refs[key]}" in sh, (var, refs[key])
 
 
+def test_texmo_default_prev_release_is_tracked_and_complete():
+    """(post-0.12.0) The default last-release sweep exists, git tracks it
+    unmodified, and it times every configuration of the anchor and of
+    top_confs.jsonl: a reference config missing from it would not be
+    compared, and the report fails a new sweep that lacks one of ITS
+    configs."""
+    prev = ROOT / TEXMO_DEFAULT_REFS["prev_release"]
+    assert prev.is_file(), prev
+    _git(ROOT, "ls-files", "--error-unmatch", TEXMO_DEFAULT_REFS["prev_release"])
+    assert not _git(ROOT, "status", "--porcelain", "--",
+                    TEXMO_DEFAULT_REFS["prev_release"]).strip(), prev
+    cmp_mod = _load("texmo_cmp_refs", ROOT / "scripts" / "texmo_topconfs_compare.py")
+    timed = {k for k, v in cmp_mod.load(str(prev), "metal").items() if v.get("ms")}
+    anchor = set(cmp_mod.load(str(ROOT / TEXMO_DEFAULT_REFS["anchor"]), "metal"))
+    lines = [l for l in (ROOT / TEXMO_DEFAULT_REFS["topconfs"])
+             .read_text().splitlines() if l.strip()]
+    top = {(r["spec"], r["precision"], r["batch"], r["length"])
+           for r in map(json.loads, lines)}
+    assert anchor and len(top) == len(lines), (len(anchor), len(top))
+    assert not anchor - timed, sorted(anchor - timed)[:3]
+    assert not top - timed, sorted(top - timed)[:3]
+    assert len([l for l in prev.read_text().splitlines() if l.strip()]) \
+        == len(top), prev
+
+
 # ---- fix round 4: the model report ----------------------------------------
 
-LEDGER = """| # | benchmark | 0.11.9 | HEAD |
+_MODEL_MOD = _load("model_gate_report_baseline", MODEL_REPORT)
+MODEL_BASELINE = _MODEL_MOD.LEDGER_BASELINE
+# Rows the last release shipped over accepted regressions on, and the rows
+# among them whose speed reference is held on an older column: the tool's
+# own reviewed constants (model_gate_report.py), not a copy here.
+ACCEPTED_REGRESSION_ROWS = _MODEL_MOD.ACCEPTED_REGRESSION_ROWS
+HELD_BASELINE = _MODEL_MOD.HELD_BASELINE
+
+
+def test_model_baseline_column_covers_every_judged_row():
+    """(post-0.12.0) The tracked models.md has exactly one LEDGER_BASELINE
+    header cell, and every row the report judges has a number in it (a
+    judged row without a baseline would be reported NEW, never REGRESSED)."""
+    mod = _load("model_gate_report_ledger", MODEL_REPORT)
+    label, rows = mod.parse_ledger(ROOT / "models.md")
+    assert label is not None, mod.LEDGER_BASELINE
+    missing = [n for n in mod.ROW_BENCH
+               if n not in rows or rows[n][1] is None]
+    assert not missing, (mod.LEDGER_BASELINE, missing)
+
+
+def test_model_baseline_is_the_column_left_of_head():
+    """(post-0.12.0, review F2) LEDGER_BASELINE is the LAST release: the
+    tracked models.md's header cell immediately left of 'HEAD'.  One step
+    further left is allowed only while the cell left of HEAD is this tree's
+    own version (src/metaljax/__init__.py): the release in preparation has
+    its column appended (RELEASING.md 4.5) before it ships, and the baseline
+    moves after -- the tree at the release tag must not fail its own
+    self-test.  A baseline two releases behind, or on any other column,
+    fails."""
+    lines = [l for l in (ROOT / "models.md").read_text().splitlines()
+             if l.strip().startswith("|")]
+    header = [c.replace("*", "").strip()
+              for c in lines[0].strip().strip("|").split("|")]
+    assert header.count("HEAD") == 1, header
+    head = header.index("HEAD")
+    own = re.search(r'^__version__\s*=\s*"([^"]+)"',
+                    (ROOT / "src/metaljax/__init__.py").read_text(),
+                    re.M).group(1)
+    if header[head - 1] == own and MODEL_BASELINE != own:
+        assert header[head - 2] == MODEL_BASELINE, (own, header)
+    else:
+        assert header[head - 1] == MODEL_BASELINE, (own, header)
+
+
+def test_texmo_default_prev_release_is_the_last_release_bundle():
+    """(post-0.12.0, review F2) Every record of the default last-release
+    texmo sweep was measured by ONE gate identity on the plugin of
+    LAST_RELEASE_BUNDLE, the bundle the LEDGER_BASELINE release shipped (a
+    revert to 0.11.9's 2026-09-27 sweep, whose records carry no identity,
+    fails here)."""
+    prev = ROOT / TEXMO_DEFAULT_REFS["prev_release"]
+    recs = [json.loads(l) for l in prev.read_text().splitlines() if l.strip()]
+    assert recs, prev
+    idents = {r.get("gate_identity") for r in recs}
+    assert len(idents) == 1 and None not in idents, idents
+    bundles = {Path(r.get("plugin_path") or "").parent.name for r in recs}
+    assert bundles == {_MODEL_MOD.LAST_RELEASE_BUNDLE}, bundles
+
+
+def test_model_accepted_regression_rows_stay_off_the_ledger_baseline():
+    """(post-0.12.0) The report judges no row 0.12.0 shipped over a
+    regression on.  Row 10's LEDGER_BASELINE cell holds the accepted speed
+    regression (42.3 against 0.11.9's 20.3); row 15 is off ROW_BENCH because
+    it is a C3 row, and its accepted regression is peak memory, which has no
+    ledger cell.  Every held row is one of them, and the hand judgment that
+    keeps them on 0.11.9 is written where it is done."""
+    mod = _load("model_gate_report_rows", MODEL_REPORT)
+    judged = [n for n in mod.ACCEPTED_REGRESSION_ROWS if n in mod.ROW_BENCH]
+    assert not judged, (f"rows {judged} would be judged against "
+                        f"{mod.LEDGER_BASELINE}: give them a per-row "
+                        f"baseline first (RELEASING.md, big-memory rows)")
+    assert set(mod.HELD_BASELINE) <= set(mod.ACCEPTED_REGRESSION_ROWS), \
+        (mod.HELD_BASELINE, mod.ACCEPTED_REGRESSION_ROWS)
+    rel = (ROOT / "RELEASING.md").read_text()
+    c3 = (ROOT / "scripts" / "model_bench" / "stage_c3.sh").read_text()
+    assert ("row 10's speed, and the peak memory of rows 10 and 15, are "
+            "judged against 0.11.9") in " ".join(rel.split())
+    for text in (rel, c3):
+        assert "20.3" in text and "53 GiB" in text and "83 GiB" in text
+
+
+def test_model_held_row_shows_its_held_baseline(tmp_path, groot):
+    """(post-0.12.0, review F1) A HELD_BASELINE row's line in the step-4
+    table carries the held column's figure, named, and the hand-judgment
+    note -- never the LEDGER_BASELINE cell (the accepted regression); a
+    ledger with that row but without the held column FAILs."""
+    if not HELD_BASELINE:
+        pytest.skip("no held rows")
+    _GROOT[:] = [groot]
+    for num, column in sorted(HELD_BASELINE.items()):
+        body = LEDGER.strip().splitlines()
+        rows = []
+        for l in body[2:]:     # each fixture row: the same figure in both
+            v = l.split("**")[1]
+            rows.append(l.replace(f"| **{v}** |", f"| **{v}** | **{v}** |", 1))
+        text = "\n".join(
+            [f"| # | benchmark | {column} | {MODEL_BASELINE} | HEAD |",
+             "|---|---|---:|---:|---:|"] + rows
+            + [f"| {num} | held row ᵖ | **20.3** | **42.3** ᵖ ᴿ | |"]) + "\n"
+        rc, rec, out = _model(tmp_path, _model_raw(tmp_path / "ok.jsonl"),
+                              ledger_text=text)
+        assert (rc, rec.get("status")) == (0, "PASS"), out
+        line = [l for l in rec["markdown"].splitlines()
+                if l.startswith(f"| {num} |")]
+        assert len(line) == 1, rec["markdown"]
+        assert f"| 20.3 ({column}) |" in line[0], line
+        assert f"judged by hand vs {column} = 20.3" in line[0], line
+        assert "42.3" not in line[0], line
+        row = [r for r in rec["rows"] if r["row"] == num]
+        assert row and row[0]["prev"] == 20.3 \
+            and row[0]["prev_column"] == column, row
+        # the held column missing: FAIL, never the baseline cell instead
+        text = "\n".join(
+            [f"| # | benchmark | {MODEL_BASELINE} | HEAD |",
+             "|---|---|---:|---:|"] + body[2:]
+            + [f"| {num} | held row ᵖ | **42.3** ᵖ ᴿ | |"]) + "\n"
+        rc, rec, out = _model(tmp_path, _model_raw(tmp_path / "ok.jsonl"),
+                              ledger_text=text)
+        assert rec.get("status") == "FAIL", out
+        assert any("HELD_BASELINE" in p for p in rec.get("problems", [])), \
+            rec.get("problems")
+        assert "42.3" not in [l for l in rec["markdown"].splitlines()
+                              if l.startswith(f"| {num} |")][0], out
+
+
+LEDGER = f"""| # | benchmark | {MODEL_BASELINE} | HEAD |
 |---|---|---:|---:|
 | 2 | gemma4-12B | **50.0** | |
 | 4 | gemma4-E2B | **10.0** | |
@@ -1861,7 +2016,9 @@ def test_r5_7_model_baseline_is_the_last_release_by_name(tmp_path, groot):
     _GROOT[:] = [groot]
     slow = _model_raw(tmp_path / "slow.jsonl", scale=1.5)
     appended = "".join(
-        l + (" 0.12.0 gate |" if i == 0 else " ---: |" if i == 1 else
+        # a column whose name merely BEGINS with the baseline's (the shape a
+        # later 0.12.0.1 column has) is never taken as the baseline
+        l + (f" {MODEL_BASELINE}.1 |" if i == 0 else " ---: |" if i == 1 else
              f" **{float(l.split('**')[1]) * 1.5:g}** |")
         + "\n" for i, l in enumerate(LEDGER.strip().splitlines()))
     rc, rec, out = _model(tmp_path, slow, ledger_text=appended)
@@ -1874,7 +2031,8 @@ def test_r5_7_model_baseline_is_the_last_release_by_name(tmp_path, groot):
     assert rec.get("status") == "FAIL", out
     # no column of that name: FAIL
     rc, rec, out = _model(tmp_path, _model_raw(tmp_path / "ok.jsonl"),
-                          ledger_text=LEDGER.replace("0.11.9", "0.11.8"))
+                          ledger_text=LEDGER.replace(f"| {MODEL_BASELINE} |",
+                                                     "| an older release |"))
     assert rec.get("status") == "FAIL", out
 
 
@@ -2096,11 +2254,15 @@ def test_r5_12_texmo_sweep_under_the_gate_dir_never_a_reference(tmp_path, groot)
     (root / "benchmarks" / "texmo-suite.csv").write_text(
         "name,spec,precision,batch,length,mode\nc000,s,fp32,1,1,scan\n")
     (root / "top_confs.jsonl").write_text('{"spec": "s"}\n')
-    for ref in ("notes/data/topconfs16k-metal-2026-08-22.jsonl",
-                "notes/data/texmo-topconfs-2026-09-27.jsonl"):
+    # the anchor and the CURRENT last-release default (2026-09-27 until
+    # 0.12.0 shipped); GATE_DATE below names the latter's date
+    prev_ref = TEXMO_DEFAULT_REFS["prev_release"]
+    prev_date = re.fullmatch(r"notes/data/texmo-topconfs-(.+)\.jsonl",
+                             prev_ref).group(1)
+    for ref in ("notes/data/topconfs16k-metal-2026-08-22.jsonl", prev_ref):
         (root / ref).write_text('{"SENTINEL": "tracked reference"}\n')
     _commit_all(root, "texmo root")
-    prev = root / "notes/data/texmo-topconfs-2026-09-27.jsonl"
+    prev = root / prev_ref
     sh = root / "scripts" / "release" / "texmo_gate.sh"
 
     def run(gate_date, gd):
@@ -2109,7 +2271,7 @@ def test_r5_12_texmo_sweep_under_the_gate_dir_never_a_reference(tmp_path, groot)
             env=_clean_env(RELEASE_GATE_DIR=str(gd), GATE_DATE=gate_date,
                            METALJAX_PLUGIN_PATH=str(BUNDLE),
                            METALJAX_GATE_LOCK="0"))
-    r = run("2026-09-27", tmp_path / "g1")
+    r = run(prev_date, tmp_path / "g1")
     assert r.returncode == 2, r.stdout + r.stderr
     assert prev.read_text() == '{"SENTINEL": "tracked reference"}\n'
     r = run("0.12.0a1", tmp_path / "g2")

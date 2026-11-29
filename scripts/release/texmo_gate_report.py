@@ -30,9 +30,10 @@ performance (scripts/bench_texmo_pjrt.py):
   * any single config slower than TEXMO_CONFIG_TOL x (default 1.3)
                                                     -> gate fail
   * the same two thresholds against --prev-release, the last release's own
-    sweep (0.11.9's gate run since 0.12.0): a regression against the last
-    release fails the gate even when the standing anchor is far behind
-    (release rule 2).  Without --prev-release (TEXMO_PREV_RELEASE set
+    sweep (0.12.0's gate run, notes/data/texmo-topconfs-2026-11-26.jsonl,
+    since 0.12.0 shipped; 0.11.9's 2026-09-27 run before): a regression
+    against the last release fails the gate even when the standing anchor
+    is far behind (release rule 2).  Without --prev-release (TEXMO_PREV_RELEASE set
     empty) the step is at best WARN, and the report and the record say the
     last-release comparison was OFF.
   * a config of the anchor (or of the last release's sweep) that the new
@@ -103,7 +104,9 @@ DEFAULT_REFS = {
     "suite_csv": "benchmarks/texmo-suite.csv",
     "topconfs": "top_confs.jsonl",
     "anchor": "notes/data/topconfs16k-metal-2026-08-22.jsonl",
-    "prev_release": "notes/data/texmo-topconfs-2026-09-27.jsonl",
+    # the last release's own sweep: 0.12.0's gate run (frozen-0120rc2-
+    # 07ccf7b6, jax 0.12.0.1, macOS 27.2.1); move it after a release ships
+    "prev_release": "notes/data/texmo-topconfs-2026-11-26.jsonl",
 }
 
 

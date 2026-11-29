@@ -379,10 +379,14 @@ Wraps `scripts/model_bench/final_run.sh`, then audits:
   gate fail, and so is a bf16 pair without both legs ok with token_ids;
 - per-row timing table vs the LAST RELEASE's column of `models.md`, named
   by `LEDGER_BASELINE` in `scripts/release/model_gate_report.py` (today
-  `0.11.9`; a missing column is a gate fail), `models.md` itself tracked
+  `0.12.0`; a missing column is a gate fail), `models.md` itself tracked
   and byte-identical to HEAD; flagging rows regressed > 10 % and rows newly
   failing (both gate fails). Move `LEDGER_BASELINE` after a release ships;
-  appending this release's column (4.5) does not move the baseline;
+  appending this release's column (4.5) does not move the baseline. A row
+  in `HELD_BASELINE` (today row 10, held on `0.11.9`: "The big-memory rows"
+  below) is listed with the held column's figure, named in the cell and
+  the note, never the `LEDGER_BASELINE` cell; a ledger without that
+  column's figure for it is a gate fail;
 - provenance: the report reads exactly `final_run.jsonl{,.maxtext}`, and
   every record must carry this gate's identity, a start time inside the
   step and the platform its backend names (`final_run.sh` sets
@@ -426,7 +430,33 @@ cell, or one that exited non-zero, fails the stage (exit 1, `CELL <tag> NOT
 OK` in `c3/driver.log`). The cells are judged by hand against `models.md`'s
 last release column, > 10 % slower = regressed, as in
 `notes/release-gates-0.11.9.md` "Stage C3"; a guard kill or a clean
-RESOURCE_EXHAUSTED is a no-panic data point, never a pass. `rc_gate_run.sh`
+RESOURCE_EXHAUSTED is a no-panic data point, never a pass.
+
+**Exception: row 10's speed, and the peak memory of rows 10 and 15, are
+judged against 0.11.9, not 0.12.0.** 0.12.0 shipped over these regressions,
+accepted by Oleg for that release only (`notes/release-gates-0.12.0.md`,
+*Verdict*), so those 0.12.0 figures are not a baseline (row 15's 0.12.0
+speed cell, 266.0 against 265.5, is not a regression and is one):
+
+- row 10 (`row10m`) speed against **20.3 ms/token** (`models.md`'s 0.11.9
+  cell; 20.31 unrounded), never the 0.12.0 cell's 42.3; its presplit
+  variant against **19.1** (`models.md` note ᴿ; 0.12.0 has no number);
+- peak memory (flight-log footprint; `models.md` has no memory column)
+  against 0.11.9's own flight logs, as tabulated in
+  `notes/release-gates-0.12.0.md` *Stage C3* and *Memory*: row 15 (`row15t`)
+  **53 GiB** peak and 26-28 GiB held after the load, row 10 **83 GiB**
+  (presplit **87 GiB**). Report the 0.12.0 figures beside them (row 15
+  64-80 GiB peak and 62-64 GiB held after the load, row 10 91-107 GiB).
+
+Delete the speed exception once the row-10 fix (constant folding across the
+loop boundary, planned for 0.12.1) has shipped and its gate has measured
+row 10 (with `HELD_BASELINE`'s row-10 entry in `model_gate_report.py`);
+delete the memory one once a fix for the memory growth has shipped and been
+measured the same way (with `ACCEPTED_REGRESSION_ROWS` there). Every other
+big row's speed is judged against the `models.md` column `LEDGER_BASELINE`
+names (today 0.12.0), and any other row's peak, where one is compared,
+against the last release gate's flight logs (today 0.12.0's); re-check this
+paragraph whenever `LEDGER_BASELINE` moves (4.5). `rc_gate_run.sh`
 runs it as phase `C3` inside its hold; on its own it takes the lock for the
 whole stage (`METALJAX_GATE_LOCK=0` only when a caller of the script holds
 it: refused when no lock with an owner exists, or when the owner's pid is
@@ -456,7 +486,12 @@ Update, in this order:
   benchmark rows, run columns). The gate's per-row table is the source.
   After the release ships, move `LEDGER_BASELINE` (model_gate_report.py),
   `TEXMO_PREV_RELEASE` (texmo_gate.sh) and DEFAULT_REFS (texmo_gate_report.py)
-  to it.
+  to it, and `LAST_RELEASE_BUNDLE` (model_gate_report.py) to its frozen
+  bundle; re-check the exception paragraph of "The big-memory rows" above.
+  A row the release shipped over a regression on keeps its older baseline
+  (today row 10's speed and the peak memory of rows 10 and 15, against
+  0.11.9; `HELD_BASELINE` / `ACCEPTED_REGRESSION_ROWS`) until its fix has
+  shipped and been measured.
 - `README.md` — headline numbers.
 - `notes/data/` — commit the raw JSONLs the gates produced.
 
@@ -468,6 +503,19 @@ raw log, the release binary's identity and each step's environment. Overall
 PASS / WARN / REGRESSION / INCOMPLETE / REGRESSION-ACCEPTED (exit 0/0/1/3/4;
 an accepted regression names its ids in the overall line). Oleg greenlights
 TestPyPI from it.
+
+summary.md's overall does NOT cover stage C3 (the big-memory rows):
+`stage_c3.sh` fails a cell only when it has no number or exited non-zero,
+`rc_gate_run.sh`'s overall comes from the phase exit codes, and summary.py
+reads nothing of `c3/`, so a row 10 at 2x its baseline still reads PASS
+there. Before asking Oleg, write the C3 verdict into the gate report
+(`notes/release-gates-<version>.md`) by hand and put it in front of him with
+summary.md: row 10 (`row10m`) against 20.3 ms/token and its presplit cell
+against 19.1; the peaks of `row15t`, `row10m` and `row10m-p` against 53, 83
+and 87 GiB (0.11.9's flight logs; "The big-memory rows" above, while its
+exception stands); every other C3 row against the `LEDGER_BASELINE` column,
+> 10 % slower = regressed. A regressed C3 row makes the gate verdict
+REGRESSION (release rule 2), whatever summary.md's overall says.
 
 ---
 
@@ -620,7 +668,7 @@ and `TEXMO_PREV_RELEASE=` empty):
 | `METALJAX_PLUGIN_PATH` | none — required | the plugin inside the frozen release bundle; every gate step refuses to run unless `scripts/release/plugin_identity.py check --probe` finds every library the plugin loads, and its mlx.metallib, inside the bundle, statically AND as dyld really loads it in each step interpreter; the identity (plugin + MLX + metallib + the metaljax Python files the step's interpreter resolves) is logged to `$GATE_DIR/plugin.txt`, re-checked after each step, and compared across steps by summary.py |
 | `METALJAX_PLUGIN_SHA256` / `METALJAX_GATE_IDENTITY` | set by gatelib | pin the expected digest / identity for later steps |
 | `METALJAX_GATE_LOCK` | 1 | take `/tmp/metaljax-bench.lock` around steps 2 and 3 and per cell in `final_run.sh`; `0` = the caller holds it for the whole run (accepted only while a lock with an owner file exists whose owner pid is the script or one of its ancestors, in every script since fix round 5); any value but 0 / 1 is refused |
-| `TEXMO_PREV_RELEASE` | `notes/data/texmo-topconfs-2026-09-27.jsonl` (0.11.9 gate) | the only TEXMO_ variable a release gate may inherit, and only EMPTY: turns the last-release comparison OFF, reported as WARN; move the default in `texmo_gate.sh` (and `texmo_gate_report.py` DEFAULT_REFS) after a release ships |
+| `TEXMO_PREV_RELEASE` | `notes/data/texmo-topconfs-2026-11-26.jsonl` (0.12.0 gate) | the only TEXMO_ variable a release gate may inherit, and only EMPTY: turns the last-release comparison OFF, reported as WARN; move the default in `texmo_gate.sh` (and `texmo_gate_report.py` DEFAULT_REFS) after a release ships |
 | `RELEASE_GATE_DIR` | `~/.cache/metaljax-bench/logs/release-gate/<date>` | where every gate artifact goes |
 | `GATE_DATE` | today | just the directory name (use for re-runs: `2026-08-04-rerun`) |
 
