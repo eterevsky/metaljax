@@ -37,7 +37,9 @@ slower, and its variant cell with no number) and over the memory growth of rows 
 he answered repeated it only as "your explicit yes on row 10". His answer names row 10's regression; this
 report reads it as covering the three items of that question, together with his statement of 2026-11-25
 on the memory growth, made on rc1's numbers (quoted at the end of this section). The answer is a go-ahead
-for TestPyPI only; the PyPI upload needs its own.
+for TestPyPI only; the PyPI upload needed its own, which he gave on 2026-11-29, after the report of the
+TestPyPI checks had put that reading to him again: "Ok, let's publish 0.12.0 publicly." He did not
+comment on the reading.
 
 - **Passed on rc2**: the test phase (`tests/` 5,930 passed / 140 xfailed / 0 failed; `execute_test.py`
   all cases match the CPU backend; `ingest_test.py` 0 failed; the plugin's bazel tests 8 of 8, 4 of them from bazel's cache); the
@@ -565,6 +567,19 @@ environment on a Mac mini (M4, 32 GiB, macOS 26.6.2 25G83; jax and jaxlib 0.12.0
   torch-MPS), texmo's bf16 sweep and its 106-configuration speed sweep, the `jax.export` harness sweep,
   the model-sized command-buffer canaries. The staging-pool costs were not re-measured.
 - Release steps after this report (2026-11-27, on Oleg's answer above): the docs commit, the wheel built
-  from the frozen rc2 bundle and its smoke tests, and the TestPyPI upload. Still his: the review of the
-  regenerated whitelist pair (section *Stage A*; not committed), the go-ahead for PyPI, the tag and the
-  push.
+  from the frozen rc2 bundle and its smoke tests, and the TestPyPI upload.
+- Published to PyPI on 2026-11-29 (21:51 UTC), on Oleg's go-ahead of that day: one file,
+  `metaljax-0.12.0-py3-none-macosx_26_0_arm64.whl`, sha256 `1777e13f63146abf9eb2536b9cf8e0530cc1f0825f0e7888cf5afbe79136f726`
+  (89,385,171 bytes), built at `4e8a8fc` from the rc2 bundle; the file TestPyPI received on 2026-11-27,
+  and PyPI's recorded sha256 equals it. Right before the upload RELEASING.md's step-6 check was repeated
+  (verify-wheel record, sha256, gate identity `bcc1c2cf…` of this gate). After it, `metaljax==0.12.0`
+  was installed from PyPI alone into fresh environments: Python 3.12, 3.13 and 3.14 on the M5 (macOS
+  27.2.1) and Python 3.13 on the mini (M4, macOS 26.6.2). Each resolved jax and jaxlib 0.12.0.1, ran
+  `2 * jnp.array([1, 2, 3])` on `MetalDevice(id=0)`, a jitted gradient and the RNG (the M5 ones a scan
+  too) with the same values, and the installed plugin hashed to rc2's `07ccf7b6…`. Before that, on
+  2026-11-27, the TestPyPI install had run this repository's `tests/` on the mini: 5,891 passed, 23
+  skipped, 140 xfailed, none failed, in one run (the section *After the gate* describes the earlier run
+  of a trial wheel there). Logs: `~/.cache/metaljax-bench/logs/jax0120/release/wheel0120/`
+  (`pypi-upload.log`, `pypi-verify.log`, `pypi-verify-mini.log`, `mini-26.6.2-testpypi/`).
+- Still Oleg's: the review of the regenerated whitelist pair (section *Stage A*; not committed), the tag
+  (`v0.12.0` on `4e8a8fc`, the commit the wheel was built from) and the push.

@@ -559,9 +559,9 @@ executes on the Metal device through plain `jax.numpy`.
    Also in 0.11.6: bf16 msl fast paths (the 25× topconfs cliff → 0.99
    geomean vs fp32; `notes/topconfs16k-sweep-2026-08-22.md`) and the
    16-bit scatter-add fix.
-24. **jax 0.12 move → metaljax 0.12.0 (gated; 0.12.0 = rc2, chosen by
-   Oleg 2026-11-27; TestPyPI upload approved; the PyPI upload, tag and
-   push still need his go-ahead).** Pin
+24. ✅ **jax 0.12 move → metaljax 0.12.0, RELEASED (0.12.0 = rc2, chosen
+   by Oleg 2026-11-27; on PyPI since 2026-11-29 on his go-ahead; the tag
+   and the push are his).** Pin
    jax/jaxlib 0.12.0.1 (XLA d8679698, PJRT C API 0.116, VHLO 1.22;
    `notes/jax-0.12-pin.md`); the gap to stock jax 0.12.0.1 measured and
    closed item by item (`notes/gap-vs-jax-0.12.0.1-2026-11-11.md`); the
@@ -591,11 +591,16 @@ executes on the Metal device through plain `jax.numpy`.
    of 3 on both candidates); row 15's peak 64-80 GiB against 53 and row
    10's 91-107 against 83-87. Oleg, 2026-11-27: "Sounds good to promote
    rc2 to 0.12.0 with the view to treat row 10 regression shortly after
-   launch." -- so 0.12.0 = rc2, to be released over these (gate verdict
+   launch." -- so 0.12.0 = rc2, released over these (gate verdict
    REGRESSION, judged by hand on the big rows -- the tooling read WARN;
    gate report `notes/release-gates-0.12.0.md`, whose Verdict section
    says which items his words name). The regenerated jax whitelist pair
    is NOT committed: his review of it is still open.
+   Published: TestPyPI 2026-11-27, PyPI 2026-11-29 (Oleg: "Ok, let's
+   publish 0.12.0 publicly."), one file both times, the wheel built at
+   4e8a8fc from the rc2 bundle (sha256 1777e13f…f726); fresh installs
+   from PyPI checked on Python 3.12 / 3.13 / 3.14 here and on the mini
+   (macOS 26.6.2). The tag belongs on 4e8a8fc.
    Follow-ups: the fold fix first (0.12.0.1), the allocator flush, the
    memory-governor overhaul.
 
