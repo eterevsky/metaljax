@@ -1,21 +1,4 @@
-# DRAFT per-file baseline for pinned-0.12.0.1-failures.txt (built 2026-11-21 by
-# ~/.cache/metaljax-bench/logs/jax0120/gatetools/bin/build_whitelist.py).  pytest's own
-# final-line counts per file from gap-1111/suite-m12 (main fdc702f), replaced by the newest
-# per-file re-run in merge/suite-m14/-m15/-m16, plus gatetools/subdirs/perfile for
-# third_party/.  executed = passed+failed+xfailed+xpassed; collected = executed+skipped.
-# Since fix round 3 the columns are TEST-level (a test with a failed subtest counts once, as
-# failed; run_jax_tests.load_outcomes test_counts).  For these rows the two are identical:
-# no source run has a failed or skipped subtest report (0 SUBFAILED lines), and every row's
-# collected equals the file's collect-only count (gatetools/collect/runner/collected.txt).
-# jax_suite_diff.py: executed below this row = COVERAGE LOST (REGRESSION); collected
-# different = BASELINE DRIFT (INCOMPLETE).  REGENERATED with the whitelist at the gate
-# (--emit-whitelist; a drop or drift only with --accept-coverage-drop / --accept-baseline-drift).
-# Fix round 4: + sub_executed / sub_skipped (subtest REPORTS per file: executed = passed +
-# failed + xfailed subtests, skipped = skipped subtests), added from each row's SAME source
-# log ("N subtests passed" + SUBFAILED lines; round4/bin/add_sub_columns.py); sub_skipped = 0
-# for every row because every row's collected equals the collect-only count (no subtest report
-# hides in the final line's skipped).  Fewer executed subtests = COVERAGE LOST; a different
-# sub_skipped = BASELINE DRIFT.
+# per-file TEST-level baseline for pinned-0.12.0.1-failures.txt, generated 2026-11-26 from /Users/oleg/.cache/metaljax-bench/logs/release-gate/2026-11-26/jaxtests (identity bcc1c2cfc9a3df0c); a test with a failed subtest counts once, as failed
 file,collected,executed,passed,failed,skipped,errors,xfailed,xpassed,sub_executed,sub_skipped
 absl_cpp_logging_test.py,1,0,0,0,1,0,0,0,0,0
 ann_test.py,46,32,32,0,14,0,0,0,0,0
@@ -158,7 +141,7 @@ shard_map_test.py,488,68,68,0,420,0,0,0,0,0
 source_info_test.py,6,6,6,0,0,0,0,0,0,0
 source_mapper_test.py,4,4,4,0,0,0,0,0,0,0
 sourcemap_test.py,23,23,23,0,0,0,0,0,0,0
-sparse_bcoo_bcsr_test.py,445,420,418,2,25,0,0,0,2,0
+sparse_bcoo_bcsr_test.py,445,420,420,0,25,0,0,0,2,0
 sparse_test.py,464,410,410,0,54,0,0,0,46,0
 sparsify_test.py,216,216,216,0,0,0,0,0,0,0
 stack_test.py,2,2,2,0,0,0,0,0,0,0
@@ -167,6 +150,7 @@ stateful_rng_test.py,51,51,51,0,0,0,0,0,0,0
 stax_test.py,71,71,71,0,0,0,0,0,0,0
 string_array_test.py,14,7,7,0,7,0,0,0,0,0
 svd_test.py,92,65,65,0,27,0,0,0,70,0
+third_party/scipy/line_search_test.py,7,7,7,0,0,0,0,0,0,0
 traceback_test.py,10,10,10,0,0,0,0,0,2,0
 transfer_guard_test.py,30,30,30,0,0,0,0,0,0,0
 tree_util_test.py,478,454,454,0,24,0,0,0,4,0
@@ -180,4 +164,3 @@ xla_bridge_test.py,26,26,26,0,0,0,0,0,0,0
 xla_interpreter_test.py,1,1,1,0,0,0,0,0,0,0
 xla_metadata_test.py,47,47,47,0,0,0,0,0,0,0
 xla_transform_test.py,7,4,0,4,3,0,0,0,0,0
-third_party/scipy/line_search_test.py,7,7,7,0,0,0,0,0,0,0

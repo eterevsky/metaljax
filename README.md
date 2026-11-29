@@ -630,8 +630,9 @@ passing** — 29,582 passed / 126 failed (plus 7,097 skipped and 35 error
 nodes), measured 2026-11-26 on the release binary. Every failure and
 error is on the list of expected ones
 (`notes/data/pinned-0.12.0.1-failures.txt`, each entry with its class and
-reason); two tests on that list now pass (the sparse tests the MLX fused-
-kernel-name fix cured; the list still names them). The failures concentrate in
+reason); two tests on the draft of that list passed (the sparse tests the
+MLX fused-kernel-name fix cured) and the list, regenerated from this run,
+no longer names them. The failures concentrate in
 `export_harnesses_multi_platform_test` (44), `lobpcg_test` (27),
 `x64_context_test` (13 — the f64 policy below), `lax_test` (9),
 `api_test` (5), `export_test` (5), `shape_poly_test` (4) and

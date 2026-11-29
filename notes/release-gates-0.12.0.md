@@ -171,6 +171,13 @@ to review it or drop it from the commit). So the regenerated pair is NOT committ
 the committed pair stays the draft of 2026-11-21 that the gate judged against (163 entries, the two
 fixed ids still on it; a rerun reports them as fixed, which is not a failure), and the regenerated pair
 is kept for his review as `~/.cache/metaljax-bench/logs/jax0120/release/docs0120/whitelist-regenerated.diff`.
+(Committed after the release, on 2026-11-29: that day he was shown its changes -- the two fixed ids
+dropped against the draft, nothing added, no annotation changed, and the changes against 0.11.9's list
+as counted below -- and answered "All sounds good, except what's a `hypothesis`?". The question is about
+two of the 35 error nodes: `state_test.py` and `hypothesis_test_util_test.py` import the property-testing
+library `hypothesis`, which the gate's environment lacks, so both fail at collection, on CPU too. From
+that commit on, the committed pair is the regenerated one: 161 entries, 126 failures and 35 error nodes,
+the ids this gate's run produced.)
 He had been told before answering that the list has not had an id-by-id pass by him, and that against
 0.11.8's list it has 48 new entries, all classified in the gap review of 2026-11-11 (35 error nodes the old
 runner counted but never listed, 9 complex-plane accuracy tests that fail identically on CPU, 4 f64 tests
@@ -591,5 +598,5 @@ environment on a Mac mini (M4, 32 GiB, macOS 26.6.2 25G83; jax and jaxlib 0.12.0
   skipped, 140 xfailed, none failed, in one run (the section *After the gate* describes the earlier run
   of a trial wheel there). Logs: `~/.cache/metaljax-bench/logs/jax0120/release/wheel0120/`
   (`pypi-upload.log`, `pypi-verify.log`, `pypi-verify-mini.log`, `mini-26.6.2-testpypi/`).
-- Still Oleg's: the review of the regenerated whitelist pair (section *Stage A*; not committed), the tag
-  (`v0.12.0` on `4e8a8fc`, the commit the wheel was built from) and the push.
+- Still Oleg's: the tag (`v0.12.0` on `4e8a8fc`, the commit the wheel was built from) and the push. (The
+  regenerated whitelist pair was committed on 2026-11-29; section *Stage A*.)

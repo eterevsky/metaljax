@@ -434,9 +434,9 @@ that every model record carries rc2's gate identity and plugin path.
   its counts file were regenerated from G/jaxtests by `scripts/release/jax_suite_diff.py
   G/jaxtests --emit-whitelist notes/data/pinned-0.12.0.1-failures.txt` (output
   J/release/docs0120/emit-whitelist.out: "REMOVED" for those two ids, "wrote ... (126 failure
-  entries, 35 error entries ...) verdict of this run was PASS"); the regenerated pair is NOT committed with
-  the 0.12.0 documents (kept as J/release/docs0120/whitelist-regenerated.diff until Oleg has reviewed
-  it). Row 10: G/c3/cells.tsv lines 13-18
+  entries, 35 error entries ...) verdict of this run was PASS"); the regenerated pair was NOT committed with
+  the 0.12.0 documents (kept as J/release/docs0120/whitelist-regenerated.diff until Oleg had reviewed
+  it); it was committed on 2026-11-29. Row 10: G/c3/cells.tsv lines 13-18
   (main cell 42.34 ms/token at :13 and 40.82 at :17, one guard stop at :15; the presplit cell
   NO NUMBER at :14, :16, :18), against 0.11.9's 20.31
   (B/head-final/deepseek-v2-lite-g0119-r10-0927-232950.log:843). Row 20: models.md note ᵉ.

@@ -1,46 +1,11 @@
-# DRAFT -- pinned jax-v0.12.0.1 suite whitelist for metaljax 0.12.0 (built 2026-11-21).
-#
-# NOT a release artifact yet.  Release rule 1: every number in a release table comes from
-# the release binary, so at the gate this file is REGENERATED from the release binary's
-# full pinned run and reviewed id by id by Oleg:
-#   .venv/bin/python scripts/release/plugin_identity.py freeze <built plugin dylib> --tag <tag>
-#   METALJAX_PLUGIN_PATH=~/.cache/metaljax-bench/frozen-<tag>-<sha8>/libmetal_pjrt_native.dylib \
-#       scripts/release/jax_suite.sh
-#   .venv/bin/python scripts/release/jax_suite_diff.py <gate-dir>/jaxtests \
-#       --emit-whitelist notes/data/pinned-0.12.0.1-failures.txt
-# (--emit-whitelist carries the annotations below over to ids that still fail, drops FIXED
-# ids, and rewrites the per-file TEST-level baseline notes/data/pinned-0.12.0.1-counts.csv
-# beside this file -- the executed/collected counts whose drop makes the gate REGRESSION
-# (coverage lost).  It REFUSES -- exit 2, nothing written -- a smoke run, an incomplete run
-# and any run whose verdict against this file + the baseline is REGRESSION or INCOMPLETE:
-# a new failure is fixed, or added here BY HAND with its class after review with Oleg;
-# regeneration never absorbs it.  A lower executed count needs --accept-coverage-drop
-# <file>, collected-count drift --accept-baseline-drift; both are recorded in the csv.)
-#
-# Built from measured runs, on main's binaries (not the release binary):
-#   gap-1111/suite-m12       complete run, main fdc702f, frozen-j012-merge12-0a7110e4: 129 FAILED
-#   merge/suite-m14/-m15/-m16  per-file re-runs on later merges (frozen merge14/15/16 dylibs)
-#   gatetools/parity/run     -rfE run naming the ERROR nodes suite-m12 counted but never listed
-#   gatetools/subdirs        the one subdirectory the runner now includes, third_party/: 7 passed, nothing added
-# Classes: gap-1111/triage_result.json (the per-id evidence behind
-# notes/gap-vs-jax-0.12.0.1-2026-11-11.md table 2.2) and notes/parity-whitelist-report.md letters.
-#
-# Format: one pytest node id per line = an expected FAILED test (a test with a failed
-# unittest subTest is FAILED, keyed by its parent id); 'ERROR <id>' = an expected error node
-# (setup/teardown/collection).  Text after '#' is annotation: '<class> [<triage class>]:
-# <reason>'.  Every entry carries a class, its first word, from a CLOSED vocabulary
-# (jax_suite_diff.py VETTED_CLASSES): a vetted class = a vetted known failure;
-# 'UNCLASSIFIED' (or none) = unvetted, and its test failing makes the gate REGRESSION;
-# 'ACCEPTED-REGRESSION: <where Oleg's sign-off is recorded>' = a known regression carried
-# into a release (status REGRESSION-ACCEPTED, never PASS); any other word is MALFORMED
-# (INCOMPLETE; REGRESSION when its test fails).  Any failing or erroring id NOT listed here
-# makes the gate REGRESSION (scripts/release/jax_suite_diff.py); a listed id that passes (no
-# failed subtest) is reported FIXED; a duplicate entry, or an ERROR entry whose test fails
-# without erroring, makes it INCOMPLETE.
-#
-# suite-m12: 129 FAILED ids
-# suite-m14/shard_map_test: jax-v0.12.0.1/tests/shard_map_test.py::ShardMapTest::test_custom_linear_solve_rep_rules no longer fails -> dropped
-#
+# Pinned jax-v0.12.0.1/tests suite whitelist, regenerated 2026-11-26 by scripts/release/jax_suite_diff.py
+# from /Users/oleg/.cache/metaljax-bench/logs/release-gate/2026-11-26/jaxtests
+# plugin /Users/oleg/metaljax/cache/bench/frozen-0120rc2-07ccf7b6/libmetal_pjrt_native.dylib sha256 07ccf7b6ba811de0, identity bcc1c2cfc9a3df0c (binary + MLX + metallib + Python); versions ['0.12.0.1', '0.12.0.1', '2.5.1', '0.6.0', '9.1.1']
+# Format: node id (expected FAILED test -- a test with a failed subtest is keyed by its parent id) or 'ERROR <id>' (expected error node);
+# after '#': '<class> [<triage class>]: <reason>'.  Classes: UNCLASSIFIED (or none) = unvetted, its failure is a REGRESSION;
+# 'ACCEPTED-REGRESSION: <where Oleg signed off>' = a known regression carried into a release (status REGRESSION-ACCEPTED);
+# vetted classes (closed vocabulary): f64-policy, export-platform-allowlist, harness, CPU-also-fails, PJRT-surface, better-than-reference, environment, registration-artifact, numerics/FD-reference, jax-side-allowlist, denormals, tracked-open; any other first word is MALFORMED.
+# Per-file baseline (test-level counts): pinned-0.12.0.1-counts.csv
 jax-v0.12.0.1/tests/api_test.py::APITest::test_dtype_warning0  # f64-policy: f64 arithmetic under x64 [f64-compute-under-x64]: f64 compute declines at compile (parity report class A1; on the approved 0.11.0 list)
 jax-v0.12.0.1/tests/api_test.py::APITest::test_dtype_warning1  # f64-policy: f64 arithmetic under x64 [f64-compute-under-x64]: f64 compute declines at compile (parity report class A1; on the approved 0.11.0 list)
 jax-v0.12.0.1/tests/api_test.py::APITest::test_dtype_warning3  # f64-policy: f64 arithmetic under x64 [f64-compute-under-x64]: f64 compute declines at compile (parity report class A1; on the approved 0.11.0 list)
@@ -150,8 +115,6 @@ jax-v0.12.0.1/tests/shape_poly_test.py::ShapePolyHarnessesTest::test_harness_jnp
 jax-v0.12.0.1/tests/shape_poly_test.py::ShapePolyHarnessesTest::test_harness_jnp_insert_insert_poly  # better-than-reference [H-shape-poly-stale-expect-error]: Metal (and now CPU) succeeds where the test expects an error; approved 2026-07-31 (parity report class H)
 jax-v0.12.0.1/tests/shape_poly_test.py::ShapePolyHarnessesTest::test_harness_jnp_nonzero_size_constant  # better-than-reference [H-shape-poly-stale-expect-error]: Metal (and now CPU) succeeds where the test expects an error; approved 2026-07-31 (parity report class H)
 jax-v0.12.0.1/tests/shape_poly_test.py::ShapePolyHarnessesTest::test_harness_jnp_nonzero_size_poly  # better-than-reference [H-shape-poly-stale-expect-error]: Metal (and now CPU) succeeds where the test expects an error; approved 2026-07-31 (parity report class H)
-jax-v0.12.0.1/tests/sparse_bcoo_bcsr_test.py::BCOOTest::test_bcoo_spdot_general0  # tracked-open, NOT benign [sparse-mlx-fusion-bug8]: silent wrong values from MLX kernel fusion bug #8; tracked-open since 2026-08-05 (parity report class Q); the MLX update is expected to fix it -- check at the gate
-jax-v0.12.0.1/tests/sparse_bcoo_bcsr_test.py::BCOOTest::test_bcoo_spdot_general6  # tracked-open, NOT benign [sparse-mlx-fusion-bug8]: silent wrong values from MLX kernel fusion bug #8; tracked-open since 2026-08-05 (parity report class Q); the MLX update is expected to fix it -- check at the gate
 jax-v0.12.0.1/tests/x64_context_test.py::X64ContextTests::test_correctly_capture_default0  # f64-policy: f64/c128 value only created or moved [f64-passthrough-declined]: Oleg 2026-11-11: f64 programs keep raising at compile, the 9 create/move ids join the f64 whitelist (gap note section 7.1; parity report class A2)
 jax-v0.12.0.1/tests/x64_context_test.py::X64ContextTests::test_correctly_capture_default1  # f64-policy: f64/c128 value only created or moved [f64-passthrough-declined]: Oleg 2026-11-11: f64 programs keep raising at compile, the 9 create/move ids join the f64 whitelist (gap note section 7.1; parity report class A2)
 jax-v0.12.0.1/tests/x64_context_test.py::X64ContextTests::test_correctly_capture_default2  # f64-policy: f64/c128 value only created or moved [f64-passthrough-declined]: Oleg 2026-11-11: f64 programs keep raising at compile, the 9 create/move ids join the f64 whitelist (gap note section 7.1; parity report class A2)
@@ -204,3 +167,4 @@ ERROR jax-v0.12.0.1/tests/compilation_cache_test.py::CompilationCacheTest::test_
 ERROR jax-v0.12.0.1/tests/compilation_cache_test.py::CompilationCacheTest::test_xla_autofdo_profile_version  # harness (ERROR node): CompilationCacheTest.setUp raises SkipTest for platforms other than tpu/gpu/cpu after the base setUp swapped the cache; the teardown then errors 'Test changed the compilation cache object' -- the test is also counted skipped (gap note 2.1; CPU never takes the skip)
 ERROR jax-v0.12.0.1/tests/hypothesis_test_util_test.py  # environment (collection ERROR): imports hypothesis, absent from the gate venv; CPU errors identically (gap note 2.1)
 ERROR jax-v0.12.0.1/tests/state_test.py  # environment (collection ERROR): imports hypothesis, absent from the gate venv; CPU errors identically. With hypothesis installed Metal fails 1 of 174 (duplicate-index scatter-set, gap note 2.4) -- see the pin note
+# regenerated 2026-11-26: 2 FIXED entr(y/ies) removed (each named in the emit output and the git diff); every other entry kept with its annotation

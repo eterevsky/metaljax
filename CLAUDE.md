@@ -594,8 +594,10 @@ executes on the Metal device through plain `jax.numpy`.
    launch." -- so 0.12.0 = rc2, released over these (gate verdict
    REGRESSION, judged by hand on the big rows -- the tooling read WARN;
    gate report `notes/release-gates-0.12.0.md`, whose Verdict section
-   says which items his words name). The regenerated jax whitelist pair
-   is NOT committed: his review of it is still open.
+   says which items his words name). The jax whitelist pair regenerated
+   from that gate (126 failures + 35 error nodes; the two sparse ids the
+   MLX fork fixed dropped) was committed on 2026-11-29, after he had been
+   shown its changes ("All sounds good, except what's a `hypothesis`?").
    Published: TestPyPI 2026-11-27, PyPI 2026-11-29 (Oleg: "Ok, let's
    publish 0.12.0 publicly."), one file both times, the wheel built at
    4e8a8fc from the rc2 bundle (sha256 1777e13f…f726); fresh installs

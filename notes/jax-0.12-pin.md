@@ -101,7 +101,8 @@ Against the 0.11.2 whitelist (135 ids, mapped by path below `tests/`), 125 ids c
 | renamed | `lax_autodiff_test::testAcoshGradLargeValuesFloat64` -> `testAsinhAcoshGradLargeValuesFloat64{0,1}` | jax 0.12 parametrized the test; still f64 compute (whitelisted 2026-11-02) |
 | arrived | `checkify_test::AssertPrimitiveTests::test_enable_x64_inner_scope{0,1}` | new in jax 0.12; f64 compute (whitelisted 2026-11-02) |
 
-The draft whitelist `notes/data/pinned-0.12.0.1-failures.txt` (128 FAILED + 35 ERROR ids) and its per-file
+The draft whitelist `notes/data/pinned-0.12.0.1-failures.txt` (128 FAILED + 35 ERROR ids; since 2026-11-29 the
+committed file is the one regenerated from the 0.12.0 gate, 126 + 35) and its per-file
 baseline `notes/data/pinned-0.12.0.1-counts.csv` (164 files: 36,805 collected, 29,708 executed, 7,097 skipped)
 are built from these runs by `logs/jax0120/gatetools/bin/build_whitelist.py`; every id resolves in a whole-tree
 `--collect-only`; every entry carries a class (0 UNCLASSIFIED).  The baseline is what makes "tests turned into skips" a REGRESSION (coverage lost) rather
