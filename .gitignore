@@ -17,6 +17,7 @@ src/metaljax/lib/
 jax-v0.11.0/
 jax-v0.11.2/
 jax-v0.12.0.1/
+jax-v0.12.1/
 native/build/
 # bazel convenience symlinks for the native PJRT plugin workspace
 plugin-native/bazel-*
