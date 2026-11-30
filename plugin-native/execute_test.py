@@ -11212,6 +11212,59 @@ def _p33_gdn(subprocess, pathlib, re):
             ("gdn chained 8 steps == jax-CPU", chained_steps_agree_with_cpu)]
 
 
+def _p30_fold_taken(subprocess, pathlib, re):
+    """The P30 fold rows FOLD, not only agree with jax-CPU.
+
+    The `fold:` rows of `_cases` compare values, and an unfolded body
+    computes the same values: under jax 0.12, which inlines a scan body into
+    the while region and has XLA's parse hoist its constants into @main, the
+    fold stopped at the loop boundary and every one of those rows still
+    passed (row 10's 0.12.0 decode regression).  What separates a body that
+    folds through the hoisted constants from one that does not is the
+    narration: `fold: read N hoisted constant capture(s) as leaves`, N > 0,
+    for EVERY row -- even top_k's `arange(16.0)` is a hoisted literal.  A
+    plain `fold:` line is not enough: 0.12.0 prints one for four of the five
+    rows (iota-only feeders).  The rope row must also fold more than the
+    0.12.0 binary's 4 const entries.
+    """
+    here = str(pathlib.Path(__file__).resolve())
+
+    def segments():
+        child = dict(os.environ)
+        child["METALJAX_DEBUG"] = "1"
+        proc = subprocess.run([sys.executable, here, "--fold-forms"],
+                              env=child, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError((proc.stderr or proc.stdout
+                                ).splitlines()[-1][:110])
+        parts = re.split(r"^### fold-form (.+)\n", proc.stderr, flags=re.M)
+        return {parts[i]: parts[i + 1] for i in range(1, len(parts) - 1, 2)}
+
+    def every_row_reads_leaves():
+        segs = segments()
+        if len(segs) < 5:
+            return False, f"only {len(segs)} fold rows ran, wanted 5"
+        bad, rope_entries = [], 0
+        for label, text in segs.items():
+            n = [int(v) for v in re.findall(
+                r"fold: read (\d+) hoisted constant capture\(s\) as leaves",
+                text)]
+            if not n or max(n) == 0:
+                bad.append(label)
+            if "rope" in label:
+                rope_entries = max([int(v) for v in re.findall(
+                    r"fold: (\d+) const entries -> \d+ payloads", text)]
+                    or [0])
+        if bad:
+            return False, f"{len(bad)} row(s) read no hoisted leaf: {bad[:2]}"
+        if rope_entries <= 4:
+            return False, f"the rope row folds {rope_entries} const entries"
+        return True, (f"{len(segs)} rows read hoisted leaves; rope folds "
+                      f"{rope_entries} const entries")
+
+    return [("fold reads hoisted leaves", every_row_reads_leaves)]
+
+
 def _p34_start_plan(subprocess, pathlib, re):
     """The dynamic-slice START PLAN: it fires, and it changes no answer.
 
@@ -15109,6 +15162,18 @@ def main():
             print(f"SRL {label}\t"
                   f"{_json.dumps(np.concatenate([np.asarray(o).astype(np.float64).ravel() for o in outs]).tolist())}")
         return 0
+    if len(sys.argv) > 1 and sys.argv[1] == "--fold-forms":
+        # The P30 fold rows, alone, each behind a marker on stderr, so the
+        # parent can read one fold narration per row (`_p30_fold_taken`).
+        os.environ.setdefault("METALJAX_PLUGIN_PATH", str(_DEFAULT_DYLIB))
+        os.environ["JAX_PLATFORMS"] = "metal"
+        import jax
+        for name, fn, args, _rtol, _atol in _cases():
+            if name.startswith("fold: "):
+                sys.stderr.write(f"### fold-form {name}\n")
+                sys.stderr.flush()
+                jax.tree.map(np.asarray, jax.jit(fn)(*args))
+        return 0
     if len(sys.argv) > 1 and sys.argv[1] == "--start-plan-forms":
         # The START PLAN's modules, run through the plugin: answers to
         # stdout, the `ds plan:` tally to stderr.  The plan is a lowering
@@ -15302,6 +15367,8 @@ def main():
                                            __import__("re"))
                          + _p41_stacked_relayout(subprocess, pathlib,
                                                  __import__("re"))
+                         + _p30_fold_taken(subprocess, pathlib,
+                                           __import__("re"))
                          + _p34_start_plan(subprocess, pathlib,
                                            __import__("re"))
                          + _p35_while_pipeline(subprocess, pathlib,

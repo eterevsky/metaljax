@@ -2772,6 +2772,34 @@ constexpr char kSubnormalSelectOutOfReach[] =
     "by it";
 const int64_t kFoldMaxMb = EnvInt("METALJAX_FOLD_MAX_MB", 96);
 const int64_t kFoldTotalMb = EnvInt("METALJAX_FOLD_TOTAL_MB", 256);
+// The fold's HOISTED leaves (0.12.1, row 10's decode): a region capture
+// whose value is a constant of an enclosing frame folds as if the constant
+// sat in the region.  jax 0.12 inlines a scan body into the while region
+// (0.11 put it behind `func.call @closed_call`), and XLA's parse then hoists
+// every constant of it into @main, so without this the fold starts only from
+// the body's iotas.  The same flag owns the three fold rules that came with
+// the leaves: a size-1 payload the %.7g guard rejects is kept on the tape
+// (with the size-1 cone that computes it) instead of costing the frame its
+// whole fold; a payload whose elements are all equal and whose readers are
+// all lazy (`FoldLazyElementwise`) is stored as a zero-stride view; and a
+// root whose evaluated array IS a leaf's (an identity op over a capture) is
+// kept on the tape, never a payload (the capture-alias rule).
+// METALJAX_FOLD_HOISTED=0 restores the 0.12.0 fold (no leaves, the
+// all-or-nothing size-1 guard, payloads stored as computed).
+const bool kFoldHoisted = EnvOn("METALJAX_FOLD_HOISTED");
+// The fold's EVALUATION bound, for a pass that reads hoisted leaves: the
+// estimated peak of live intermediates the throwaway Program holds while it
+// computes the payloads (the byte caps above bound only what is KEPT).  With
+// the leaves almost every constant subgraph of a region reaches the
+// evaluation -- a branch that never runs, a loop with zero trips -- so an
+// interior over this bound gives up the leaves for that frame (the fold it
+// had without them).  The default is METALJAX_FOLD_TOTAL_MB's: the
+// evaluation may hold what one frame may keep.  Row 10's YaRN table, the
+// case the leaves exist for, is estimated at 130 MB (the row10decode rope
+// probe, 2026-11-30); the review's never-taken branch over a 256 MiB iota
+// at 512 MB; a never-taken reduce of a 1 GiB splat at 1 GiB (a broadcast
+// read by a reduce or a matmul is charged in full: MLX densifies it).
+const int64_t kFoldEvalMb = EnvInt("METALJAX_FOLD_EVAL_MB", 256);
 
 // METALJAX_SCATTER_APPEND: the single-window SET fast path (`LowerScatter`,
 // the drop-strategy block).  A SET whose index batch holds exactly ONE
@@ -2862,6 +2890,58 @@ bool ViewOpcode(int op) {
     case kConcatenate:
     case kDynamicSlice:
     case kBitcastConvert:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// The fold's LAZY readers: the tape ops whose handler reads a zero-stride
+// (broadcast) operand in place, through its strides, without first copying
+// it to a dense buffer.  One notion serves the fold twice: the evaluation
+// estimate (a broadcast read only by these costs nothing beyond its source)
+// and the uniform rule (a payload read only by these may be a one-element
+// view).  Admitted:
+//   * the elementwise ops (unary, binary, compare/select/clamp, the dtype
+//     and complex-part ops, the bit counts): MLX's elementwise kernels take
+//     general strides.  Excluded among them: kRemainder (the float fmod
+//     kernel flattens its operands -- a reshape of a broadcast copies -- and
+//     a custom kernel binds them row-contiguous) and kTan / kTanh (the
+//     complex64 forms are custom kernels with row-contiguous inputs; the
+//     tape does not say which dtype an entry has, so both are out);
+//   * the pure views kReshape, kTranspose, kSlice and kBroadcastInDim, which
+//     are lazy only if THEIR readers are (`FoldReadsLazily` follows them).
+//     A reshape MLX cannot express in strides copies, but into its own
+//     result, which the estimate charges in full anyway; an all-zero-stride
+//     uniform view reshapes as a view.
+// Everything else -- reduce, dot_general, sort, gather/scatter, reduce_window,
+// pad, concatenate, dynamic slices, control flow, msl kernels, host calls --
+// is NOT lazy: MLX's reduce and matmul copy a broadcast operand to a dense
+// buffer (GeneralReduce / check_transpose -> contiguous_copy_gpu), and the
+// rest are not proven otherwise.
+bool FoldLazyElementwise(int op) {
+  if (op >= kAbs && op <= kClamp)
+    return op != kRemainder && op != kTan && op != kTanh;
+  switch (op) {
+    case kConvert:
+    case kReducePrecision:
+    case kReal:
+    case kImag:
+    case kMakeComplex:
+    case kPopcnt:
+    case kClz:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool FoldPureView(int op) {
+  switch (op) {
+    case kReshape:
+    case kTranspose:
+    case kSlice:
+    case kBroadcastInDim:
       return true;
     default:
       return false;
@@ -5066,6 +5146,13 @@ class Lowering {
     std::vector<int> outputs;
     std::vector<mlir::Value> returned;
     DumpNode dump;
+    // Only in a frame whose fold read a hoisted leaf: the outputs that are
+    // now constants of the TAPE (no data path from any argument) although
+    // the IR derives them from a capture -- `UnderivedOutputs` cannot see
+    // them, and a compiled body anchors them instead (MLX bakes a traced
+    // constant output by value).  Empty everywhere else, so a frame that
+    // folds nothing through a leaf compiles exactly as before.
+    std::vector<int> leaf_const_outputs;
   };
   absl::StatusOr<Built> LowerBlock(mlir::Block& block,
                                    const std::vector<mlir::Value>& captures,
@@ -5083,6 +5170,7 @@ class Lowering {
   // METALJAX_FOLD=0 restore the literal tape exactly.
   void CsePass(std::vector<int>& outputs);
   void FoldConstants(std::vector<int>& outputs);
+  bool FoldConstantsPass(std::vector<int>& outputs, bool leaves);
   void DcePass(const std::vector<int>& outputs);
 
   // The KV in-place rewrite (kv::Plan above): this frame's plan, or null;
@@ -5121,6 +5209,10 @@ class Lowering {
     int64_t tape_cost = 0;
     std::vector<Taint> taints;
     DumpNode dump;
+    // The output positions a fold through HOISTED leaves left with no data
+    // path from the region's arguments (`Built::leaf_const_outputs`): to be
+    // anchored like `UnderivedOutputs`' when the body is compiled.
+    std::vector<int> leaf_const_outputs;
   };
   absl::StatusOr<Region> LowerRegion(mlir::Block& block);
 
@@ -5522,6 +5614,23 @@ class Lowering {
   // The payload behind every constant slot of this frame (refcounted views,
   // not copies), for the splat-broadcast fold to build its view from.
   absl::flat_hash_map<int, mx::array> const_payloads_;
+  // A REGION frame's captures whose value is a CONSTANT of an enclosing
+  // frame -- a `kConstant` entry of the parent, or a capture the parent
+  // itself knew this way (nested regions) -- by capture slot: the parent's
+  // payload (the same refcounted array, never a copy) and its entry attrs
+  // (the rank-0 rule).  Read by `FoldConstants` only, as leaves it may
+  // evaluate through; the capture stays an input of the region, so a
+  // region that folds nothing new lowers to the tape it lowered to before.
+  // `capture_leaves_` is what `LowerRegion` hands the child, parallel to
+  // the captures, for `LowerBlock` to key by slot.
+  struct ConstLeaf {
+    mx::array value;
+    std::vector<int64_t> attrs;
+  };
+  absl::flat_hash_map<int, ConstLeaf> const_leaves_;
+  std::vector<std::optional<ConstLeaf>> capture_leaves_;
+  // Whether this frame's fold made payloads through a hoisted leaf.
+  bool leaf_folded_ = false;
   // Payload arrays built as LAZY mx graphs (a splat's broadcast view), to be
   // settled by ONE eval at the top of Finish.  Two reasons a payload must be
   // a LEAF before it is stored on the tape: an unevaluated movement chain is
@@ -9888,6 +9997,33 @@ absl::StatusOr<Lowering::Region> Lowering::LowerRegion(mlir::Block& block) {
     }
     return Decline("a region capture defined outside the block");
   }
+  // Which captures are constants of this frame (or were of an enclosing
+  // one): the child's fold may evaluate through them (`const_leaves_`).
+  std::vector<std::optional<ConstLeaf>> leaves(out.free.size());
+  if (kFoldPass && kFoldHoisted) {
+    absl::flat_hash_map<int, size_t> cdef;
+    bool indexed = false;
+    for (size_t i = 0; i < out.free.size(); i++) {
+      const int c = out.caps[i];
+      auto lf = const_leaves_.find(c);
+      if (lf != const_leaves_.end()) {
+        leaves[i] = lf->second;
+        continue;
+      }
+      if (!indexed) {
+        for (size_t j = 0; j < entries_.size(); j++) {
+          const Pending& e = entries_[j];
+          if (e.op == kConstant && e.payload.has_value() && e.outs.size() == 1)
+            cdef[e.outs[0]] = j;
+        }
+        indexed = true;
+      }
+      auto d = cdef.find(c);
+      if (d == cdef.end()) continue;
+      const Pending& e = entries_[d->second];
+      leaves[i] = ConstLeaf{*e.payload, e.attrs};
+    }
+  }
   // A region holding a root that reads packed weights needs them too, and
   // they are not SSA values, so they ride as extra captures after the free
   // ones.  Only when something inside actually reads them: every capture is
@@ -9905,11 +10041,13 @@ absl::StatusOr<Lowering::Region> Lowering::LowerRegion(mlir::Block& block) {
   // hoisted out of the region is a capture here, and very often an argument
   // of the callee being spliced).
   child.inline_ops_ = inline_ops_;
+  child.capture_leaves_ = std::move(leaves);
   ASSIGN_OR_RETURN(Built built, child.LowerBlock(block, out.free, npacks));
   out.program = std::move(built.program);
   out.outputs = built.outputs;
   out.dump = std::move(built.dump);
   out.tape_cost = child.tape_cost_;
+  out.leaf_const_outputs = std::move(built.leaf_const_outputs);
   for (int s : out.outputs) out.taints.push_back(child.TaintOf(s));
   return out;
 }
@@ -10075,6 +10213,13 @@ absl::Status Lowering::LowerWhile(mlir::Operation* op) {
     body_compile_max = std::max<int64_t>(0, std::min(by_gate, by_bytes));
   if (body_compile_max > 0 && have_regions) {
     std::vector<int> anchors = UnderivedOutputs(body_block, body.free);
+    if (!body.leaf_const_outputs.empty()) {
+      anchors.insert(anchors.end(), body.leaf_const_outputs.begin(),
+                     body.leaf_const_outputs.end());
+      std::sort(anchors.begin(), anchors.end());
+      anchors.erase(std::unique(anchors.begin(), anchors.end()),
+                    anchors.end());
+    }
     if (kDumpTape) {
       body.dump.compile = true;
       body.dump.anchors = anchors;
@@ -13192,14 +13337,58 @@ void Lowering::CsePass(std::vector<int>& outputs) {
 // throwaway Program, to produce the boundary's values.  Any evaluation
 // failure keeps the literal tape -- a correct slow program, never a wrong
 // fast one.
+//
+// The constants XLA's parse hoisted out of the region arrive as captures;
+// `const_leaves_` names the ones whose value is known, and with `leaves` the
+// pass starts from them too (what the same body folded when jax 0.11 lowered
+// it behind a func.call).  When a pass that read such a leaf gives up (an
+// evaluation failure, an interior over METALJAX_FOLD_EVAL_MB, or the round
+// cap below), `FoldConstants` runs it again without them, so a hoisted
+// constant never costs a frame the leafless fold.  That rerun is the
+// leafless BOUNDARY with the METALJAX_FOLD_HOISTED=1 rules still on (the
+// size-1 demotion and the uniform views below), not the 0.12.0 fold: a
+// frame narrated "retrying without the hoisted leaves" is not at 0.12.0
+// parity.  Returns whether the caller should do that.
+//
+// With METALJAX_FOLD_HOISTED on, three more rules (all off at =0, which is
+// the 0.12.0 fold):
+//   * a size-1 payload the scalar-inlining guard rejects is DEMOTED -- kept
+//     on the tape together with the size-1 cone that computes it, the
+//     cone's other const inputs the new boundary -- and the evaluation
+//     reruns; such scalars no longer cost the frame every other fold;
+//   * a payload of more than one element whose elements are all bitwise
+//     equal, and whose every reader is lazy (`FoldLazyElementwise` /
+//     `FoldPureView`), is stored as a zero-stride view of one element (what
+//     LowerConstant does for a splat), not materialized for the
+//     executable's lifetime.  A uniform payload with any other reader is
+//     held dense;
+//   * a root whose evaluated array IS a hoisted leaf's array (the
+//     capture-alias rule, in the round loop below) stays on the tape.
 void Lowering::FoldConstants(std::vector<int>& outputs) {
-  if (!kFoldPass || !region_ || entries_.empty()) return;
+  if (!FoldConstantsPass(outputs, kFoldHoisted)) return;
+  if (kDebug)
+    std::fprintf(stderr,
+                 "[metaljax-native] fold: retrying without the hoisted "
+                 "leaves (the leafless boundary, size-1 demotion and "
+                 "uniform views still on)\n");
+  FoldConstantsPass(outputs, false);
+}
+
+bool Lowering::FoldConstantsPass(std::vector<int>& outputs, bool leaves) {
+  if (!kFoldPass || !region_ || entries_.empty()) return false;
   const int64_t max_bytes = std::max<int64_t>(kFoldMaxMb, 0) << 20;
   const int64_t total_cap = std::max<int64_t>(kFoldTotalMb, 0) << 20;
   const size_t n = entries_.size();
   std::vector<char> is_const(nslots_, 0);
   std::vector<char> centry(n, 0);
   std::vector<int> def(nslots_, -1);
+  // The hoisted leaves: captures holding an enclosing frame's constant.  No
+  // entry defines them (def stays -1), so they are never classified -- a
+  // leaf is never a payload of THIS frame, whatever its size; only what is
+  // computed from it can be, under the same byte caps as any entry.
+  if (leaves)
+    for (const auto& kv : const_leaves_)
+      if (kv.first >= 0 && kv.first < nslots_) is_const[kv.first] = 1;
   for (size_t i = 0; i < n; i++) {
     const Pending& e = entries_[i];
     for (int o : e.outs) def[o] = static_cast<int>(i);
@@ -13215,6 +13404,30 @@ void Lowering::FoldConstants(std::vector<int>& outputs) {
     centry[i] = 1;
     for (int o : e.outs) is_const[o] = 1;
   }
+  // Whether every reader of slot `s0` reads it lazily (`FoldLazyElementwise`
+  // above): `readers[s]` lists the entries of the set in question that read
+  // slot s, and a slot marked in `sinks` (a block output) has a reader this
+  // frame cannot see, so it is not lazy.  Pure views are followed to their
+  // own readers.  The evaluation estimate and the uniform rule both ask it.
+  auto reads_lazily = [&](int s0, const std::vector<std::vector<int>>& readers,
+                          const std::vector<char>* sinks) {
+    std::vector<int> stack{s0};
+    absl::flat_hash_set<int> seen;
+    while (!stack.empty()) {
+      const int s = stack.back();
+      stack.pop_back();
+      if (s < 0 || s >= nslots_ || !seen.insert(s).second) continue;
+      if (sinks != nullptr && (*sinks)[s]) return false;
+      for (int r : readers[s]) {
+        const Pending& e = entries_[r];
+        if (e.host || e.msl || !e.regions.empty()) return false;
+        if (FoldLazyElementwise(e.op)) continue;
+        if (!FoldPureView(e.op)) return false;
+        for (int o : e.outs) stack.push_back(o);
+      }
+    }
+    return true;
+  };
   // 0 unseen/interior, 1 keep, 2 fold, 3 queued.
   std::vector<char> cls(n, 0);
   std::vector<int> work;
@@ -13232,131 +13445,448 @@ void Lowering::FoldConstants(std::vector<int>& outputs) {
   }
   for (int s : outputs) consider(s);
   bool any = false;
-  while (!work.empty()) {
-    const int d = work.back();
-    work.pop_back();
-    const Pending& e = entries_[d];
-    if (e.op == kConstant || e.op == kBroadcastInDim || e.bytes > max_bytes ||
-        total + e.bytes > total_cap) {
-      cls[d] = 1;
-      for (int s : e.ins) consider(s);
-    } else {
-      cls[d] = 2;
-      total += e.bytes;
-      any = true;
-    }
-  }
-  if (!any) return;
-  // The payload slots, in entry order: fold-entry outs a kept entry reads or
-  // the block returns.
-  std::vector<char> needed(nslots_, 0);
-  auto boundary_read = [&](int s) {
-    if (s >= 0 && s < nslots_ && is_const[s] && def[s] >= 0 &&
-        cls[def[s]] == 2)
-      needed[s] = 1;
-  };
-  for (size_t i = 0; i < n; i++) {
-    if (centry[i] && cls[i] != 1) continue;
-    for (int s : entries_[i].ins) boundary_read(s);
-  }
-  for (int s : outputs) boundary_read(s);
-  std::vector<int> proots;
-  for (size_t i = 0; i < n; i++) {
-    if (!centry[i] || cls[i] == 1) continue;
-    for (int o : entries_[i].outs)
-      if (needed[o]) proots.push_back(o);
-  }
-  if (proots.empty()) return;
-  // Evaluate: every const entry backward-reachable from the roots, as its own
-  // Program (with drop lists, so the table's forty 41 MB intermediates die at
-  // their last use), settled by one blocking eval.
-  std::vector<mx::array> vals;
-  try {
-    std::vector<char> reach(n, 0);
-    std::vector<int> stack;
-    for (int s : proots) {
-      if (def[s] >= 0 && !reach[def[s]]) {
-        reach[def[s]] = 1;
-        stack.push_back(def[s]);
+  // Drains `work`; a demotion (the size-1 rule below) refills it.
+  auto classify = [&]() {
+    while (!work.empty()) {
+      const int d = work.back();
+      work.pop_back();
+      const Pending& e = entries_[d];
+      if (e.op == kConstant || e.op == kBroadcastInDim ||
+          e.bytes > max_bytes || total + e.bytes > total_cap) {
+        cls[d] = 1;
+        for (int s : e.ins) consider(s);
+      } else {
+        cls[d] = 2;
+        total += e.bytes;
+        any = true;
       }
     }
-    while (!stack.empty()) {
-      const int d = stack.back();
-      stack.pop_back();
-      for (int s : entries_[d].ins) {
-        const int p = def[s];
-        if (p >= 0 && !reach[p]) {
-          reach[p] = 1;
-          stack.push_back(p);
+  };
+  classify();
+  if (!any) return false;
+  const int64_t eval_cap = std::max<int64_t>(kFoldEvalMb, 0) << 20;
+  std::vector<int> proots;
+  std::vector<mx::array> vals;
+  // The hoisted leaves the evaluation reads (sorted: the throwaway Program's
+  // entry order must not depend on hash order).
+  std::vector<int> leaf_reads;
+  int64_t eval_peak = 0;
+  // Termination: every round that does not end the loop demotes at least
+  // one fold entry (each size-1 offender and each capture-aliasing root
+  // below is a cls-2 root) to cls 1, and nothing
+  // ever leaves cls 1, so there are at most as many rounds as fold entries.
+  // A round demotes an offender's whole size-1 CONE (every size-1 f32 /
+  // complex64 fold entry it is computed from through such entries), so a
+  // chain of rejected scalars costs one round, not one per link; a further
+  // round is needed only where the cone's boundary is a kept entry (a
+  // broadcast, an over-cap entry) whose own inputs hold another rejected
+  // size-1 value -- a size-1 -> broadcast -> reduce-to-size-1 alternation --
+  // or where a kept capture-alias root reads a const entry that was not
+  // classified yet (an identity over an identity of a leaf: each link of
+  // such a chain is found in its own round).
+  // The cap is a defensive bound on how often such a frame re-evaluates its
+  // interior (no known program reaches it); past it the pass gives up.
+  constexpr int kMaxFoldRounds = 16;
+  for (int round = 0;; round++) {
+    // The payload slots, in entry order: fold-entry outs a kept entry reads
+    // or the block returns.
+    std::vector<char> needed(nslots_, 0);
+    auto boundary_read = [&](int s) {
+      if (s >= 0 && s < nslots_ && is_const[s] && def[s] >= 0 &&
+          cls[def[s]] == 2)
+        needed[s] = 1;
+    };
+    for (size_t i = 0; i < n; i++) {
+      if (centry[i] && cls[i] != 1) continue;
+      for (int s : entries_[i].ins) boundary_read(s);
+    }
+    for (int s : outputs) boundary_read(s);
+    proots.clear();
+    for (size_t i = 0; i < n; i++) {
+      if (!centry[i] || cls[i] == 1) continue;
+      for (int o : entries_[i].outs)
+        if (needed[o]) proots.push_back(o);
+    }
+    if (proots.empty()) return false;
+    // Evaluate: every const entry backward-reachable from the roots, as its
+    // own Program (with drop lists, so the table's forty 41 MB intermediates
+    // die at their last use), settled by one blocking eval.
+    vals.clear();
+    leaf_reads.clear();
+    std::vector<int> small;
+    std::vector<mx::array> small_vals;
+    try {
+      std::vector<char> reach(n, 0);
+      std::vector<char> leaf_seen(nslots_, 0);
+      std::vector<int> stack;
+      for (int s : proots) {
+        if (def[s] >= 0 && !reach[def[s]]) {
+          reach[def[s]] = 1;
+          stack.push_back(def[s]);
         }
       }
+      while (!stack.empty()) {
+        const int d = stack.back();
+        stack.pop_back();
+        for (int s : entries_[d].ins) {
+          const int p = def[s];
+          if (p >= 0 && !reach[p]) {
+            reach[p] = 1;
+            stack.push_back(p);
+          } else if (p < 0 && leaves && !leaf_seen[s] &&
+                     const_leaves_.contains(s)) {
+            leaf_seen[s] = 1;
+            leaf_reads.push_back(s);
+          }
+        }
+      }
+      std::sort(leaf_reads.begin(), leaf_reads.end());
+      std::vector<size_t> order;
+      for (size_t i = 0; i < n; i++)
+        if (reach[i]) order.push_back(i);
+      // The cone probe: the interior's single-result entries of at most 8
+      // bytes (a [1] complex64 is 8) are returned too, so that a demotion
+      // below knows which of an offender's inputs are size-1 f32 / complex64
+      // values -- the tape holds no dtype.  Never released, a few bytes each.
+      if (kFoldHoisted) {
+        absl::flat_hash_set<int> rootset(proots.begin(), proots.end());
+        for (size_t i : order) {
+          const Pending& e = entries_[i];
+          if (e.outs.size() == 1 && e.bytes > 0 && e.bytes <= 8 &&
+              !rootset.contains(e.outs[0]))
+            small.push_back(e.outs[0]);
+        }
+      }
+      // Positions: the leaves first (as kConstant entries of the throwaway
+      // Program, exactly as the enclosing frame's entry hands the value
+      // out), then the reached entries.
+      const size_t nl = leaf_reads.size();
+      absl::flat_hash_map<int, size_t> last;
+      for (size_t j = 0; j < order.size(); j++)
+        for (int s : entries_[order[j]].ins) last[s] = nl + j;
+      for (size_t j = 0; j < order.size(); j++)
+        for (int s : entries_[order[j]].outs) last.emplace(s, nl + j);
+      for (size_t j = 0; j < nl; j++) last.emplace(leaf_reads[j], j);
+      for (int s : proots) last.erase(s);
+      for (int s : small) last.erase(s);
+      std::vector<std::vector<int>> drops(nl + order.size());
+      for (const auto& kv : last) drops[kv.second].push_back(kv.first);
+      // The evaluation's peak of live bytes, estimated off the same drop
+      // lists: a constant (a leaf, an in-region payload) is resident anyway
+      // and counts 0; a broadcast is a view that keeps its source alive and
+      // counts what its inputs hold -- plus its full logical bytes when any
+      // reader in the interior is not lazy (`reads_lazily`: MLX's reduce,
+      // matmul, sort ... copy a broadcast operand to a dense buffer, so a
+      // never-taken `full((16384, 16384), 2.0).sum(0)` allocates 1 GiB);
+      // every other entry its result bytes, released at its last use (the
+      // roots are never released).
+      eval_peak = 0;
+      {
+        std::vector<std::vector<int>> interior_readers(nslots_);
+        for (size_t i : order)
+          for (int s : entries_[i].ins)
+            if (s >= 0 && s < nslots_)
+              interior_readers[s].push_back(static_cast<int>(i));
+        absl::flat_hash_map<int, int64_t> held;
+        int64_t live = 0;
+        auto release = [&](size_t j) {
+          for (int s : drops[j]) {
+            auto h = held.find(s);
+            if (h == held.end()) continue;
+            live -= h->second;
+            held.erase(h);
+          }
+        };
+        for (size_t j = 0; j < nl; j++) release(j);
+        for (size_t j = 0; j < order.size(); j++) {
+          const Pending& e = entries_[order[j]];
+          int64_t b = 0;
+          if (e.op == kBroadcastInDim) {
+            for (int s : e.ins) {
+              auto h = held.find(s);
+              if (h != held.end()) b += h->second;
+            }
+            for (int o : e.outs)
+              if (!reads_lazily(o, interior_readers, nullptr)) {
+                b += e.bytes;
+                break;
+              }
+          } else if (e.op != kConstant) {
+            b = e.bytes;
+          }
+          const int64_t per = e.outs.empty()
+                                  ? 0
+                                  : b / static_cast<int64_t>(e.outs.size());
+          for (int o : e.outs) held[o] += per;
+          live += per * static_cast<int64_t>(e.outs.size());
+          eval_peak = std::max(eval_peak, live);
+          release(nl + j);
+        }
+      }
+      if (leaves && !leaf_reads.empty() && eval_peak > eval_cap) {
+        if (kDebug)
+          std::fprintf(stderr,
+                       "[metaljax-native] fold: evaluation through %lld "
+                       "hoisted leaves would peak at %.1f MB (over "
+                       "METALJAX_FOLD_EVAL_MB=%lld)\n",
+                       static_cast<long long>(leaf_reads.size()),
+                       static_cast<double>(eval_peak) / (1 << 20),
+                       static_cast<long long>(kFoldEvalMb));
+        return true;
+      }
+      Program tmp(nslots_, 0);
+      for (size_t j = 0; j < nl; j++) {
+        const ConstLeaf& lf = const_leaves_.at(leaf_reads[j]);
+        tmp.add(kConstant, {}, {leaf_reads[j]}, lf.attrs,
+                std::optional<mx::array>(lf.value), drops[j], {},
+                static_cast<int64_t>(lf.value.nbytes()), {}, nullptr, {});
+      }
+      for (size_t j = 0; j < order.size(); j++) {
+        const Pending& e = entries_[order[j]];
+        tmp.add(e.op, e.ins, e.outs, e.attrs, e.payload, drops[nl + j], {},
+                e.bytes, e.fattrs, nullptr, {}, e.regrid);
+      }
+      std::vector<int> evaluated = proots;
+      evaluated.insert(evaluated.end(), small.begin(), small.end());
+      tmp.set_outputs(evaluated, {});
+      vals = tmp.run({});
+      mx::eval(vals);
+      if (vals.size() > proots.size()) {
+        small_vals.assign(vals.begin() + static_cast<std::ptrdiff_t>(proots.size()),
+                          vals.end());
+        vals.erase(vals.begin() + static_cast<std::ptrdiff_t>(proots.size()),
+                   vals.end());
+      }
+    } catch (const std::exception& ex) {
+      // The lowering goes on, and its next eval -- or the first execute's,
+      // on this thread's stream -- would append to the command buffer this
+      // one left open: committed first, with `vals` (the graph it encoded)
+      // still held (program.h `retire_after_throw`).  Under the submission
+      // lock: CompileAndLoad holds it around the lowering, and the commit
+      // takes it again (recursively) for any caller that does not.
+      retire_after_throw("a constant fold", /*lock=*/true);
+      if (kDebug)
+        std::fprintf(stderr,
+                     "[metaljax-native] fold: evaluation failed (%s); keeping "
+                     "the literal tape\n",
+                     ex.what());
+      return !leaf_reads.empty();
     }
-    std::vector<size_t> order;
-    for (size_t i = 0; i < n; i++)
-      if (reach[i]) order.push_back(i);
-    absl::flat_hash_map<int, size_t> last;
-    for (size_t j = 0; j < order.size(); j++)
-      for (int s : entries_[order[j]].ins) last[s] = j;
-    for (size_t j = 0; j < order.size(); j++)
-      for (int s : entries_[order[j]].outs) last.emplace(s, j);
-    for (int s : proots) last.erase(s);
-    std::vector<std::vector<int>> drops(order.size());
-    for (const auto& kv : last) drops[kv.second].push_back(kv.first);
-    Program tmp(nslots_, 0);
-    for (size_t j = 0; j < order.size(); j++) {
-      const Pending& e = entries_[order[j]];
-      tmp.add(e.op, e.ins, e.outs, e.attrs, e.payload, drops[j], {}, e.bytes,
-              e.fattrs, nullptr, {}, e.regrid);
+    // The scalar-inlining guard: mx::compile inlines a size-1 leaf into
+    // fused kernel source as a %.7g literal, which loses a ULP of any f32
+    // that does not round-trip through 7 digits.  Rank-0 f32 takes
+    // LowerConstant's one-element-buffer form below; a size-1 payload of
+    // HIGHER rank has no such form (MLX inlines any size-1 primitive-less
+    // input, whatever its rank, and a reshape to its own shape is a no-op).
+    // Complex is skipped on the same caution.  At METALJAX_FOLD_HOISTED=0
+    // one such payload aborts the frame's fold (the 0.12.0 rule); otherwise
+    // the entry is DEMOTED -- kept on the tape, computing from its inputs as
+    // the literal tape does, its const inputs the new boundary -- and the
+    // rest is evaluated again.
+    std::vector<int> offenders;
+    for (size_t i = 0; i < vals.size() && i < proots.size(); i++) {
+      const mx::array& v = vals[i];
+      if (v.size() != 1) continue;
+      const bool cplx = v.dtype() == mx::complex64;
+      if (!cplx && !(v.ndim() >= 1 && v.dtype() == mx::float32 &&
+                     !RoundTripsAsLiteral(mx::array(v).item<float>())))
+        continue;
+      if (!kFoldHoisted) {
+        if (kDebug)
+          std::fprintf(stderr,
+                       cplx ? "[metaljax-native] fold: size-1 complex "
+                              "payload; keeping the literal tape\n"
+                            : "[metaljax-native] fold: a size-1 f32 payload "
+                              "does not round-trip; keeping the literal "
+                              "tape\n");
+        return !leaf_reads.empty();
+      }
+      offenders.push_back(proots[i]);
     }
-    tmp.set_outputs(proots, {});
-    vals = tmp.run({});
-    mx::eval(vals);
-  } catch (const std::exception& ex) {
-    // The lowering goes on, and its next eval -- or the first execute's, on
-    // this thread's stream -- would append to the command buffer this one
-    // left open: committed first, with `vals` (the graph it encoded) still
-    // held (program.h `retire_after_throw`).  Under the submission lock:
-    // CompileAndLoad holds it around the lowering, and the commit takes it
-    // again (recursively) for any caller that does not.
-    retire_after_throw("a constant fold", /*lock=*/true);
-    if (kDebug)
+    // The capture-alias rule: a root whose evaluated array IS a hoisted
+    // leaf's array -- an identity op over the capture (MLX's astype to the
+    // same dtype, a same-shape reshape or broadcast return their operand;
+    // jnp.clip / jnp.where with a Python scalar spell a `convert` of the
+    // scalar to its own type) -- is not a payload: the entry stays on the
+    // tape reading the leaf.  As a payload it would be the very mx::array
+    // the enclosing frame hands this region as a capture, so a compiled body
+    // or chunk, whose inputs are the carries AND the captures, would meet
+    // its own input as a constant inside the trace and MLX refuses the
+    // whole trace ("Attempting to compile a function with uncaptured inputs
+    // is not allowed", mlx/compile.cpp compile_dfs): the chunk fell back to
+    // single steps and the body to eager.  Kept, the identity costs nothing
+    // (no kernel) and the fold keeps everything computed FROM the leaf.  A
+    // payload that merely shares a leaf's buffer (an evaluated, detached
+    // view such as the [1] reshape of a rank-0 leaf) is a different array
+    // and stays a payload: MLX's check is by array id, and the buffer is a
+    // constant's either way.
+    std::vector<int> aliased;
+    if (leaves && !leaf_reads.empty()) {
+      absl::flat_hash_set<std::uintptr_t> leaf_ids;
+      for (int s : leaf_reads) leaf_ids.insert(const_leaves_.at(s).value.id());
+      for (size_t i = 0; i < vals.size() && i < proots.size(); i++)
+        if (leaf_ids.contains(vals[i].id())) aliased.push_back(proots[i]);
+    }
+    if (offenders.empty() && aliased.empty()) break;
+    if (!aliased.empty()) {
+      for (int s : aliased) {
+        const int d = def[s];
+        if (d < 0 || cls[d] != 2) continue;
+        cls[d] = 1;
+        total -= entries_[d].bytes;
+        for (int in : entries_[d].ins) consider(in);
+      }
+      if (kDebug)
+        std::fprintf(stderr,
+                     "[metaljax-native] fold: kept %zu payload(s) that would "
+                     "be a hoisted leaf itself on the tape (an identity op "
+                     "over a capture)\n",
+                     aliased.size());
+      if (offenders.empty() && work.empty()) {
+        // Nothing new to evaluate: this round's other roots stand.
+        absl::flat_hash_set<int> gone(aliased.begin(), aliased.end());
+        std::vector<int> pr;
+        std::vector<mx::array> vs;
+        for (size_t i = 0; i < proots.size() && i < vals.size(); i++) {
+          if (gone.contains(proots[i])) continue;
+          pr.push_back(proots[i]);
+          vs.push_back(vals[i]);
+        }
+        proots = std::move(pr);
+        vals = std::move(vs);
+        any = false;
+        for (size_t i = 0; i < n; i++) any = any || (centry[i] && cls[i] == 2);
+        if (!any) return false;
+        // The leaves the REMAINING roots read: a leaf only the dropped
+        // identities read is not one this fold went through, and the
+        // narration, `leaf_folded_` (and from it the body's
+        // `leaf_const_outputs` anchors) describe only folds that did.
+        {
+          std::vector<char> seen(n, 0);
+          std::vector<char> lseen(nslots_, 0);
+          std::vector<int> st;
+          for (int s : proots)
+            if (def[s] >= 0 && !seen[def[s]]) {
+              seen[def[s]] = 1;
+              st.push_back(def[s]);
+            }
+          std::vector<int> kept_leaves;
+          while (!st.empty()) {
+            const int d = st.back();
+            st.pop_back();
+            for (int s : entries_[d].ins) {
+              const int q = def[s];
+              if (q >= 0) {
+                if (!seen[q]) {
+                  seen[q] = 1;
+                  st.push_back(q);
+                }
+              } else if (s >= 0 && s < nslots_ && !lseen[s] &&
+                         const_leaves_.contains(s)) {
+                lseen[s] = 1;
+                kept_leaves.push_back(s);
+              }
+            }
+          }
+          std::sort(kept_leaves.begin(), kept_leaves.end());
+          leaf_reads = std::move(kept_leaves);
+        }
+        break;
+      }
+    }
+    if (round + 1 >= kMaxFoldRounds) {
+      if (kDebug)
+        std::fprintf(stderr,
+                     "[metaljax-native] fold: payloads still rejected after "
+                     "%d rounds (size-1 or capture-alias); keeping the "
+                     "literal tape\n",
+                     kMaxFoldRounds);
+      return !leaf_reads.empty();
+    }
+    // Demote each offender with its whole backward size-1 CONE: walking
+    // back through its inputs, every fold entry whose single result is a
+    // size-1 f32 of rank >= 1 or a size-1 complex64 (read off the round's
+    // evaluated values: the roots and the cone probe) is kept on the tape
+    // too; the walk stops at anything else, which is `consider()`ed -- the
+    // cone's other const inputs are the new boundary.  Keeping a size-1
+    // entry that would have round-tripped is still correct (the literal
+    // tape computes it), and a big payload that reads a demoted entry still
+    // evaluates it (`reach` ignores cls).
+    absl::flat_hash_map<int, const mx::array*> known;
+    for (size_t i = 0; i < vals.size() && i < proots.size(); i++)
+      known.emplace(proots[i], &vals[i]);
+    for (size_t i = 0; i < small_vals.size() && i < small.size(); i++)
+      known.emplace(small[i], &small_vals[i]);
+    auto guarded_size1 = [&](int s) {
+      auto it = known.find(s);
+      if (it == known.end()) return false;
+      const mx::array& v = *it->second;
+      return v.size() == 1 &&
+             (v.dtype() == mx::complex64 ||
+              (v.dtype() == mx::float32 && v.ndim() >= 1));
+    };
+    int64_t demoted = 0;
+    std::vector<int> cone;
+    for (int s : offenders)
+      if (def[s] >= 0) cone.push_back(def[s]);
+    while (!cone.empty()) {
+      const int d = cone.back();
+      cone.pop_back();
+      if (cls[d] == 1) continue;
+      if (cls[d] == 2) total -= entries_[d].bytes;
+      cls[d] = 1;
+      demoted++;
+      for (int in : entries_[d].ins) {
+        const int p = in >= 0 && in < nslots_ ? def[in] : -1;
+        if (p >= 0 && centry[p] && cls[p] != 1 &&
+            entries_[p].op != kConstant && entries_[p].outs.size() == 1 &&
+            guarded_size1(in))
+          cone.push_back(p);
+        else
+          consider(in);
+      }
+    }
+    if (kDebug && demoted > 0)
       std::fprintf(stderr,
-                   "[metaljax-native] fold: evaluation failed (%s); keeping "
-                   "the literal tape\n",
-                   ex.what());
-    return;
-  }
-  // The scalar-inlining guard: mx::compile inlines a size-1 leaf into fused
-  // kernel source as a %.7g literal, which loses a ULP of any f32 that does
-  // not round-trip through 7 digits.  Rank-0 f32 takes LowerConstant's
-  // one-element-buffer form below; a size-1 payload of HIGHER rank has no
-  // such form, so a non-round-tripping one aborts the fold (the literal
-  // tape is correct, and the case is rare).  Complex is skipped on the same
-  // caution.
-  for (const mx::array& v : vals) {
-    if (v.size() != 1) continue;
-    if (v.dtype() == mx::complex64) {
-      if (kDebug)
-        std::fprintf(stderr,
-                     "[metaljax-native] fold: size-1 complex payload; "
-                     "keeping the literal tape\n");
-      return;
-    }
-    if (v.ndim() >= 1 && v.dtype() == mx::float32 &&
-        !RoundTripsAsLiteral(mx::array(v).item<float>())) {
-      if (kDebug)
-        std::fprintf(stderr,
-                     "[metaljax-native] fold: a size-1 f32 payload does not "
-                     "round-trip; keeping the literal tape\n");
-      return;
-    }
+                   "[metaljax-native] fold: kept %lld size-1 payload(s) the "
+                   "literal rule rejects on the tape; evaluating the rest "
+                   "again\n",
+                   static_cast<long long>(demoted));
+    classify();
+    any = false;
+    for (size_t i = 0; i < n; i++) any = any || (centry[i] && cls[i] == 2);
+    if (!any) return false;
   }
   absl::flat_hash_map<int, mx::array> payload;
   for (size_t i = 0; i < proots.size() && i < vals.size(); i++)
     payload.emplace(proots[i], vals[i]);
+  // The payloads' readers: the entries that stay on the tape, and the
+  // block's outputs (a reader outside this frame).  The uniform rule below
+  // asks `reads_lazily` of them.
+  std::vector<std::vector<int>> tape_readers;
+  std::vector<char> sinks;
+  if (kFoldHoisted) {
+    tape_readers.resize(nslots_);
+    sinks.assign(nslots_, 0);
+    for (size_t i = 0; i < n; i++) {
+      if (centry[i] && cls[i] != 1) continue;
+      for (int s : entries_[i].ins)
+        if (s >= 0 && s < nslots_)
+          tape_readers[s].push_back(static_cast<int>(i));
+    }
+    for (int s : outputs)
+      if (s >= 0 && s < nslots_) sinks[s] = 1;
+  }
+  // Decided before any entry moves: `reads_lazily` reads `entries_`.
+  absl::flat_hash_map<int, bool> lazy_payload;
+  if (kFoldHoisted)
+    for (const auto& kv : payload)
+      lazy_payload.emplace(kv.first,
+                           reads_lazily(kv.first, tape_readers, &sinks));
   std::vector<Pending> out;
   out.reserve(n);
-  int64_t dropped = 0, made = 0;
+  int64_t dropped = 0, made = 0, viewed = 0, viewed_bytes = 0;
+  int64_t dense_uniform = 0, dense_uniform_bytes = 0;
   for (size_t i = 0; i < n; i++) {
     Pending& e = entries_[i];
     if (!centry[i] || cls[i] == 1) {
@@ -13369,6 +13899,53 @@ void Lowering::FoldConstants(std::vector<int>& outputs) {
       if (it == payload.end()) continue;
       mx::array v = it->second;
       std::vector<int64_t> attrs;
+      // The uniform rule: a payload whose elements are all bitwise equal
+      // (an elementwise expression over splats, a sum of squares of
+      // zeros) is the value LowerConstant gives a splat -- one element
+      // broadcast to the shape -- so it is stored that way, not held
+      // materialized for the executable's lifetime.  Decided on the
+      // computed bits, not on the ops: bitwise the same array, whatever
+      // produced it.  The element is COPIED into a buffer of its own (a
+      // slice would keep the materialized result alive), and the view
+      // settled at once, like the rank-0 form below.  Size-1 payloads stay
+      // with the literal rule.  Two layouts are read: a dense row-major
+      // result (checked element by element), and a result MLX already
+      // holds as ONE element (`data_size() == 1`: a binary op over two
+      // broadcast views keeps their zero strides) -- uniform by
+      // construction, rebuilt the same way so the payload owns its element.
+      // Anything else (a strided view) is stored as it is.
+      // Only where every reader is lazy (`reads_lazily`: elementwise ops
+      // and pure views on the tape, no block output): a matmul, reduce or
+      // sort copies a zero-stride operand to a dense buffer on EVERY call
+      // (a uniform [2048, 2048] weight read by a dot: 1.5x the step time
+      // and +0.6 GB of transients against the dense payload).  A uniform
+      // payload with such a reader is held DENSE -- materialized if MLX
+      // computed it as one element -- as before this rule.
+      if (kFoldHoisted && v.size() > 1 &&
+          (v.flags().row_contiguous || v.data_size() == 1)) {
+        const size_t item = v.itemsize();
+        const size_t nb = v.data_size() * item;
+        const char* p = v.data<char>();
+        if (item > 0 && (v.data_size() == 1 || nb == v.size() * item) &&
+            std::memcmp(p, p + item, nb - item) == 0) {
+          auto lz = lazy_payload.find(o);
+          if (lz != lazy_payload.end() && lz->second) {
+            mx::array one =
+                OwnedArray(p, item, mx::Shape(v.ndim(), 1), v.dtype());
+            v = mx::broadcast_to(one, v.shape());
+            mx::eval(v);
+            viewed++;
+            viewed_bytes += static_cast<int64_t>(v.nbytes());
+          } else {
+            if (!v.flags().row_contiguous) {
+              v = mx::contiguous(v);
+              mx::eval(v);
+            }
+            dense_uniform++;
+            dense_uniform_bytes += static_cast<int64_t>(v.nbytes());
+          }
+        }
+      }
       if (v.ndim() == 0 && v.dtype() == mx::float32 &&
           !RoundTripsAsLiteral(v.item<float>())) {
         // The rank-0 literal rule, exactly as LowerConstant applies it.
@@ -13402,12 +13979,36 @@ void Lowering::FoldConstants(std::vector<int>& outputs) {
       }
     }
   }
+  // The MB is what the payloads hold materialized: a uniform payload's view
+  // holds one element.
   if (kDebug)
     std::fprintf(stderr,
                  "[metaljax-native] fold: %lld const entries -> %lld payloads "
                  "(%.1f MB)\n",
                  static_cast<long long>(dropped), static_cast<long long>(made),
-                 static_cast<double>(total) / (1 << 20));
+                 static_cast<double>(std::max<int64_t>(total - viewed_bytes,
+                                                       0)) /
+                     (1 << 20));
+  if (kDebug && viewed > 0)
+    std::fprintf(stderr,
+                 "[metaljax-native] fold: %lld uniform payload(s) stored as "
+                 "views (%.1f MB not materialized)\n",
+                 static_cast<long long>(viewed),
+                 static_cast<double>(viewed_bytes) / (1 << 20));
+  if (kDebug && dense_uniform > 0)
+    std::fprintf(stderr,
+                 "[metaljax-native] fold: %lld uniform payload(s) held dense "
+                 "for a reader that is not lazy (%.1f MB)\n",
+                 static_cast<long long>(dense_uniform),
+                 static_cast<double>(dense_uniform_bytes) / (1 << 20));
+  if (!leaf_reads.empty()) leaf_folded_ = made > 0;
+  if (kDebug && !leaf_reads.empty())
+    std::fprintf(stderr,
+                 "[metaljax-native] fold: read %lld hoisted constant "
+                 "capture(s) as leaves (evaluation peak %.1f MB)\n",
+                 static_cast<long long>(leaf_reads.size()),
+                 static_cast<double>(eval_peak) / (1 << 20));
+  return false;
 }
 
 // P30: drop pure entries nothing reads -- what CSE and folding leave behind
@@ -13504,6 +14105,20 @@ absl::StatusOr<Lowering::Built> Lowering::Finish(
   built.outputs = outs;
   built.dump.outputs = outs;
   built.dump.slots = nslots_;
+  if (leaf_folded_) {
+    // The arguments are slots [0, nargs) (`LowerBlock` binds them first).
+    std::vector<char> derived(nslots_, 0);
+    for (int s = 0; s < nargs && s < nslots_; s++) derived[s] = 1;
+    for (const Pending& e : entries_) {
+      bool d = false;
+      for (int s : e.ins) d = d || derived[s] != 0;
+      if (d)
+        for (int o : e.outs) derived[o] = 1;
+    }
+    for (size_t i = 0; i < outs.size(); i++)
+      if (!derived[outs[i]])
+        built.leaf_const_outputs.push_back(static_cast<int>(i));
+  }
   return built;
 }
 
@@ -13517,11 +14132,15 @@ absl::StatusOr<Lowering::Built> Lowering::LowerBlock(
     const int s = Bind(arg);
     arg_alias_[s] = {s};
   }
-  for (mlir::Value cap : captures) {
+  for (size_t i = 0; i < captures.size(); i++) {
+    mlir::Value cap = captures[i];
     RETURN_IF_ERROR(CheckValue(cap));
     const int s = Bind(cap);
     arg_alias_[s] = {s};
+    if (i < capture_leaves_.size() && capture_leaves_[i].has_value())
+      const_leaves_.emplace(s, *capture_leaves_[i]);
   }
+  capture_leaves_.clear();
   // ...and the packed weights last: arguments of the Program with no SSA
   // value behind them (tape.py `lower_block`'s `npacks`).
   for (int i = 0; i < npacks; i++) {
