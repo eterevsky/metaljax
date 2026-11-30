@@ -1,0 +1,121 @@
+From 2a01c69535d4e8a594de40f03a9693eb250fe3dd Mon Sep 17 00:00:00 2001
+From: Oleg Eterevsky <oleg@m5.localdomain>
+Date: Mon, 30 Nov 2026 10:24:57 +0100
+Subject: [PATCH] Don't divide by the subnormal 2**-127 in the MX block
+ quantizer.
+
+`quantize` divides each block by its E8M0 scale. The smallest scale,
+2**-127 (code 0: every all-zero block, and blocks whose maximum is at most
+about `max * 2**-127`), is a float32 subnormal. XLA:CPU executes with
+denormals flushed to zero, so the division is a division by zero: an
+all-zero block quantizes to NaN in mxfp8 (and to -0 in mxfp4, whose element
+type has no NaN), and the non-zero elements of a tiny block saturate to
++-max. `jax.nn.scaled_dot_general` in mxfp8 then returns NaN for every
+output that contracts over such a block.
+
+Up to jax 0.12.0.1 this was hidden on CPU: XLA's algebraic simplifier
+rewrote `A / broadcast(B)` into `A * broadcast(1 / B)`, and the reciprocal of
+the constant 2**-127 was folded at compile time. That rewrite now applies
+on CPU only with fast math enabled, so the division happens at run time.
+
+Multiply the blocks with the smallest scale by 2**127 instead, which is
+exact, and divide the others by their scale as before. The scale codes are
+unchanged, and so are the quantized values of every block with a larger
+scale.
+---
+ CHANGELOG.md                              |  4 +++
+ jax/_src/cudnn/scaled_matmul_stablehlo.py | 12 ++++++-
+ tests/nn_test.py                          | 39 +++++++++++++++++++++++
+ 3 files changed, 54 insertions(+), 1 deletion(-)
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index e23862f..e3ab1e0 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -33,6 +33,10 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
+     (logged at `WARNING` when `jax_log_compiles` is enabled). Previously this
+     raised a `ValueError`.
+ * Bug fixes
++  * {func}`jax.nn.scaled_dot_general` in the `'mxfp8'` mode no longer returns
++    NaNs on CPU when an input has an all-zero block. MX blocks whose E8M0
++    scale is the smallest one, `2**-127` (a float32 subnormal), are now scaled
++    without dividing by it.
+ 
+ ## JAX 0.12.1 (November 18, 2026)
+ 
+diff --git a/jax/_src/cudnn/scaled_matmul_stablehlo.py b/jax/_src/cudnn/scaled_matmul_stablehlo.py
+index 0d40bb0..c29466a 100644
+--- a/jax/_src/cudnn/scaled_matmul_stablehlo.py
++++ b/jax/_src/cudnn/scaled_matmul_stablehlo.py
+@@ -668,7 +668,17 @@ def quantize(x, config):
+     assert config.scale_type == dtypes.float8_e8m0fnu
+ 
+     scales_q = cast_to_e8m0_with_rounding_up(get_scales_per_block(x))
+-    scaled_x = x.astype(np.float32) / e8m0_to_dtype(scales_q, np.float32)
++    # The smallest E8M0 scale, 2**-127 (code 0, e.g. for an all-zero block),
++    # is a float32 subnormal. Where subnormals are flushed to zero, as on
++    # XLA:CPU, dividing by it divides by zero and turns zeros into NaNs, so
++    # these blocks are multiplied by 2**127 instead, which is exact.
++    is_min_scale = scales_q == 0
++    x = x.astype(np.float32)
++    scaled_x = jnp.where(
++        is_min_scale,
++        x * np.float32(2**127),
++        x / e8m0_to_dtype(jnp.where(is_min_scale, 1, scales_q), np.float32),
++    )
+   elif config.mode == "nvfp4":
+     assert config.scale_type == dtypes.float8_e4m3fn
+     assert config.global_scale.dtype == np.float32
+diff --git a/tests/nn_test.py b/tests/nn_test.py
+index da10a2b..b556f3d 100644
+--- a/tests/nn_test.py
++++ b/tests/nn_test.py
+@@ -222,6 +222,45 @@ class NNFunctionsTest(jtu.JaxTestCase):
+     self.assertArraysEqual(x_q[0, :, 0].astype(jnp.float32),
+                            jnp.full((8,), max_value, dtype=jnp.float32))
+ 
++  @parameterized.product(
++      mode=["mxfp8", "mxfp4"],
++      dtype=[jnp.bfloat16, jnp.float32],
++  )
++  def testMxQuantizeMinimumScale(self, mode, dtype):
++    # Blocks with the smallest E8M0 scale, 2**-127 (scale code 0): an all-zero
++    # block and a block whose maximum is `max_value * 2**-127`. 2**-127 is a
++    # float32 subnormal; dividing by it where subnormals are flushed to zero
++    # (XLA:CPU) gave NaN for zeros and saturated the other elements.
++    if not jtu.test_device_matches(["gpu", "cpu"]):
++      raise unittest.SkipTest("Test requires GPU or CPU.")
++    if jtu.is_device_cuda() and not jtu.is_cuda_compute_capability_at_least("10.0"):
++      raise unittest.SkipTest("Needs compute capability 10.0 or higher.")
++    configs = create_mx_configs(mode)
++    config = configs[0]
++    block_size = config.block_size
++    max_value = float(jnp.finfo(config.data_type).max)
++
++    x = np.zeros((1, 2, block_size), np.float32)
++    x[0, 1, :2] = [max_value * 2.0**-127, -max_value * 2.0**-128]
++    x_q, scales = jax.jit(partial(quantize, config=config))(x.astype(dtype))
++    self.assertArraysEqual(scales.view(jnp.uint8).reshape(2),
++                           np.zeros((2,), np.uint8))
++    expected = np.zeros((1, 2, block_size), np.float32)
++    expected[0, 1, :2] = [max_value, -max_value / 2]
++    self.assertArraysEqual(x_q.astype(jnp.float32), expected)
++
++    # An all-zero block in each operand of scaled_dot_general.
++    k1, k2 = jax.random.split(jax.random.key(0), 2)
++    a = jax.random.normal(k1, (1, 8, 2 * block_size), dtype)
++    b = jax.random.normal(k2, (1, 16, 2 * block_size), dtype)
++    a = a.at[0, 2, :block_size].set(0)
++    b = b.at[0, 5, block_size:].set(0)
++    dimension_numbers = (([2], [2]), ([0], [0]))
++    out = jax.jit(partial(nn.scaled_dot_general,
++                          dimension_numbers=dimension_numbers,
++                          configs=configs))(a, b)
++    self.assertTrue(np.all(np.isfinite(np.asarray(out))))
++
+   @parameterized.product(mode=["mxfp8", "mxfp4"])
+   def testScaledDotGeneralKeepsQuantization(self, mode):
+     # Inputs that are not representable in the element format: the jitted
+-- 
+2.54.0 (Apple Git-157)
+
