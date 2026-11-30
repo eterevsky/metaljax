@@ -201,3 +201,47 @@ def test_f6_text_is_refused_not_an_abort(dtype, prog):
     assert r["text"] is None
     assert r["err"] is not None and "UNIMPLEMENTED" in r["err"], r["err"]
     assert f"{dtype} constant" in r["err"], r["err"]
+
+
+# --- the ops the jax 0.12.1 pin added, and the pass-list change -------------
+#
+# `ExportCheckedHloModule` mirrors XLA 97b8433b's StablehloToMhlo, which now
+# passes getDefaultChloToHighLevelMhloOptions() (cosh / sinh kept as mhlo ops
+# rather than decomposed).  Each program in its own child: the text must
+# exist, name the same opcodes as jax's own converter, and the program run.
+_OPS_CHILD = r"""
+import json, re, sys
+import jax, jax.numpy as jnp, numpy as np
+from jax import lax
+progs = {"cosh": jnp.cosh, "sinh": jnp.sinh, "exp2": jnp.exp2,
+         "log2": jnp.log2, "fma": lambda x: lax.fma(x, x, x)}
+f = progs[sys.argv[1]]
+x = np.linspace(0.5, 2.0, 8, dtype=np.float32)
+def opcodes(text):
+    return sorted(set(m.group(1) for m in re.finditer(
+        r"= \S+ ([a-z][a-z0-9-]*)\(", text)))
+with jax.default_device(jax.devices("metal")[0]):
+    lowered = jax.jit(f).lower(x)
+    compiled = lowered.compile()
+    text = compiled.as_text()
+    res = {"text": text is not None,
+           "ops": opcodes(text) if text else None,
+           "ref": opcodes(lowered.as_text(dialect="hlo")),
+           "runs": bool(np.isfinite(np.asarray(compiled(x))).all())}
+print("RESULT " + json.dumps(res), flush=True)
+"""
+
+
+@pytest.mark.parametrize("op", ["cosh", "sinh", "exp2", "log2", "fma"])
+def test_text_of_new_and_kept_ops(op):
+    env = dict(os.environ, JAX_PLATFORMS="metal,cpu")
+    proc = subprocess.run([sys.executable, "-c", _OPS_CHILD, op], env=env,
+                          capture_output=True, text=True, timeout=300,
+                          cwd=os.path.dirname(__file__))
+    assert proc.returncode == 0, proc.stderr[-3000:]
+    line = [l for l in proc.stdout.splitlines() if l.startswith("RESULT ")]
+    r = json.loads(line[0][7:])
+    assert r["text"] and r["runs"], r
+    assert r["ops"] == r["ref"], r
+    assert {"cosh": "cosh", "sinh": "sinh", "exp2": "exp2", "log2": "log2",
+            "fma": "fma"}[op] in r["ops"] or op in ("cosh", "sinh"), r

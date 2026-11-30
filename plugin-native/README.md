@@ -65,11 +65,11 @@ of its own: the executing thread holds its program's run lock and must never
 run a finalizer, so it only waits for the collection, bounded
 (`METALJAX_GC_TIMEOUT_MS`, 10 s), with the submission lock yielded.
 
-XLA comes from the read-only `metaljax/xla-d8679698` checkout via
-`local_repository` (pinned to jax 0.12.0's XLA revision, built in WORKSPACE
-mode on Bazel 8.7.0 -- Bazel 9 ignores WORKSPACE; `metaljax/xla-91888df6`
-keeps jax 0.11.2's XLA and `metaljax/xla` jax 0.11.0's 131bf41 for older
-commits); MLX is our vendored build, staged in `src/metaljax/lib/mlx` by
+XLA comes from the read-only `metaljax/xla-97b8433b` checkout via
+`local_repository` (pinned to jax 0.12.1's XLA revision, built in WORKSPACE
+mode on Bazel 8.7.0 -- Bazel 9 ignores WORKSPACE; `metaljax/xla-d8679698`
+keeps jax 0.12.0.1's XLA, `metaljax/xla-91888df6` jax 0.11.2's and
+`metaljax/xla` jax 0.11.0's 131bf41 for older commits); MLX is our vendored build, staged in `src/metaljax/lib/mlx` by
 `scripts/vendor_mlx.sh` and picked up through
 `third_party/mlx` (`METALJAX_MLX_DIR` overrides the location — that is also
 the build-level A/B lever between MLX trees). A cold build is 5-17 minutes

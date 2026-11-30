@@ -18,6 +18,19 @@
 
 namespace metaljax {
 
+mx::array index_as_int32(const mx::array& v) {
+  const mx::Dtype dt = v.dtype();
+  if (dt == mx::uint32 || dt == mx::uint64)
+    return mx::astype(mx::minimum(v, mx::astype(mx::array(2147483647), dt)),
+                      mx::int32);
+  if (dt == mx::int64)
+    return mx::astype(
+        mx::clip(v, mx::array(int64_t{-2147483647 - 1}, mx::int64),
+                 mx::array(int64_t{2147483647}, mx::int64)),
+        mx::int32);
+  return mx::astype(v, mx::int32);
+}
+
 namespace {
 
 // --------------------------------------------------------------------------
@@ -54,8 +67,8 @@ void read_index_plan(Cursor& c, const mx::array& starts, bool split, int ivd,
   for (int64_t q = 0; q < n; q++) {
     int64_t kind = c.next(), a = c.next(), b = c.next(), axis = c.next();
     if (kind == 0) {
-      mx::array raw = mx::astype(
-          index_component(starts, split, ivd, static_cast<int>(a)), mx::int32);
+      mx::array raw = index_as_int32(
+          index_component(starts, split, ivd, static_cast<int>(a)));
       mx::array zero = mx::array(0, mx::int32);
       mx::array top = mx::array(static_cast<int>(b), mx::int32);
       if (oob) {

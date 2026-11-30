@@ -50,6 +50,18 @@ const NamedOp kOpNames[] = {
     {"stablehlo.tan", kTan},
     {"stablehlo.tanh", kTanh},
     {"chlo.square", kSquare},
+    // StableHLO 1.23 / 1.24 (XLA 97b8433b, jax 0.12.1).  The op mnemonics are
+    // inferred from XLA's stablehlo::Exp2Op / Log2Op / FmaOp and the VHLO
+    // names exp2_v1 / log2_v1 / fma_v1 (stablehlo.fma is spelled in
+    // xla/hlo/translate/tests/stablehlo.mlir); confirm with METALJAX_DUMP_MODULE.
+    {"stablehlo.exp2", kExp2},
+    {"stablehlo.log2", kLog2},
+    // pseudo-names: a chlo.cosh / sinh / acos / asin composite lowered as one
+    // op (metal_lowering.cc LowerDirectComposite)
+    {"metaljax.cosh", kCosh},
+    {"metaljax.sinh", kSinh},
+    {"metaljax.acos", kAcos},
+    {"metaljax.asin", kAsin},
     {"stablehlo.add", kAdd},
     {"stablehlo.multiply", kMultiply},
     {"stablehlo.subtract", kSubtract},
@@ -68,6 +80,7 @@ const NamedOp kOpNames[] = {
     {"stablehlo.compare", kCompare},
     {"stablehlo.select", kSelect},
     {"stablehlo.clamp", kClamp},
+    {"stablehlo.fma", kFma},
     {"stablehlo.convert", kConvert},
     {"stablehlo.reduce_precision", kReducePrecision},
     {"stablehlo.real", kReal},

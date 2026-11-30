@@ -82,8 +82,8 @@ on macOS 26.6.2.
 
 **jax 0.12**
 
-- **The plugin is built against jax 0.12.0.1's own XLA** (PJRT C API
-  0.116, StableHLO/VHLO 1.22).
+- **The plugin is built against jax 0.12.1's own XLA** (XLA 97b8433b,
+  PJRT C API 0.118, StableHLO/VHLO 1.25.3).
 - **MoE decode through `lax.ragged_dot` keeps its fast path.** jax 0.12
   spells the group starts differently and the recognizer missed it: model
   row 10 (DeepSeek-V2-Lite, in the table under *Benchmarks*) fell to a
@@ -555,7 +555,7 @@ libmlx_metaljax.dylib         ── our vendored, privately install-named
   work).
 - [uv](https://docs.astral.sh/uv/) (only for creating the venv).
 - Python **3.12+** (the development venv below uses 3.14) and jax/jaxlib
-  **0.12.0.x** (tested against 0.12.0.1,
+  **0.12.1.x** (tested against 0.12.1,
   the pinned release, whose XLA commit the plugin is built against).
 
 ## Developing from source
@@ -748,12 +748,12 @@ nothing silently falls back to CPU or returns wrong dtypes.
 ## Using metaljax from another project
 
 Add `metaljax` to your dependencies (it declares `jax` itself; the bound
-below keeps you on the jax 0.12.0 line, and admits metaljax's own
-releases on it, 0.12.0.1 and later):
+below keeps you on the jax 0.12.1 line, and admits metaljax's own
+releases on it, 0.12.1.1 and later):
 
 ```toml
 [project]
-dependencies = ["metaljax>=0.12.0,<0.12.1"]
+dependencies = ["metaljax>=0.12.1,<0.12.2"]
 ```
 
 and set `JAX_PLATFORMS=metal,cpu` (or

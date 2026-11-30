@@ -202,16 +202,20 @@ CASES = {}
 
 
 def case(name, make, mode, allow=(), ulp=0, tie=None, beyond=(),
-         m0exact=False):
+         m0exact=False, ref=None):
     """`tie`: a make-like callable for the case's tie-mask program
     (`build_tie`); "tie" in `allow` admits a zero-sign difference only where
     that mask is True.  `beyond`: the accepted classes ("nan", "tie") in
     which this case's kernel may equal XLA:CPU where the interpreted path
     does not -- each use says why.  `m0exact`: METALJAX_MSL=0 (the
     interpreted path) must equal XLA:CPU too, bit for bit outside the NaN
-    class -- for the ops 0.12.0 fixed on BOTH paths (integer divide, sign)."""
+    class -- for the ops 0.12.0 fixed on BOTH paths (integer divide, sign).
+    `ref`: a make-like callable whose program XLA:CPU runs as the oracle in
+    place of the case's own -- where the plugin follows StableHLO and
+    XLA:CPU does not (`uclamp`: a constant unsigned start)."""
     CASES[name] = dict(make=make, mode=mode, allow=tuple(allow), ulp=ulp,
-                       tie=tie, beyond=tuple(beyond), m0exact=m0exact)
+                       tie=tie, beyond=tuple(beyond), m0exact=m0exact,
+                       ref=ref)
 
 
 UNARY_BITS = {"not": lax.bitwise_not}
@@ -330,6 +334,24 @@ case("log1p-small-f32-map", lambda: build(lax.log1p, [small], "map"),
      "scalar", ulp=1)
 case("expm1-small-f32-map", lambda: build(lax.expm1, [small], "map"),
      "scalar", ulp=1)
+
+# exp2 / log2 (StableHLO 1.23): `mj_exp2` (the interpreted exp2_f32's
+# composition, statement for statement) and precise::log2; halves through f32.
+# Budgets as tests/test_exp2_log2_fma.py measured against XLA:CPU (exp2 1,
+# log2 3 ULP in f32).  fma (StableHLO 1.24): f32 only here, `metal::fma`,
+# bit-exact against XLA:CPU on both paths (XLA:CPU refuses f16 fma, so its
+# kernel is tested against lax_reference there; bf16 declines).
+for dt in FLOATS:
+    v = spec(dt)
+    for op, f, u in (("exp2", lax.exp2, 1), ("log2", lax.log2, 3)):
+        for h in ("map", "vec", "coop"):
+            case(f"{op}-{dt}-{h}", lambda f=f, v=v, h=h: build(f, [v], h),
+                 HARNESS[h], ulp=u)
+_fv = spec("f32")
+for h in ("map", "vec", "coop"):
+    case(f"fma-f32-{h}",
+         lambda h=h: build(lax.fma, [_fv, np.roll(_fv, 1), np.roll(_fv, 2)], h),
+         HARNESS[h], m0exact=True)
 
 # concatenation is a MOVE: -0, subnormals and NaN payloads come through
 for dt in ("f32", "f16", "bf16", "i32", "u32", "bool"):
@@ -1995,17 +2017,23 @@ for h in _BDIMS:
              HARNESS[h])
 
 
-# (d) A static dynamic_slice start of an UNSIGNED constant: XLA:CPU reads it
-# as the signed value of its width (u32 0xFFFFFFFF and 2**31 + 5, u16 40000,
-# u8 200: row 0), dynamic_update_slice as unsigned (the last row).  Round 5
-# clamped the unsigned value for both, and the kernel read the LAST row (all
-# 8 of 8 elements wrong); the pre-fix binary read out of bounds.
-def _us(k, mode, seed=64):
+# (d) A static dynamic_slice start of an UNSIGNED constant.  XLA:CPU reads a
+# CONSTANT one as the signed value of its width (u32 0xFFFFFFFF and 2**31 +
+# 5, u16 40000, u8 200: row 0) but the same start at run time, and every
+# dynamic_update_slice start, as unsigned (the last row) -- it disagrees
+# with itself.  Since the 0.12.1 port both plugin paths read every start as
+# StableHLO says, the unsigned value clamped (the last row; round-2 review
+# N3: the kernel read row 0 and METALJAX_MSL=0 the last row), so the oracle
+# is XLA:CPU on the same program with the clamped start as an int32 (`ref`).
+# Round 5 had clamped both already; the pre-fix binary read out of bounds.
+def _us(k, mode, seed=64, as_ref=False):
     F, B = _BDIMS[mode]
     M = (np.arange(6)[:, None] * 10 + np.arange(F)[None, :]).astype(np.float32)
     rng = np.random.default_rng(seed)
     W = _ri(rng, (F, F), -1, 2)
     h0 = _ri(rng, (B, F))
+    if as_ref:
+        k = np.int32(min(int(k), M.shape[0] - 1))
     z = type(k)(0)
 
     def cell(h, W):
@@ -2024,20 +2052,24 @@ _UK = {"u32max": np.uint32(2**32 - 1), "u32half": np.uint32(2**31 + 5),
        "u16": np.uint16(40000), "u8": np.uint8(200)}
 for h in _BDIMS:
     for nm, k in _UK.items():
-        case(f"uclamp-{nm}-f32-{h}", lambda k=k, h=h: _us(k, h), HARNESS[h])
+        case(f"uclamp-{nm}-f32-{h}", lambda k=k, h=h: _us(k, h), HARNESS[h],
+             ref=lambda k=k, h=h: _us(k, h, as_ref=True))
     case(f"uclamp-ok-u32in-f32-{h}", lambda h=h: _us(np.uint32(3), h),
          HARNESS[h])
 
 
 # ...and through a static update stack (rows 0 and `kw` written): a u32
-# 0xFFFFFFFF WRITE start clamps to the last row (unsigned), a READ start of
-# the same value to row 0
-def _usc(kw, kr, F=3, B=4, seed=65):
+# 0xFFFFFFFF WRITE start clamps to the last row (unsigned), and so does a
+# READ start of the same value (XLA:CPU's constant read gives row 0; the
+# oracle is the clamped int32 start, as above)
+def _usc(kw, kr, F=3, B=4, seed=65, as_ref=False):
     rng = np.random.default_rng(seed)
     W = _ri(rng, (F, F), -1, 2)
     h0 = _ri(rng, (B, F))
     X = _ri(rng, (3, B, F))
     z = np.uint32(0)
+    if as_ref:
+        kw, kr, z = np.int32(min(int(kw), 1)), np.int32(min(int(kr), 1)), np.int32(0)
 
     def g(W, h0, X):
         def body(h, x):
@@ -2053,9 +2085,11 @@ def _usc(kw, kr, F=3, B=4, seed=65):
 
 
 case("uclamp-stack-write-f32-vec",
-     lambda: _usc(np.uint32(2**32 - 1), np.uint32(1)), "vector")
+     lambda: _usc(np.uint32(2**32 - 1), np.uint32(1)), "vector",
+     ref=lambda: _usc(np.uint32(2**32 - 1), np.uint32(1), as_ref=True))
 case("uclamp-stack-read-f32-vec",
-     lambda: _usc(np.uint32(1), np.uint32(2**32 - 1)), "vector")
+     lambda: _usc(np.uint32(1), np.uint32(2**32 - 1)), "vector",
+     ref=lambda: _usc(np.uint32(1), np.uint32(2**32 - 1), as_ref=True))
 
 
 # Integer accumulators.  Round 1 routed every non-f32 accumulator carry
@@ -2526,8 +2560,11 @@ def from_bits(rec):
     return np.frombuffer(bytes.fromhex(rec["hex"]), dtype=dt).reshape(rec["shape"])
 
 
-def run(name, device):
-    fn, args, _ = CASES[name]["make"]()
+def run(name, device, ref=False):
+    """`ref`: the case's oracle program (`case(ref=)`) where it has one."""
+    spec = CASES[name]
+    fn, args, _ = (spec["ref"] if ref and spec["ref"] is not None
+                   else spec["make"])()
     with jax.default_device(device):
         return jax.jit(fn)(*[jax.device_put(a, device) for a in args])
 

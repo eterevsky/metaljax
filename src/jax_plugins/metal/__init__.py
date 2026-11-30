@@ -9,6 +9,7 @@ Python is pulled into the process beyond this module.
 """
 
 import ctypes
+import functools
 import importlib.util
 import logging
 import os
@@ -178,10 +179,87 @@ def initialize():
     # Keep CPU (priority 0) as the default backend; select metal explicitly
     # via JAX_PLATFORMS=metal / jax.config.update('jax_platforms', 'metal')
     # or jax.devices('metal').
+    _watch_cache_latch()
     xb.register_plugin("metal", priority=-1, library_path=str(path))
     _register_linalg_lowerings(callbacks=_install_native_callbacks(path),
                                donation=True)
     _install_gc_hook(path)
+
+
+_CACHE_WARNED = False
+
+_CACHE_OFF_FOR_PROCESS = (
+    "metaljax: the first program this process compiled runs on metal, so "
+    "jax's persistent compilation cache (jax_compilation_cache_dir) is now "
+    "off for the whole process, CPU programs included: jax decides once, at "
+    "the first compile, whether the cache is used, and the metal plugin "
+    "cannot serialize executables")
+
+_CACHE_METAL_NOT_STORED = (
+    "metaljax: programs compiled for metal are not stored in jax's persistent "
+    "compilation cache (jax_compilation_cache_dir: the metal plugin cannot "
+    "serialize executables); the programs of the backend that compiled first "
+    "still are (jax may warn 'Error writing persistent compilation cache "
+    "entry' for metal programs that took long to compile)")
+
+
+def _cache_note(backend, latched_before, used):
+    """Called after each compilation_cache.is_cache_used(backend): says ONCE
+    per process what the persistent cache does for metal, when a cache
+    directory is set and a metal program is compiled.  Nothing otherwise."""
+    global _CACHE_WARNED
+    if _CACHE_WARNED or getattr(backend, "platform", None) != "metal":
+        return
+    from jax._src import compilation_cache as cc
+    if not cc.is_persistent_cache_enabled():
+        return
+    if not latched_before:
+        _CACHE_WARNED = True
+        logger.warning(_CACHE_OFF_FOR_PROCESS)
+    elif used:
+        _CACHE_WARNED = True
+        logger.warning(_CACHE_METAL_NOT_STORED)
+
+
+def _watch_cache_latch():
+    """Stage 0 of notes/compilation-cache-plan-2026-11-30.md, at the place
+    jax decides: compiler._get_cache_key calls compilation_cache.
+    is_cache_used(backend) on EVERY compile, and the FIRST call latches the
+    answer for the whole process (compilation_cache.py: `_cache_checked`,
+    `_cache_used`; platforms tpu / gpu / cpu / neuron only, so a metal first
+    compile turns the cache off for CPU too).  The function is wrapped once,
+    transparently -- the same return value, never a raise of its own, and
+    jax's reset_cache() (which resets the latch, not the function) keeps it
+    -- and `_cache_note` reports, once per process:
+      * the latch taken by a metal compile: the cache is off process-wide;
+      * the latch taken earlier by a backend that caches: metal programs are
+        not stored, that backend's still are.
+    Nothing for processes that never compile for metal, nothing when no
+    cache directory is set (round-3 review C2 / T2: the round-2 check, at
+    client creation and keyed on the default backend, said the wrong thing
+    in both orders).  Through logging, never warnings.warn: jax's tests run
+    with warnings as errors.  The planned cache work hooks the same function.
+    """
+    try:
+        from jax._src import compilation_cache as cc
+        orig = cc.is_cache_used
+        if getattr(orig, "_metaljax_watch", False):
+            return
+    except Exception:  # noqa: BLE001 - a missing hook point is not fatal
+        return
+
+    @functools.wraps(orig)
+    def is_cache_used(backend):
+        latched_before = bool(getattr(cc, "_cache_checked", True))
+        used = orig(backend)
+        try:
+            _cache_note(backend, latched_before, used)
+        except Exception:  # noqa: BLE001 - a note must never break a compile
+            pass
+        return used
+
+    is_cache_used._metaljax_watch = True
+    cc.is_cache_used = is_cache_used
 
 
 # --------------------------------------------------------------------------
@@ -801,6 +879,22 @@ def _register_linalg_lowerings(callbacks=None, donation=True):
         mlir.register_lowering(ll.eigh_p, eigh_rule, platform="metal")
         mlir.register_lowering(ll.svd_p, svd_rule, platform="metal")
         mlir.register_lowering(ll.eig_p, eig_rule, platform="metal")
+        # erfc: jax 0.12.1's default rule (any platform but cpu) is the
+        # exp2-based erfc_default_impl; CPU registers the same rule with
+        # use_exp2=False.  Metal takes CPU's rule, so the two backends
+        # evaluate one formula (parity is judged against CPU).  Guarded on
+        # its own: the private names are 0.12.1's.
+        try:
+            import functools
+            from jax._src.lax import special as lsp
+            if "use_exp2" in lsp._erfc_lowering.__code__.co_varnames:
+                mlir.register_lowering(
+                    lsp.erfc_p,
+                    functools.partial(lsp._erfc_lowering, use_exp2=False),
+                    platform="metal")
+        except Exception as e:  # noqa: BLE001 - jax's default rule stands
+            logger.warning("metaljax: erfc lowering registration failed: %s",
+                           e)
         if callbacks is not None:
             # `callbacks` is the plugin's registrar, installed by
             # _install_native_callbacks; None (no bridge in the dylib)

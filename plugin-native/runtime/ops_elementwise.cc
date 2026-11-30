@@ -9,9 +9,12 @@
 
 #include "program.h"
 
+#include "mlx/primitives.h"   // Primitive::name(), for kernel_fma's operands
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <complex>
@@ -705,6 +708,645 @@ bool prove_complex_tanh(bool tan) {
   return ok;
 }
 
+namespace {
+
+// _exp on complex64: e^a * (cos b, sin b), with sin's zero kept exact so that
+// inf * 0 does not become NaN.  Where e^a overflows (a > ~88.72) the product
+// is formed as (e^(a/2) * cos b) * e^(a/2), as StableHLO's complex-math
+// expander (run by jax when it serializes the module) forms a top-level
+// complex exp: the result is finite whenever |cos b| or |sin b| is small
+// enough.  This arm is reached by the complex exps CHLO's legalization emits
+// after that expansion ran (sinh / cosh: e^(z + log 1/2) +- e^(-z + log 1/2);
+// XLA:CPU expands those again, the plugin's parse does not), which otherwise
+// overflowed to inf in the strip |Re z| in (88.7, 89.4) and wherever cos /
+// sin of Im z is small.  (Moved out of kExp unchanged for kExp2's complex
+// arm, which is XLA's exp(z * ln 2).)
+mx::array complex_exp(const mx::array& x) {
+  mx::array a = mx::real(x), b = mx::imag(x);
+  mx::array ex = mx::exp(a);
+  mx::array half = mx::exp(mx::multiply(a, weak(0.5, a)));
+  mx::array big = mx::isinf(ex);
+  mx::array cb = mx::cos(b), sb = mx::sin(b);
+  return make_complex(
+      mx::where(big, mx::multiply(mx::multiply(half, cb), half),
+                mx::multiply(ex, cb)),
+      mx::where(mx::equal(b, weak(0.0, b)), b,
+                mx::where(big, mx::multiply(mx::multiply(half, sb), half),
+                          mx::multiply(ex, sb))));
+}
+
+// stablehlo.exp2 on f32, from MLX ops (MLX has no exp2 primitive at v0.32.4
+// or v0.32.5).  XLA:CPU calls the host libm's exp2f (llvm.exp2.f32 ->
+// builtin_definition_generator.cc `REGISTER_LIBM_SYMBOL(exp2, ...)`), and
+// the spellings MLX offers are both worse: mx::power(2, x) is `metal::pow`,
+// which a fused (JIT-built) kernel resolves to fast::pow (the library default
+// -- the same trap as fmod, above), and exp(x * ln 2) amplifies the rounding
+// of x * ln 2 by |x| (35 ULP at x = 100).  So:
+//
+//   n = rint(x), f = x - n            exact, |f| <= 1/2
+//   p + d = f * ln 2                  Dekker's product against ln 2 split in
+//                                     two halves, plus ln 2's own f32 tail
+//   2^f = e + e * d,  e = exp(p)      metal::precise::exp, |p| <= 0.347
+//   2^x = (2^f * 2^n1) * 2^n2         n = n1 + n2, each power built from its
+//                                     exponent bits; the first product is
+//                                     exact, the second rounds (to inf, or
+//                                     onto the subnormal grid -- 2^f is
+//                                     already rounded to 24 bits, so a
+//                                     subnormal result is rounded TWICE,
+//                                     moot here: Metal flushes f32
+//                                     subnormal results to +0, and XLA:CPU
+//                                     runs under ScopedFlushDenormal)
+//
+// Integral x is exact (f = 0, exp(0) = 1).  +-inf and NaN take their
+// answers explicitly (f is NaN there).  Measured against XLA:CPU (libm
+// exp2f) on frozen-j0121-jax-47ab5754: max 1 ULP, 32 % of points not
+// bit-identical (port notes, probes/measure.txt).  The
+// METALJAX_MLX_HAS_FMA-style switch for an MLX exp2 primitive is
+// METALJAX_MLX_HAS_EXP2 (the fork branch the port notes propose), which
+// turns this into mx::exp2.
+mx::array exp2_f32(const mx::array& x) {
+#if defined(METALJAX_MLX_HAS_EXP2) && METALJAX_MLX_HAS_EXP2
+  return mx::exp2(x);
+#else
+  auto c = [&](float v) { return mx::array(v, mx::float32); };
+  // ln 2 = kLn2 + kLn2Tail; kLn2 = kHi + kLo with kHi holding 12 significant
+  // bits and kLo 7, so with f split in two 12-bit halves (Veltkamp, 4097 =
+  // 2^12 + 1) every partial product below is exact.
+  constexpr float kLn2 = 0x1.62e430p-1f;
+  constexpr float kLn2Tail = -0x1.05c610p-29f;
+  constexpr float kHi = 0x1.62ep-1f;
+  constexpr float kLo = kLn2 - kHi;   // 0x1.0cp-15, exact
+  const mx::array n = mx::round(x);
+  const mx::array f = mx::subtract(x, n);
+  const mx::array t = mx::multiply(f, c(4097.0f));
+  const mx::array fh = mx::subtract(t, mx::subtract(t, f));
+  const mx::array fl = mx::subtract(f, fh);
+  const mx::array p = mx::multiply(f, c(kLn2));
+  // Dekker: err = ((fh*kHi - p) + fh*kLo + fl*kHi) + fl*kLo, exact.
+  mx::array err = mx::subtract(mx::multiply(fh, c(kHi)), p);
+  err = mx::add(err, mx::multiply(fh, c(kLo)));
+  err = mx::add(err, mx::multiply(fl, c(kHi)));
+  err = mx::add(err, mx::multiply(fl, c(kLo)));
+  const mx::array d = mx::add(err, mx::multiply(f, c(kLn2Tail)));
+  const mx::array e = mx::exp(p);
+  const mx::array two_f = mx::add(e, mx::multiply(e, d));
+  // 2^n as 2^n1 * 2^n2, each a normal power of two built from its exponent
+  // bits (k in [-126, 127]).  n1 in [-125, 127] keeps 2^f * 2^n1 normal, so
+  // that product is exact and the second one is the only rounding among the
+  // products (to inf, or onto the subnormal grid -- a second rounding of the
+  // already-rounded 2^f, flushed to +0 on this GPU anyway).  n is clipped to
+  // [-251, 254] first: 2^f < 1.5, so
+  // the result is already 0 below -150 and inf above 128.
+  const mx::array ni =
+      mx::astype(mx::clip(n, c(-251.0f), c(254.0f)), mx::int32);
+  const mx::array n1 = mx::clip(ni, mx::array(-125, mx::int32),
+                                mx::array(127, mx::int32));
+  const mx::array n2 = mx::subtract(ni, n1);
+  auto pow2 = [&](const mx::array& k) {
+    return mx::view(
+        mx::left_shift(mx::add(k, mx::array(127, mx::int32)),
+                       mx::array(23, mx::int32)),
+        mx::float32);
+  };
+  mx::array out = mx::multiply(mx::multiply(two_f, pow2(n1)), pow2(n2));
+  const float inf = std::numeric_limits<float>::infinity();
+  out = mx::where(mx::equal(x, c(inf)), c(inf), out);
+  out = mx::where(mx::equal(x, c(-inf)), c(0.0f), out);
+  return mx::where(mx::isnan(x), x, out);
+#endif
+}
+
+// stablehlo.exp2 / stablehlo.log2 on a real float: XLA:CPU computes the
+// halves (and the emulated grids' storage) in f32 and rounds once at the end
+// -- f16 / bf16 llvm.exp2 / llvm.log2 are promoted to the f32 libm calls --
+// so the halves do the same here rather than running Metal's half-precision
+// functions.
+mx::array real_exp2(const mx::array& x) {
+  if (x.dtype() == mx::float32) return exp2_f32(x);
+  return mx::astype(exp2_f32(mx::astype(x, mx::float32)), x.dtype());
+}
+
+mx::array real_log2(const mx::array& x) {
+  // mx::log2 is MLX's Log(base two): `metal::precise::log2` in every kernel,
+  // fused or not (kernels/unary_ops.h spells the namespace).
+  if (x.dtype() == mx::float32) return mx::log2(x);
+  return mx::astype(mx::log2(mx::astype(x, mx::float32)), x.dtype());
+}
+
+std::string absl_like_hex(float v) {
+  char buf[32];
+  std::snprintf(buf, sizeof(buf), "%a", static_cast<double>(v));
+  return buf;
+}
+
+// stablehlo.fma as the plugin's own one-op kernel (kFmaKernel), rounded ONCE
+// in the result type, as StableHLO (and lax.fma's contract) define it:
+//  * f32: `metal::fma`, which is XLA:CPU's answer (math.fma -> llvm.fma);
+//  * f16: `metal::fma` on half -- the GPU's native half fma, proven below to
+//    round once in half (not through f32).  XLA:CPU refuses f16 (and bf16)
+//    fma at this pin (fusion_emitter.cc CheckSupportedCpuFmaOps: F32/F64
+//    only; "Fma is not supported for element type f16 on CPU", measured), so
+//    f16 EXCEEDS CPU and is held to jax._src.lax_reference.fma;
+//  * bf16 is declined by the lowering (`LowerFma`): neither the GPU nor XLA:CPU
+//    has a bf16 fma, and an f32 fma rounded to bf16 rounds twice.
+// Custom kernels build with MathModeSafe and spell the namespace, so nothing
+// rewrites it; one dispatch that does not fuse (MLX's own primitive,
+// kFmaMlx, is what fuses -- see program.h kFma for what switches it on).
+//
+// Operand layout (round-3 C1, measured): every operand reaches the kernel
+// FLAT -- a reshape to {n}, which is a free view of a row-contiguous array and
+// which MLX turns into a copy at evaluation when it is not (a transpose, a
+// stepped / reversed / offset view): round 1's construction, proven by its
+// runs -- EXCEPT an operand that is an MLX Broadcast of one value (jax's
+// polynomial coefficients reach the fma as broadcast_in_dim of a scalar),
+// which is passed as its one-element source and read at index 0, where
+// round 1's reshape materialised it full size (round-2 review N2).  The
+// kernel reads x[i] or x[0] by the operand's length (one uniform compare).
+// Round 2 read every operand through int64 elem_to_loc (emulated 64-bit div /
+// mod per dimension per element: 3.6x slower than round 1, r3/perf.txt), and
+// a per-operand in-kernel layout test cost random.normal 3 % against round 1;
+// whether a view is contiguous is known only when MLX evaluates it, so the
+// copy-or-view decision is left to MLX's reshape.  One kernel per dtype.
+const char kFmaSource[] = R"(
+    uint i = thread_position_in_grid.x;
+    out[i] = metal::fma(x[x_shape[0] == 1 ? 0u : i],
+                        y[y_shape[0] == 1 ? 0u : i],
+                        z[z_shape[0] == 1 ? 0u : i]);
+)";
+
+struct FmaState {
+  std::mutex mu;
+  std::optional<mx::fast::CustomKernelFunction> fn;
+  std::map<int, bool> ok;   // FmodKey's dtype key -> proven (OOM not cached)
+};
+
+FmaState& FmaKernels() {
+  static FmaState* s = new FmaState();
+  return *s;
+}
+
+// The single value `v` holds, without reading it: a 1-element array; an
+// EVALUATED array whose data is one element (a stride-0 view -- the splat
+// constants the lowering decodes once, which reach the fma as evaluated
+// payloads: jax's polynomial coefficients); or an unevaluated MLX Broadcast
+// (by primitive NAME: no RTTI across the dylib) of one.
+std::optional<mx::array> one_value(const mx::array& v) {
+  if (v.size() == 1) return v;
+  if (v.is_available() && v.data_size() == 1) {
+    const mx::Shape zero(v.ndim(), 0), one(v.ndim(), 1);
+    return mx::slice(v, zero, one);   // a view of the one element
+  }
+  if (v.has_primitive() &&
+      std::strcmp(v.primitive().name(), "Broadcast") == 0 &&
+      v.inputs().size() == 1 && v.inputs()[0].size() == 1 &&
+      v.inputs()[0].dtype() == v.dtype())
+    return v.inputs()[0];
+  return std::nullopt;
+}
+
+// a, b, c broadcast to one shape; each passed flat {n} (a view, or MLX's copy
+// of a non-contiguous one) or, when it is one value, as {1} (read at 0).
+// Rank 0 is n = 1: every operand {1} -- MLX passes a 0-dim input BY VALUE,
+// no subscript, so none is ever passed at rank 0 (edfa5a13's failure).
+mx::array fma_launch(const mx::fast::CustomKernelFunction& fn,
+                     const mx::array& a0, const mx::array& b0,
+                     const mx::array& c0) {
+  std::vector<mx::array> abc = mx::broadcast_arrays({a0, b0, c0});
+  const mx::Shape shape = abc[0].shape();
+  const int64_t n = static_cast<int64_t>(abc[0].size());
+  const mx::Shape flat{static_cast<mx::ShapeElem>(n)};
+  std::vector<mx::array> ops;
+  for (int k = 0; k < 3; k++) {
+    std::optional<mx::array> one = n > 1 ? one_value(abc[static_cast<size_t>(k)])
+                                         : std::nullopt;
+    ops.push_back(one.has_value() ? mx::reshape(*one, {1})
+                                  : mx::reshape(abc[static_cast<size_t>(k)], flat));
+  }
+  const int tg = static_cast<int>(std::min<int64_t>(n, 256));
+  mx::array r = fn(ops, {flat}, {abc[0].dtype()}, {static_cast<int>(n), 1, 1},
+                   {tg, 1, 1}, {{"T", abc[0].dtype()}}, std::nullopt, false,
+                   {})[0];
+  return mx::reshape(r, shape);
+}
+
+// kFma's kernel arm.  The lowering proved the dtype and refused dynamic
+// shapes and >= 2^31-element operands (`LowerFma`), so an unproven call here
+// is a lowering bug, not a fallback.  A ZERO-size fma is not refused: it
+// computes nothing, and takes `a * b + c` (an empty array) without a launch.
+mx::array kernel_fma(const mx::array& a, const mx::array& b,
+                     const mx::array& c) {
+  if (a.size() == 0 || b.size() == 0 || c.size() == 0)
+    return mx::add(mx::multiply(a, b), c);
+  const int key = FmodKey(a.dtype());
+  FmaState& st = FmaKernels();
+  std::optional<mx::fast::CustomKernelFunction> fn;
+  {
+    std::lock_guard<std::mutex> lock(st.mu);
+    auto it = st.ok.find(key);
+    if (key < 0 || it == st.ok.end() || !it->second || !st.fn.has_value())
+      throw std::runtime_error("tape: fma kernel used unproven");
+    fn = st.fn;
+  }
+  return fma_launch(*fn, a, b, c);
+}
+
+}  // namespace
+
+FmaProof prove_fma_kernel(mx::Dtype dt) {
+  const int key = FmodKey(dt);
+  if (key != 0 && key != 1) return FmaProof::kFailed;   // f32 / f16 only
+  // Test hook: METALJAX_TEST_FMA_PROBE=fail (or =oom) makes the probe report
+  // that outcome without running, for the decline / RESOURCE_EXHAUSTED tests.
+  static const std::string hook = [] {
+    const char* v = std::getenv("METALJAX_TEST_FMA_PROBE");
+    return std::string(v == nullptr ? "" : v);
+  }();
+  if (hook == "fail") return FmaProof::kFailed;
+  if (hook == "oom") return FmaProof::kOom;
+  FmaState& st = FmaKernels();
+  std::lock_guard<std::mutex> lock(st.mu);
+  auto it = st.ok.find(key);
+  if (it != st.ok.end()) return it->second ? FmaProof::kProven
+                                           : FmaProof::kFailed;
+  bool ok = false;
+  std::vector<mx::array> held;   // the probe's arrays, across a retire (gdn.cc)
+  try {
+    if (!st.fn.has_value())
+      st.fn = mx::fast::metal_kernel("mjn_fma", {"x", "y", "z"}, {"out"},
+                                     kFmaSource);
+    // Cases each of which a double rounding (through f32 for f16, or an
+    // unfused a*b+c) gets wrong, exact-rational answers:
+    //  f32: 0. (1 + 2^-12)^2 - 1 = 2^-11 + 2^-24 (unfused: 2^-11);
+    //  f16: 0. jax's f16_upcast (9/8, 1823/2048, 2^-14 - 2^-24) = 1.0009765625
+    //          (through f32: 1.001953125);
+    //       1. jax's f16_midpoint (1.5, 1 + 2^-10, -2^-24) = 1.5009765625
+    //          (through f32: 1.501953125);
+    //       2. (1.5, 683/1024, 2^-24) = 1 + 2^-10 (through f32: 1; also keeps
+    //          c's half subnormal);
+    //  all: fma(inf, 0, 1) = NaN, fma(-0, 1, -0) = -0.
+    // Each list twice, at sizes below and above 8 elements: MLX binds an
+    // operand of fewer than 8 elements in `constant` space and a larger one
+    // in `device`, two kernels (and libraries) -- both are proven.
+    std::vector<float> av, bv, cv, want;
+    const float inf = std::numeric_limits<float>::infinity();
+    if (key == 0) {
+      const float a1 = 1.0f + std::ldexp(1.0f, -12);
+      av = {a1}; bv = {a1}; cv = {-1.0f};
+      want = {std::ldexp(1.0f, -11) + std::ldexp(1.0f, -24)};
+    } else {
+      av = {9.0f / 8.0f, 1.5f, 1.5f};
+      bv = {1823.0f / 2048.0f, 1.0f + std::ldexp(1.0f, -10), 683.0f / 1024.0f};
+      cv = {std::ldexp(1.0f, -14) - std::ldexp(1.0f, -24),
+            -std::ldexp(1.0f, -24), std::ldexp(1.0f, -24)};
+      want = {1.0009765625f, 1.5009765625f, 1.0f + std::ldexp(1.0f, -10)};
+    }
+    const size_t nw = want.size();
+    av.insert(av.end(), {inf, -0.0f});
+    bv.insert(bv.end(), {0.0f, 1.0f});
+    cv.insert(cv.end(), {1.0f, -0.0f});
+    const size_t per = av.size();
+    ok = true;
+    std::string got_text;
+    for (int reps : {1, 4}) {
+      std::vector<float> ar, br, cr;
+      for (int r = 0; r < reps; r++) {
+        ar.insert(ar.end(), av.begin(), av.end());
+        br.insert(br.end(), bv.begin(), bv.end());
+        cr.insert(cr.end(), cv.begin(), cv.end());
+      }
+      const int n = static_cast<int>(ar.size());
+      mx::array a = mx::astype(mx::array(ar.data(), {n}, mx::float32), dt);
+      mx::array b = mx::astype(mx::array(br.data(), {n}, mx::float32), dt);
+      mx::array c = mx::astype(mx::array(cr.data(), {n}, mx::float32), dt);
+      mx::array r = mx::astype(fma_launch(*st.fn, a, b, c), mx::float32);
+      held.insert(held.end(), {a, b, c, r});
+      mx::eval(r);
+      const float* v = r.data<float>();
+      for (int q = 0; q < reps; q++, v += per) {
+        for (size_t j = 0; j < nw; j++) {
+          ok = ok && v[j] == want[j];
+          if (q == 0 && reps == 1)
+            got_text += absl_like_hex(v[j]) + " ";
+        }
+        ok = ok && std::isnan(v[nw]) && v[nw + 1] == 0.0f &&
+             std::signbit(v[nw + 1]);
+      }
+    }
+    // ...and the strided read: case 0 over 9 lanes with each operand in turn
+    // a stride-0 broadcast of its one value (the coefficient shape).
+    for (int k = 0; k < 3 && ok; k++) {
+      const float vals[3] = {av[0], bv[0], cv[0]};
+      std::vector<mx::array> ops;
+      for (int q = 0; q < 3; q++) {
+        mx::array one = mx::astype(mx::array(vals[q]), dt);
+        const std::vector<float> lanes(9, vals[q]);   // contiguous, not `full`
+        ops.push_back(q == k ? mx::broadcast_to(one, {9})
+                             : mx::astype(mx::array(lanes.data(), {9},
+                                                    mx::float32), dt));
+      }
+      // k = 1: the broadcast EVALUATED first (a leaf with one element of
+      // data, as the lowering's splat constants are), the other operands as
+      // unevaluated Broadcasts would be
+      if (k == 1) mx::eval(ops[1]);
+      mx::array r =
+          mx::astype(fma_launch(*st.fn, ops[0], ops[1], ops[2]), mx::float32);
+      held.insert(held.end(), {ops[0], ops[1], ops[2], r});
+      mx::eval(r);
+      const float* v = r.data<float>();
+      for (int q = 0; q < 9; q++) ok = ok && v[q] == want[0];
+    }
+    // ...and non-contiguous views (round-3 C3), which reach the kernel as
+    // MLX's contiguous copies made by fma_launch's flattening reshape: views
+    // whose logical lane i holds case (i mod per), so a wrong element order
+    // reads another case's operand.  Transposed r x r (r = 3: `device`,
+    // r = 2: `constant` binding), and a 1-D mix -- a reversed
+    // (negative-stride), an offset and a stepped view.
+    auto lane_val = [&](int q, int i) {
+      const std::vector<float>& src = q == 0 ? av : q == 1 ? bv : cv;
+      return src[static_cast<size_t>(i) % per];
+    };
+    auto lane_ok = [&](const float* v, int i) {
+      const size_t j = static_cast<size_t>(i) % per;
+      if (j < nw) return v[i] == want[j];
+      if (j == nw) return static_cast<bool>(std::isnan(v[i]));
+      return v[i] == 0.0f && std::signbit(v[i]);
+    };
+    auto check = [&](const mx::array& r0, int n) {
+      mx::array r = mx::astype(r0, mx::float32);
+      held.push_back(r);
+      mx::eval(r);
+      const float* v = r.data<float>();
+      for (int i = 0; i < n; i++) ok = ok && lane_ok(v, i);
+    };
+    for (int r : {3, 2}) {
+      if (!ok) break;
+      std::vector<mx::array> ops;
+      for (int q = 0; q < 3; q++) {
+        std::vector<float> base(static_cast<size_t>(r * r));
+        for (int row = 0; row < r; row++)
+          for (int col = 0; col < r; col++)
+            base[static_cast<size_t>(col * r + row)] = lane_val(q, row * r + col);
+        mx::array m = mx::astype(mx::array(base.data(), {r, r}, mx::float32), dt);
+        ops.push_back(mx::transpose(m));   // logical [row][col] = base[col][row]
+      }
+      held.insert(held.end(), ops.begin(), ops.end());
+      check(mx::reshape(fma_launch(*st.fn, ops[0], ops[1], ops[2]), {r * r}),
+            r * r);
+    }
+    if (ok) {
+      const int n = 9;
+      std::vector<float> rev(n), off(n + 1, 7.0f), step(2 * n, 7.0f);
+      for (int i = 0; i < n; i++) {
+        rev[static_cast<size_t>(n - 1 - i)] = lane_val(0, i);
+        off[static_cast<size_t>(i + 1)] = lane_val(1, i);
+        step[static_cast<size_t>(2 * i)] = lane_val(2, i);
+      }
+      auto base = [&](std::vector<float>& h) {
+        mx::array a = mx::astype(
+            mx::array(h.data(), {static_cast<int>(h.size())}, mx::float32), dt);
+        held.push_back(a);
+        return a;
+      };
+      mx::array a = mx::slice(base(rev), {n - 1}, {-n - 1}, {-1});   // reversed
+      mx::array b = mx::slice(base(off), {1}, {n + 1});                 // offset 1
+      mx::array c = mx::slice(base(step), {0}, {2 * n}, {2});           // stepped
+      held.insert(held.end(), {a, b, c});
+      check(fma_launch(*st.fn, a, b, c), n);
+    }
+    // ...and rank 0 (fma_launch's one-element view).
+    if (ok) {
+      mx::array a0 = mx::astype(mx::array(av[0]), dt);
+      mx::array b0 = mx::astype(mx::array(bv[0]), dt);
+      mx::array c0 = mx::astype(mx::array(cv[0]), dt);
+      mx::array r = mx::astype(fma_launch(*st.fn, a0, b0, c0), mx::float32);
+      held.insert(held.end(), {a0, b0, c0, r});
+      mx::eval(r);
+      ok = r.ndim() == 0 && r.data<float>()[0] == want[0];
+    }
+    static const char* const kNames[] = {"f32", "f16"};
+    debug_print((ok ? std::string("fma kernel proven for ")
+                    : std::string("fma kernel did not round once for ")) +
+                kNames[key] + " (cases: " + got_text + ")");
+  } catch (const std::exception& e) {
+    retire_after_throw("the fma kernel probe");   // gdn.cc
+    // The machine, not the kernel: not cached, and the lowering answers
+    // RESOURCE_EXHAUSTED rather than a decline (the next compile retries).
+    if (is_oom(e)) return FmaProof::kOom;
+    debug_print(std::string("fma kernel did not build (") + e.what() + ")");
+    ok = false;
+  }
+  st.ok[key] = ok;
+  return ok ? FmaProof::kProven : FmaProof::kFailed;
+}
+
+// kFmaMlx's first-use proof (METALJAX_MLX_HAS_FMA builds; program.h).  MLX's
+// fusing `mx::fma` is not taken on trust any more than the plugin's kernel:
+// once per process, for f32, synchronously and outside any trace (the
+// lowering calls it, like prove_fma_kernel), it is run on triples that a
+// double rounding answers differently, through these kernels --
+//   * standalone `mx::fma`: MLX's ternary kernels (backend/metal/ternary.cpp
+//     picks a variant by the operands' layout and size): the contiguous
+//     variant (6 and 24 lanes), a strided one (a rank-0 operand broadcast
+//     to 3 and 9 lanes) and rank 0;
+//   * INSIDE an mx::compile graph, Fma between negations (`Compiled`, the
+//     fused kernel MLX generates; what a compiled tape runs, and the reason
+//     kFmaMlx exists) at the same sizes, broadcast and rank 0; the graph
+//     must really have fused -- its output one Compiled primitive whose tape
+//     holds the Fma -- unless MLX's compiler is switched off or degraded for
+//     diagnosis (MLX_DISABLE_COMPILE, METALJAX_MLX_COMPILE_MODE), when only
+//     the values are checked.
+// It does not visit every variant MLX can pick (transposed operands, sizes
+// past a work-per-thread threshold); what it proves is the arithmetic they
+// share: every variant evaluates the same `Fma` functor
+// (kernels/ternary_ops.h: `metal::fma` in the operand type), and every
+// library is built in MathMode Safe (the metallib with -fno-fast-math, the
+// JIT-built ternary and Compiled libraries with MLX's default options).  The
+// 6 / 24-lane pair is kept from prove_fma_kernel's layout, whose two sizes
+// matter there (mx::fast::metal_kernel binds an input of fewer than 8
+// elements in `constant` space); MLX's ternary and Compiled kernels declare
+// every input `device const`.  Exact-rational answers (f32, no subnormals:
+// Metal flushes):
+//   0. (1 + 2^-12)^2 - 1         = 2^-11 + 2^-24   (unfused: 2^-11)
+//   1. (1 + 2^-12)^2 - (1 + 2^-11) = 2^-24         (unfused: 0)
+//   2. (1 + 2^-23)(1 - 2^-23) - 1 = -2^-46          (unfused: 0)
+//   3. 2^64 * 2^64 - 2^127        = 2^127           (unfused: inf)
+//   4. inf * 0 + 1 = NaN;  5. -0 * 1 + -0 = -0.
+// Outcomes, as prove_fma_kernel's:
+//   kProven -> LowerFma takes kFmaMlx;
+//   kFailed (cached) -> LowerFma falls back to the plugin's kernel and ITS
+//     proof, so a wrong or missing MLX fma costs speed, never a value;
+//   kOom (NOT cached) -> RESOURCE_EXHAUSTED from the lowering; the next
+//     compile retries.
+// METALJAX_TEST_FMA_PROBE=fail / =oom reports that outcome without running,
+// like the kernel's proof (with =fail both fail: the lowering declines,
+// naming METALJAX_FMA=unfused; with =oom this proof answers first, so an f32
+// fma never reaches the kernel's -- the f16 leg does); =mlx-fail fails THIS
+// proof only, so an f32 fma takes the kernel with its own proof (the
+// fallback's test).  LowerFma does not call it under METALJAX_FMA=kernel.
+FmaProof prove_mlx_fma(mx::Dtype dt) {
+#if defined(METALJAX_MLX_HAS_FMA) && METALJAX_MLX_HAS_FMA
+  if (dt != mx::float32) return FmaProof::kFailed;   // f16: the kernel's
+  static const std::string hook = [] {
+    const char* v = std::getenv("METALJAX_TEST_FMA_PROBE");
+    return std::string(v == nullptr ? "" : v);
+  }();
+  if (hook == "fail" || hook == "mlx-fail") return FmaProof::kFailed;
+  if (hook == "oom") return FmaProof::kOom;
+  static std::mutex mu;
+  static std::optional<bool> verdict;
+  std::lock_guard<std::mutex> lock(mu);
+  if (verdict.has_value())
+    return *verdict ? FmaProof::kProven : FmaProof::kFailed;
+  const bool fusion_expected = std::getenv("MLX_DISABLE_COMPILE") == nullptr &&
+                               std::getenv("METALJAX_MLX_COMPILE_MODE") == nullptr;
+  bool ok = true;
+  std::string why;
+  std::vector<mx::array> held;   // the probe's arrays, across a retire
+  try {
+    const float inf = std::numeric_limits<float>::infinity();
+    const float a1 = 1.0f + std::ldexp(1.0f, -12);
+    const float e23 = std::ldexp(1.0f, -23);
+    const std::vector<float> av = {a1, a1, 1.0f + e23, std::ldexp(1.0f, 64),
+                                   inf, -0.0f};
+    const std::vector<float> bv = {a1, a1, 1.0f - e23, std::ldexp(1.0f, 64),
+                                   0.0f, 1.0f};
+    const std::vector<float> cv = {-1.0f, -(1.0f + std::ldexp(1.0f, -11)),
+                                   -1.0f, -std::ldexp(1.0f, 127), 1.0f, -0.0f};
+    const std::vector<float> want = {
+        std::ldexp(1.0f, -11) + std::ldexp(1.0f, -24), std::ldexp(1.0f, -24),
+        -std::ldexp(1.0f, -46), std::ldexp(1.0f, 127),
+        std::numeric_limits<float>::quiet_NaN(), -0.0f};
+    const size_t per = av.size();
+    // lane i holds case i mod per (NaN: any NaN; -0: the sign too)
+    auto lane_ok = [&](float got, size_t i) {
+      const float w = want[i % per];
+      if (std::isnan(w)) return static_cast<bool>(std::isnan(got));
+      return got == w && std::signbit(got) == std::signbit(w);
+    };
+    auto check = [&](const mx::array& r0, const char* what) {
+      mx::array r = mx::astype(r0, mx::float32);
+      held.push_back(r);
+      mx::eval(r);
+      const float* v = r.data<float>();
+      for (size_t i = 0; i < r.size() && ok; i++)
+        if (!lane_ok(v[i], i)) {
+          ok = false;
+          why = std::string(what) + " lane " + std::to_string(i) + " = " +
+                absl_like_hex(v[i]);
+        }
+    };
+    // the fused spelling: Fma between negations (exact: (-a)(-b) = ab, and
+    // -(-t) = t, -0 and NaN included), so it fuses with its neighbours
+    auto fused = mx::compile(+[](const std::vector<mx::array>& x) {
+      mx::array t = mx::fma(mx::negative(x[0]), mx::negative(x[1]), x[2]);
+      return std::vector<mx::array>{mx::negative(mx::negative(t))};
+    });
+    // ...and with a rank-0 second operand broadcast inside the graph
+    auto fused_bcast = mx::compile(+[](const std::vector<mx::array>& x) {
+      mx::array t = mx::fma(mx::negative(x[0]),
+                            mx::negative(mx::broadcast_to(x[1], x[0].shape())),
+                            x[2]);
+      return std::vector<mx::array>{mx::negative(mx::negative(t))};
+    });
+    auto is_fused = [&](const mx::array& r, const char* what) {
+      if (!fusion_expected || !ok) return;
+      const bool f = r.has_primitive() &&
+                     std::strncmp(r.primitive().name(), "Compiled", 8) == 0 &&
+                     std::strstr(r.primitive().name(), "Fma") != nullptr;
+      if (!f) {
+        ok = false;
+        why = std::string(what) + " did not fuse (" +
+              (r.has_primitive() ? r.primitive().name() : "no primitive") + ")";
+      }
+    };
+    for (int reps : {1, 4}) {
+      std::vector<float> ar, br, cr;
+      for (int r = 0; r < reps; r++) {
+        ar.insert(ar.end(), av.begin(), av.end());
+        br.insert(br.end(), bv.begin(), bv.end());
+        cr.insert(cr.end(), cv.begin(), cv.end());
+      }
+      const int n = static_cast<int>(ar.size());
+      mx::array a(ar.data(), {n}, mx::float32);
+      mx::array b(br.data(), {n}, mx::float32);
+      mx::array c(cr.data(), {n}, mx::float32);
+      held.insert(held.end(), {a, b, c});
+      if (ok) check(mx::fma(a, b, c), "standalone");
+      if (ok) {
+        mx::array r = fused({a, b, c})[0];
+        is_fused(r, "compiled");
+        if (ok) check(r, "compiled");
+      }
+    }
+    // broadcast rank-0 coefficient: case 0 over 3 and 9 lanes (constant and
+    // device bindings), standalone (MLX's broadcasting) and fused
+    for (int n : {3, 9}) {
+      if (!ok) break;
+      const std::vector<float> xa(static_cast<size_t>(n), av[0]);
+      const std::vector<float> xc(static_cast<size_t>(n), cv[0]);
+      mx::array a(xa.data(), {n}, mx::float32);
+      mx::array c(xc.data(), {n}, mx::float32);
+      mx::array s(bv[0]);
+      held.insert(held.end(), {a, c, s});
+      auto case0 = [&](const mx::array& r0, const char* what) {
+        mx::array r = mx::astype(r0, mx::float32);
+        held.push_back(r);
+        mx::eval(r);
+        const float* v = r.data<float>();
+        for (int i = 0; i < n && ok; i++)
+          if (v[i] != want[0]) {
+            ok = false;
+            why = std::string(what) + " lane " + std::to_string(i) + " = " +
+                  absl_like_hex(v[i]);
+          }
+      };
+      case0(mx::fma(a, s, c), "standalone broadcast");
+      if (ok) {
+        mx::array r = fused_bcast({a, s, c})[0];
+        is_fused(r, "compiled broadcast");
+        if (ok) case0(r, "compiled broadcast");
+      }
+    }
+    // rank 0, standalone and fused
+    if (ok) {
+      mx::array a0(av[0]), b0(bv[0]), c0(cv[0]);
+      held.insert(held.end(), {a0, b0, c0});
+      for (int k = 0; k < 2 && ok; k++) {
+        mx::array r = k == 0 ? mx::fma(a0, b0, c0) : fused({a0, b0, c0})[0];
+        if (k == 1) is_fused(r, "compiled rank 0");
+        if (!ok) break;
+        held.push_back(r);
+        mx::eval(r);
+        if (r.ndim() != 0 || r.data<float>()[0] != want[0]) {
+          ok = false;
+          why = std::string(k == 0 ? "standalone" : "compiled") + " rank 0 = " +
+                absl_like_hex(r.data<float>()[0]);
+        }
+      }
+    }
+    debug_print(ok ? std::string("mx::fma proven for f32 (standalone and "
+                                 "fused") +
+                         (fusion_expected ? "" : "; fusion not required: MLX's "
+                                                 "compiler switched off") +
+                         ")"
+                   : "mx::fma did not round once for f32 (" + why +
+                         "): the plugin's fma kernel instead");
+  } catch (const std::exception& e) {
+    retire_after_throw("the mx::fma probe");   // gdn.cc
+    // The machine, not the primitive: not cached; RESOURCE_EXHAUSTED.
+    if (is_oom(e)) return FmaProof::kOom;
+    debug_print(std::string("mx::fma probe failed (") + e.what() +
+                "): the plugin's fma kernel instead");
+    ok = false;
+  }
+  verdict = ok;
+  return ok ? FmaProof::kProven : FmaProof::kFailed;
+#else
+  (void)dt;
+  return FmaProof::kFailed;   // no MLX fma in this build
+#endif
+}
+
 bool Program::step_elementwise(const Entry& e,
                                std::vector<std::optional<mx::array>>& env,
                                bool in_trace) const {
@@ -736,29 +1378,52 @@ bool Program::step_elementwise(const Entry& e,
         env[e.outs[0]] = mx::exp(x);
         break;
       }
-      // _exp: e^a * (cos b, sin b), with sin's zero kept exact so that
-      // inf * 0 does not become NaN.  Where e^a overflows (a > ~88.72) the
-      // product is formed as (e^(a/2) * cos b) * e^(a/2), as StableHLO's
-      // complex-math expander (run by jax when it serializes the module)
-      // forms a top-level complex exp: the result is finite whenever |cos b|
-      // or |sin b| is small enough.  This arm is reached by the complex exps
-      // CHLO's legalization emits after that expansion ran (sinh / cosh:
-      // e^(z + log 1/2) +- e^(-z + log 1/2); XLA:CPU expands those again,
-      // the plugin's parse does not), which otherwise
-      // overflowed to inf in the strip |Re z| in (88.7, 89.4) and wherever
-      // cos / sin of Im z is small.
-      mx::array a = mx::real(x), b = mx::imag(x);
-      mx::array ex = mx::exp(a);
-      mx::array half = mx::exp(mx::multiply(a, weak(0.5, a)));
-      mx::array big = mx::isinf(ex);
-      mx::array cb = mx::cos(b), sb = mx::sin(b);
-      env[e.outs[0]] = make_complex(
-          mx::where(big, mx::multiply(mx::multiply(half, cb), half),
-                    mx::multiply(ex, cb)),
-          mx::where(mx::equal(b, weak(0.0, b)), b,
-                    mx::where(big,
-                              mx::multiply(mx::multiply(half, sb), half),
-                              mx::multiply(ex, sb))));
+      env[e.outs[0]] = complex_exp(x);   // _exp (complex_exp says how)
+      break;
+    }
+    case kExp2: {
+      // XLA's complex exp2 is exp(z * ln 2) (map_mhlo_to_scalar_op.h
+      // `mhlo::Exp2Op`: both parts scaled by ln 2, then complex exp).
+      const mx::array& x = in(0);
+      if (!is_complex(x.dtype())) {
+        env[e.outs[0]] = real_exp2(x);
+        break;
+      }
+      const mx::array ln2 = mx::array(0x1.62e430p-1f, mx::float32);
+      env[e.outs[0]] = complex_exp(make_complex(
+          mx::multiply(mx::real(x), ln2), mx::multiply(mx::imag(x), ln2)));
+      break;
+    }
+    case kLog2: {
+      // XLA's complex log2 is log(z) with both parts times log2(e)
+      // (map_mhlo_to_scalar_op.h `mhlo::Log2Op`).
+      const mx::array& x = in(0);
+      if (!is_complex(x.dtype())) {
+        env[e.outs[0]] = real_log2(x);
+        break;
+      }
+      const mx::array lz = mx::log(x);
+      const mx::array log2e = mx::array(0x1.715476p+0f, mx::float32);
+      env[e.outs[0]] = make_complex(mx::multiply(mx::real(lz), log2e),
+                                    mx::multiply(mx::imag(lz), log2e));
+      break;
+    }
+    case kCosh:
+    case kSinh:
+    case kAcos:
+    case kAsin: {
+      // XLA:CPU's direct ops (since 97b8433b): libm in f32, halves rounded
+      // once; MLX's are metal::precise::cosh / sinh / acos / asin.
+      const mx::array& x0 = in(0);
+      const mx::array x = x0.dtype() == mx::float32
+                              ? x0
+                              : mx::astype(x0, mx::float32);
+      mx::array r = e.op == kCosh   ? mx::cosh(x)
+                    : e.op == kSinh ? mx::sinh(x)
+                    : e.op == kAcos ? mx::arccos(x)
+                                    : mx::arcsin(x);
+      env[e.outs[0]] = x0.dtype() == mx::float32 ? r
+                                                  : mx::astype(r, x0.dtype());
       break;
     }
     case kFloor: env[e.outs[0]] = mx::floor(in(0)); break;
@@ -1014,6 +1679,28 @@ bool Program::step_elementwise(const Entry& e,
     case kClamp:
       // _clamp: minimum(maximum(x, lo), hi) -- operand order (lo, x, hi).
       env[e.outs[0]] = mx::minimum(mx::maximum(in(1), in(0)), in(2));
+      break;
+    case kFma:
+      // stablehlo.fma: attrs[0] is the FmaMode `LowerFma` chose (program.h).
+      switch (at.empty() ? int64_t{-1} : at[0]) {
+        case kFmaMlx:
+#if defined(METALJAX_MLX_HAS_FMA) && METALJAX_MLX_HAS_FMA
+          env[e.outs[0]] = mx::fma(in(0), in(1), in(2));
+          break;
+#else
+          throw std::runtime_error(
+              "tape: fma mode 0 needs an MLX built with fma "
+              "(METALJAX_MLX_HAS_FMA)");
+#endif
+        case kFmaKernel:
+          env[e.outs[0]] = kernel_fma(in(0), in(1), in(2));
+          break;
+        case kFmaUnfused:
+          env[e.outs[0]] = mx::add(mx::multiply(in(0), in(1)), in(2));
+          break;
+        default:
+          throw std::invalid_argument("tape: bad fma mode");
+      }
       break;
 
     case kConvert: {

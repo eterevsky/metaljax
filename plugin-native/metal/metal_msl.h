@@ -446,6 +446,9 @@ const std::map<std::string, std::string>& MslCompareOps();
 // the decline message), and that spelling (metal_msl.cc, which says why each
 // dtype spells what it does).
 std::string MslAdmits(const std::string& op, const std::string& dtype);
+// METALJAX_FMA=unfused (metal_msl.cc): stablehlo.fma as a * b + c.
+bool FmaPolicyUnfused();
+bool FmaPolicyKernel();   // METALJAX_FMA=kernel (metal_msl.cc)
 std::string MslSpelling(const std::string& op, const std::string& dtype);
 const std::string& MslTypeName(const std::string& dtype);
 const std::string& MslTDecl();

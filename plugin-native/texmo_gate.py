@@ -138,8 +138,16 @@ def dump_one(out_dir, spec, batch, length, nsteps, precision="fp32"):
     batches = jnp.asarray(data).reshape(nsteps, batch, length)
     args = (manager.weights, manager._opt_state, batches)
 
-    text = manager._train_chunk.lower(*args).as_text()
-    flat_in = jax.tree_util.tree_leaves(args)
+    lowered = manager._train_chunk.lower(*args)
+    text = lowered.as_text()
+    # jax 0.12.1 (use_simplified_jaxpr_constants, on by default) hoists every
+    # closed-over constant above jax_embedded_constants_max_bytes (1 KiB) out
+    # of the module: they are the module's FIRST arguments, which jax itself
+    # passes at call time (Lowering.const_args).  The module dumped here runs
+    # without jax, so they are passed explicitly; empty on jax 0.12.0.1.
+    const_args = list(getattr(getattr(lowered, "_lowering", None),
+                              "const_args", None) or [])
+    flat_in = const_args + jax.tree_util.tree_leaves(args)
     ref = manager._train_chunk(*args)
 
     # Model sensitivity, exactly texmo_check's: +1 ULP on every weight

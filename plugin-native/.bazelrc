@@ -7,11 +7,12 @@
 
 # --- from xla/.bazelrc -------------------------------------------------------
 # We build XLA in WORKSPACE mode.  Bazel 8 defaults the other way, and XLA at
-# this pin (d8679698, jax 0.12's; since 91888df6) does too: its .bazelrc gates
+# this pin (97b8433b, jax 0.12.1's; since 91888df6) does too: its .bazelrc gates
 # WORKSPACE mode behind `--config=workspace`, which sets exactly these two
 # flags.  We do not import xla/.bazelrc, so set them here unconditionally (no
 # --config needed).  Bazel 9 ignores WORKSPACE altogether, so .bazelversion
-# stays at 8.7.0 (XLA's own) until a bzlmod migration.
+# stays on Bazel 8 until a bzlmod migration (8.7.0; XLA's own moved to 8.8.2
+# at 97b8433b -- see the WORKSPACE header).
 common --noenable_bzlmod --enable_workspace
 
 # Turn off empty glob check (flipped in Bazel 8).
@@ -27,27 +28,35 @@ common --repo_env USE_HERMETIC_CC_TOOLCHAIN=1
 common:clang_local --noincompatible_enable_cc_toolchain_resolution
 common:clang_local --@rules_ml_toolchain//common:enable_hermetic_cc=False
 common:clang_local --repo_env USE_HERMETIC_CC_TOOLCHAIN=0
+# New in xla/.bazelrc at 97b8433b.  The flag's default is already false (LLVM
+# overlay llvm/BUILD.bazel `use_libunwind_for_eh_frame_registration`); mirrored
+# so the clang_local config stays XLA's.
+common:clang_local --@llvm-project//llvm:use_libunwind_for_eh_frame_registration=false
 
 # --- XLA's shared TF configuration ------------------------------------------
-import /Users/oleg/metaljax/xla-d8679698/tensorflow.bazelrc
+import /Users/oleg/metaljax/xla-97b8433b/tensorflow.bazelrc
 
-# (New in it at d8679698: `--features=-external_include_paths`, i.e. external
-# headers on -I rather than -isystem.  Harmless here: the plugin builds clean
-# with it.)
+# What changed in it at 97b8433b that reaches this build:
+#  * `common:macos --cxxopt=-std=c++20` (was c++17): the plugin, the runtime
+#    and every XLA/LLVM/absl source compile as C++20 now.
+#  * `--features=-external_include_paths` (and the host twin) is gone -- a
+#    no-op here: the local Apple toolchain's external_include_paths feature
+#    is not enabled by default (local_config_apple_cc cc_toolchain_config.bzl),
+#    so include flags are what they were.
+#  * only the DUPLICATE `precompile=force_disabled` line went;
+#    tensorflow.bazelrc:74 still sets it (Python targets only).
+#  * the downloader config is ONE `common` line now, plus
+#    `common --experimental_repository_downloader_retries=5`.
 #
-# tensorflow.bazelrc (since 131bf41, still at d8679698) sets
-# `--experimental_downloader_config=bazel_downloader.cfg` for build / test /
-# fetch / sync / query -- a RELATIVE path, which bazel resolves against the
-# workspace root, i.e. against plugin-native/, where no such file exists.
-# Re-point it at XLA's own copy (absolute, like the import above) rather than
-# copying the file in: the mirror list then moves with the pin instead of
-# going stale here.  Per-command lines, because a `common` line would be
-# overridden by tensorflow.bazelrc's per-command ones.
-build --experimental_downloader_config=/Users/oleg/metaljax/xla-d8679698/bazel_downloader.cfg
-test --experimental_downloader_config=/Users/oleg/metaljax/xla-d8679698/bazel_downloader.cfg
-fetch --experimental_downloader_config=/Users/oleg/metaljax/xla-d8679698/bazel_downloader.cfg
-sync --experimental_downloader_config=/Users/oleg/metaljax/xla-d8679698/bazel_downloader.cfg
-query --experimental_downloader_config=/Users/oleg/metaljax/xla-d8679698/bazel_downloader.cfg
+# tensorflow.bazelrc sets `--experimental_downloader_config=bazel_downloader.cfg`
+# -- a RELATIVE path, which bazel resolves against the workspace root, i.e.
+# against plugin-native/, where no such file exists.  Re-point it at XLA's own
+# copy (absolute, like the import above) rather than copying the file in: the
+# mirror list then moves with the pin instead of going stale here.  Since
+# 97b8433b XLA spells it `common`, so one `common` line after the import
+# overrides it for every command (before, XLA's per-command lines would have
+# beaten a `common` line here, hence the five per-command lines we had).
+common --experimental_downloader_config=/Users/oleg/metaljax/xla-97b8433b/bazel_downloader.cfg
 
 # --- macOS toolchain (from jax/.bazelrc) ------------------------------------
 # tensorflow.bazelrc sets --apple_crosstool_top etc. for :macos, but selecting

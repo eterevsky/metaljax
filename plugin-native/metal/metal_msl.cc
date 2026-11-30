@@ -77,6 +77,14 @@ void MslDecline(std::string what) {
 //   f32's: an f16/bf16 expm1 runs this f32 split and rounds, where the
 //   interpreted path runs MLX's mx::expm1 on the half type unsplit -- an
 //   ULP apart at most, inside the tests' budget.
+// * `mj_exp2` is stablehlo.exp2 on f32 exactly as the interpreted handler
+//   composes it from MLX ops (ops_elementwise.cc `exp2_f32`: rint split,
+//   Dekker's product against a two-piece ln 2, precise::exp, the power of two
+//   from its exponent bits), statement for statement: one statement per
+//   operation, so the shader compiler has no a * b + c expression it may
+//   contract (contraction is per expression; NOT measured -- see the port
+//   notes).  With METALJAX_MLX_HAS_EXP2 both paths are metal::precise::exp2
+//   instead and this helper is unused.
 // * `mj_log1p` is MLX's own `log1p` (kernels/utils.h, the Goldberg
 //   rearrangement the interpreted handler's mx::log1p runs) with the log
 //   spelled `precise::` as MLX's -fno-fast-math metallib compiles it.
@@ -135,6 +143,38 @@ static inline float mj_expm1(float x) {
     float u = metal::precise::exp(x);
     if (u == 1.0f) return x;
     return (u - 1.0f) * (x / metal::precise::log(u));
+}
+static inline float mj_exp2(float x) {
+    if (x != x) return x;
+    if (x == INFINITY) return INFINITY;
+    if (x == -INFINITY) return 0.0f;
+    float n = metal::rint(x);
+    float f = x - n;
+    float t = f * 4097.0f;
+    float tt = t - f;
+    float fh = t - tt;
+    float fl = f - fh;
+    float p = f * 0x1.62e430p-1f;
+    float q0 = fh * 0x1.62ep-1f;
+    float err = q0 - p;
+    float q1 = fh * 0x1.0cp-15f;
+    err = err + q1;
+    float q2 = fl * 0x1.62ep-1f;
+    err = err + q2;
+    float q3 = fl * 0x1.0cp-15f;
+    err = err + q3;
+    float q4 = f * -0x1.05c610p-29f;
+    float d = err + q4;
+    float e = metal::precise::exp(p);
+    float ed = e * d;
+    float two_f = e + ed;
+    int ni = (int)metal::clamp(n, -251.0f, 254.0f);
+    int n1 = metal::clamp(ni, -125, 127);
+    int n2 = ni - n1;
+    float s1 = as_type<float>((uint)(n1 + 127) << 23);
+    float s2 = as_type<float>((uint)(n2 + 127) << 23);
+    float r1 = two_f * s1;
+    return r1 * s2;
 }
 static inline float mj_fmod(float a, float b) {
     float r = metal::precise::fmod(metal::abs(a), metal::abs(b));
@@ -1690,6 +1730,22 @@ std::vector<Sym*> MslAnalyzer::EvalOp(mlir::Operation* o, Env& env) {
   if (name == "stablehlo.clamp")
     return {MakeElem(arena_, "clamp", ins, ins[1]->dtype, ins[1]->shape)};
 
+  // stablehlo.fma (StableHLO 1.24): `metal::fma` in the kernel, one rounding,
+  // the interpreted handler's answer in its exact modes (kFmaMlx /
+  // kFmaKernel).  Under METALJAX_FMA=unfused the interpreted path rounds
+  // twice, and a kernel cannot promise to: `(a * b) + c` in one statement is
+  // the shader compiler's to contract -- so the loop declines to that path.
+  if (name == "stablehlo.fma") {
+    // f32 and f16 only: the interpreted path's types (`LowerFma` declines
+    // bf16, which no backend rounds once).
+    if (ins[0]->dtype != "f32" && ins[0]->dtype != "f16")
+      MslDecline(absl::StrCat("fma on ", ins[0]->dtype));
+    if (FmaPolicyUnfused()) MslDecline("fma under METALJAX_FMA=unfused");
+    return {MakeElem(arena_, name, ins, ins[0]->dtype,
+                     Bshape(Bshape(ins[0]->shape, ins[1]->shape),
+                            ins[2]->shape))};
+  }
+
   // Which (op, dtype) pairs have a kernel spelling at all (`MslAdmits`): a
   // pair without one declines HERE, and the loop runs on the compiled-graph
   // path -- whose handlers are the reference -- instead of emitting a kernel
@@ -2580,7 +2636,7 @@ Sym* MslAnalyzer::Broadcasted(Sym* x, const MslShape& out_shape,
 // whose `ival` wrapped negative) saturates, so the clamp below sends it to
 // the last start, as XLA's unsigned clamp does (a u32 0xFFFFFFFF start
 // writes the last row on XLA:CPU).  A static dynamic_slice start is read
-// otherwise: `DsStaticIndex`.
+// the same way (`DsStaticIndex`).
 std::optional<int64_t> MslAnalyzer::StaticIndex(const Sym* sym) {
   if (sym->kind == SymKind::kConst)
     return sym->uns && sym->ival < 0 ? std::numeric_limits<int64_t>::max()
@@ -2598,30 +2654,19 @@ int64_t ClampStart(int64_t v, int64_t dim, int64_t size) {
 }
 }  // namespace
 
-// A static dynamic_slice start as XLA:CPU reads it: an UNSIGNED constant
-// is the signed value of its own width, so a u32 0xFFFFFFFF or 2**31 + 5
-// start reads row 0, and so do u8 255, u8 200 and u16 40000 -- measured on
-// XLA:CPU, which METALJAX_MSL=0 matches -- where dynamic_update_slice and a
-// runtime start take the unsigned value (the last row).  Through
-// `StaticIndex` such a start read the LAST row (review round 6: all 8
-// elements of a (1, 8) block wrong, scalar and coop modes).
+// A static dynamic_slice start, read as StableHLO says and as the compiled
+// path reads it (`AppendStartPlan`, metal_lowering.cc): an UNSIGNED
+// constant is its unsigned value (saturating past INT64_MAX), which the
+// clamp below sends to the last start -- u32 0xFFFFFFFF or 2**31 + 5, u16
+// 40000 and u8 200 read the LAST row, here and under METALJAX_MSL=0 alike.
+// XLA:CPU reads a constant start as the signed value of its width (row 0)
+// but the same start at run time as unsigned: it disagrees with itself, and
+// the 0.12.1 port follows StableHLO on every path (round-2 review N3: until
+// then this read the signed value and the compiled path the unsigned one,
+// so one program answered by which path took the loop).  Review round 6 of
+// 0.12.0 had made this the signed reading; tests/msl_cases.py `uclamp`
+// holds both paths to XLA:CPU on the clamped int32 start.
 std::optional<int64_t> MslAnalyzer::DsStaticIndex(const Sym* sym) {
-  if (sym->kind == SymKind::kConst) {
-    const int bits = sym->dtype == "ui8"    ? 8
-                     : sym->dtype == "ui16" ? 16
-                     : sym->dtype == "ui32" ? 32
-                     : sym->dtype == "ui64" ? 64
-                                            : 0;
-    // u64: `ival` holds the zero-extended bits, already the signed reading.
-    if (bits == 64) return sym->ival;
-    if (bits > 0) {
-      const uint64_t u =
-          static_cast<uint64_t>(sym->ival) & ((uint64_t{1} << bits) - 1);
-      int64_t v = static_cast<int64_t>(u);
-      if (u >> (bits - 1)) v -= int64_t{1} << bits;
-      return v;
-    }
-  }
   return StaticIndex(sym);
 }
 
@@ -2980,6 +3025,30 @@ class Canonicalizer {
 
 }  // namespace
 
+// METALJAX_FMA: "unfused" asks for stablehlo.fma as a * b + c (two
+// roundings) on every path; unset or anything else is the exact fused
+// multiply-add (the default).  Read once; the lowering (`LowerFma`) and the
+// kernel analyzer above consult the same answer.
+bool FmaPolicyUnfused() {
+  static const bool unfused = [] {
+    const char* v = std::getenv("METALJAX_FMA");
+    return v != nullptr && std::string(v) == "unfused";
+  }();
+  return unfused;
+}
+
+// METALJAX_FMA=kernel: an f32 stablehlo.fma takes the plugin's own proven
+// kernel (kFmaKernel) even where MLX's fusing mx::fma is compiled in and
+// proven -- the run-time A/B switch for kFmaMlx (metal_lowering.cc
+// `LowerFma`).  Exact either way; msl_scan is unaffected.
+bool FmaPolicyKernel() {
+  static const bool kernel = [] {
+    const char* v = std::getenv("METALJAX_FMA");
+    return v != nullptr && std::string(v) == "kernel";
+  }();
+  return kernel;
+}
+
 // The two op tables, shared with the emitters (metal_msl_emit.cc): the ops
 // msl_scan admits at all, each with its FLOAT spelling.  What an op spells
 // for a given dtype -- and whether it has a kernel spelling for that dtype
@@ -2993,6 +3062,12 @@ const std::map<std::string, std::string>& MslUnaryOps() {
       {"stablehlo.abs", "metal::abs({0})"},
       {"stablehlo.exponential", "metal::precise::exp({0})"},
       {"stablehlo.log", "metal::precise::log({0})"},
+#if defined(METALJAX_MLX_HAS_EXP2) && METALJAX_MLX_HAS_EXP2
+      {"stablehlo.exp2", "metal::precise::exp2({0})"},
+#else
+      {"stablehlo.exp2", "mj_exp2({0})"},
+#endif
+      {"stablehlo.log2", "metal::precise::log2({0})"},
       {"stablehlo.log_plus_one", "mj_log1p({0})"},
       {"stablehlo.exponential_minus_one", "mj_expm1({0})"},
       {"stablehlo.tanh", "metal::precise::tanh({0})"},
@@ -3046,6 +3121,7 @@ const std::map<std::string, std::string>& MslBinaryOps() {
 std::string MslAdmits(const std::string& op, const std::string& dtype) {
   static const auto* float_only = new std::set<std::string>{
       "stablehlo.exponential", "stablehlo.log", "stablehlo.log_plus_one",
+      "stablehlo.exp2", "stablehlo.log2",
       "stablehlo.exponential_minus_one", "stablehlo.tanh",
       "stablehlo.logistic", "stablehlo.sqrt", "stablehlo.rsqrt",
       "stablehlo.floor", "stablehlo.ceil", "stablehlo.cosine",
@@ -3143,6 +3219,20 @@ std::string MslSpelling(const std::string& op, const std::string& dtype) {
     return "mj_div(({T})({0}), ({T})({1}))";
   if (op == "stablehlo.log_plus_one" && dtype != "f32")
     return "mj_log1p((float)({0}))";
+  // exp2 / log2 on the halves: computed in f32 and rounded once, as XLA:CPU
+  // (promoted libm calls) and the interpreted handler (`real_exp2`) do.
+  if (op == "stablehlo.exp2" && dtype != "f32")
+#if defined(METALJAX_MLX_HAS_EXP2) && METALJAX_MLX_HAS_EXP2
+    return "(({T})metal::precise::exp2((float)({0})))";
+#else
+    return "(({T})mj_exp2((float)({0})))";
+#endif
+  if (op == "stablehlo.log2" && dtype != "f32")
+    return "(({T})metal::precise::log2((float)({0})))";
+  // fma: one rounding in the result type, f32 and (native half) f16 -- the
+  // interpreted kernel's `metal::fma`; the analyzer admits nothing else.
+  if (op == "stablehlo.fma")
+    return "metal::fma(({T})({0}), ({T})({1}), ({T})({2}))";
   if (op == "clamp")
     return fl ? "mj_min<{T}>(mj_max<{T}>({1}, {0}), {2})"
               : "metal::min(metal::max(({T})({1}), ({T})({0})), ({T})({2}))";

@@ -226,3 +226,66 @@ Pallas backend) is open for Oleg.
 6. `pyproject.toml` dependency range and version, `src/metaljax/__init__.py`, the venvs (snapshot first), the
    benchmark stacks (`scripts/model_bench/versions.lock.md`), then the docs (CLAUDE.md, README, STATUS,
    RELEASING) -- never by global replace: metaljax's own 0.11.x versions share jax's number space.
+
+## jax 0.12.1: closed-over arrays over 1 KiB are executable arguments (behaviour change)
+
+Found in the 0.12.1 port's review round 2 (S2); measured on CPU in both venvs by the reviewers, and through the
+plugin's ingest narration by `tests/test_const_args.py`.
+
+jax 0.12.1 turned on `jax_use_simplified_jaxpr_constants` and raised `jax_embedded_constants_max_bytes` from 32
+to 1024 (jax-v0.12.1 `config.py` 1497-1516 against 0.12.0.1's 1432-1446, False / 32).  A non-scalar
+closed-over array of more than 1 KiB (`core.py` `is_hoistable`) reaches the plugin as `%argN {jax.const =
+true}`, ahead of the user's arguments, not as a constant in the module.  What users meet:
+
+* On jit's C++ fast path jax transfers it once and keeps the device buffer (`pxla.py` 1991-2009): one copy,
+  then none.
+* On a call that refuses the fast path -- ANY effect, ordered or not (`jax.debug.print(ordered=True)`,
+  `io_callback`, unordered effects too: `pjit.py` 211), RefEffects, a PGLE rebuild -- jax's Python path
+  re-shards it on EVERY call (`_pjit_call_impl_python` -> `shard_const_args`, `pjit.py` 1190): a 100 MB
+  closed-over table under an ordered print is copied host -> device on 3 of 3 calls (reviewer CPU probe);
+  `test_const_args.py` pins 1 / 1 / 1 transfers of a 64 KiB weight over 3 such calls on metal, against 1 /
+  0 / 0 on the fast path.  On 0.12.0 the constant was in the module, folded and lowered once.
+* The fresh buffer per call also defeats the plugin's identity-keyed packs (`Tape()`'s pack_arg_ids and data
+  pointers, metal_executable.cc 793-826): a closed-over weight feeding a qmm / projection / stacked pack
+  repacks each call, and after `kMaxRepacks` = 8 (`kMaxProjRepacks` = 2) the executable re-lowers without
+  them.  Not observed on metal (no probe ran), and whether the 0.12.0 recognizers fired on EMBEDDED weights
+  was not established either; model rows pass weights as arguments and are unaffected.
+* A table DERIVED from such an array inside a loop body is no longer foldable (it depends on an argument):
+  the row-10 fold fix's own test corpus closes over 2-4 KiB numpy tables (round-2 review E2) and must be
+  rebuilt from jnp ops before it is merged onto the 0.12.1 tree.  Row 10's own YaRN table is iota-derived and
+  stays foldable.
+* Const args are never donated (`pxla.py` 887); a multi-GiB constant now enters through BufferFromHostBuffer,
+  so the memory governor's admission applies (an improvement over embedding it).
+* Escape hatch: `JAX_USE_SIMPLIFIED_JAXPR_CONSTANTS=False` restores 0.12.0's embedding (test_const_args:
+  0 transfers).
+* texmo: only the four `bytes|` configs (big02, big13 x 2 shapes) have one (the 256x256 one-hot identity);
+  `plugin-native/texmo_gate.py` passes `lowered._lowering.const_args` ahead of the arguments.
+
+### Can the plugin avoid the repeated copy? (proposal, not implemented)
+
+The copy happens in `BufferFromHostBuffer`, BEFORE Execute, and PJRT does not say the buffer is a `jax.const`
+argument (that attribute is on the module's parameter, which the plugin does read at compile).  So the plugin
+cannot skip the transfer at Execute; it can only make a repeated transfer cheap at the transfer itself:
+
+1. A content-verified cache of recent large immutable host transfers, keyed by (host pointer, byte size,
+   dtype, shape) and checked by a full-content hash (xxh3 at ~30 GB/s, about a memcpy's cost on the host but
+   no device allocation, no governor admission and -- the real win -- the SAME mx::array, so identity-keyed
+   packs stay hot and kMaxRepacks is never reached).  Only above a size floor (e.g. 1 MiB), only for
+   `kImmutableOnlyDuringCall` / `kImmutableUntilTransferCompletes` semantics.
+2. Risks, each a must-handle:
+   * donation: two PJRT buffers would share one device array; a donated one would let an executable write in
+     place into storage the cache hands out again.  Shared buffers must be marked non-donatable (the
+     executable copies instead), or the cache entry dropped on donation -- before the write.  jax never
+     donates const args, but a user array that happens to match a cached transfer could be donated.
+   * the governor: retained cache bytes are device memory nobody holds; they must be counted as
+     RECLAIMABLE (dropped first under pressure, before any refusal) or the no-panic contract's accounting
+     is off.
+   * in-place mutation of the numpy source between calls with the same pointer: caught only by the full
+     hash (a partial / page-sampled hash would serve stale weights: silent wrongness).
+   * hash cost on every large transfer, including ones that never repeat (model loads): bounded by keying
+     first on (pointer, size) and hashing only on a key hit.
+3. An alternative that needs no cache: use the `jax.const` parameter attribute at compile to exempt const
+   arguments from the repack COUNTERS when their bytes are unchanged (a content check before repacking) --
+   keeps packs, still pays the transfer.
+4. The clean fix is jax's: keep the sharded const args across Python-path calls as the fast path does
+   (an upstream issue / patch for Oleg to send).

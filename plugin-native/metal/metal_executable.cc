@@ -763,7 +763,8 @@ MetalLoadedExecutable::MetalLoadedExecutable(
   absl::StatusOr<xla::PjRtMemorySpace*> host =
       device->memory_space_by_kind(kHostMemoryKind);
   host_memory_space_ = host.ok() ? *host : memory_space;
-  device_assignment_(0, 0) = device->id();
+  // PjRtDevice::id() is gone at XLA 97b8433b; it was global_device_id().value().
+  device_assignment_(0, 0) = device->global_device_id().value();
   logical_ids_.push_back(LogicalDeviceIds{/*replica=*/0, /*partition=*/0});
   devices_.push_back(device);
 }
@@ -1653,8 +1654,11 @@ absl::StatusOr<std::unique_ptr<xla::HloModule>> ExportCheckedHloModule(
     pm.addNestedPass<mlir::func::FuncOp>(
         mlir::stablehlo_ext::createChloRecomposeOpsPass());
     pm.addPass(mlir::createSymbolDCEPass());
+    // XLA 97b8433b passes options here (cosh/sinh kept as mhlo ops); the
+    // second half below runs the same call, so mirror it exactly.
     pm.addNestedPass<mlir::func::FuncOp>(
-        mlir::mhlo::createChloLegalizeToHighLevelMhloPass());
+        mlir::mhlo::createChloLegalizeToHighLevelMhloPass(
+            mlir::mhlo::getDefaultChloToHighLevelMhloOptions()));
     pm.addNestedPass<mlir::func::FuncOp>(
         mlir::stablehlo::createChloLegalizeToStablehloPass());
     pm.addNestedPass<mlir::func::FuncOp>(

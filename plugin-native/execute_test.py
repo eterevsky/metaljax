@@ -4208,6 +4208,37 @@ module @zero_size_constants {
 # one replica, is the reference for every one of them.  `all_reduce` carries
 # its reduction as a REGION, which is what made it decline before the port:
 # with a group of one there is nothing for that region to reduce.
+# A `custom_call @Sharding` (GSPMD's annotation: jax <= 0.12.0.1 with shardy
+# off, and older jax.export artifacts, still carry it) between the subnormal
+# select and the broadcast it divides through, and on an output that is an
+# input: the fold walks through it (metal_alias.h look-through; XLA:CPU
+# treats it as an identity and folds `0.5 / broadcast(select)`, finite), and
+# the forwarded output is a copy (the no-alias contract).  jax 0.12.1 cannot
+# emit it any more, so this hand-written module is its only test (round-2
+# review T7).
+_SHARDING_LOOKTHROUGH = """
+module @sharding_lookthrough {
+  func.func public @main(%x: tensor<4x16xf32>, %z: tensor<4xf32>)
+      -> (tensor<4x16xf32>, tensor<4xf32>) {
+    %c = stablehlo.constant dense<0x00400000> : tensor<4xf32>
+    %zero = stablehlo.constant dense<0.000000e+00> : tensor<4xf32>
+    %p = stablehlo.compare EQ, %z, %zero : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xi1>
+    %s = stablehlo.select %p, %c, %z : tensor<4xi1>, tensor<4xf32>
+    %sh = stablehlo.custom_call @Sharding(%s) {mhlo.sharding = "{replicated}"}
+        : (tensor<4xf32>) -> tensor<4xf32>
+    %b = stablehlo.broadcast_in_dim %sh, dims = [0]
+        : (tensor<4xf32>) -> tensor<4x16xf32>
+    %half = stablehlo.constant dense<5.000000e-01> : tensor<4x16xf32>
+    %d = stablehlo.divide %half, %b : tensor<4x16xf32>
+    %y = stablehlo.add %x, %d : tensor<4x16xf32>
+    %zo = stablehlo.custom_call @Sharding(%z) {mhlo.sharding = "{replicated}"}
+        : (tensor<4xf32>) -> tensor<4xf32>
+    return %y, %zo : tensor<4x16xf32>, tensor<4xf32>
+  }
+}
+"""
+
+
 _COLLECTIVES = """
 module @collectives {
   func.func public @main(%x: tensor<4xf32>)
@@ -4325,6 +4356,9 @@ def _module_cases():
          [np.zeros((0,), np.float32)]),
         ("single-device collectives", _COLLECTIVES,
          [_rand((4,), 260)]),
+        ("@Sharding: fold look-through and a forwarded output",
+         _SHARDING_LOOKTHROUGH,
+         [_rand((4, 16), 266), np.array([0, 2.0, 0, 4.0], np.float32)]),
         ("collective_permute with no pairs", _COLLECTIVE_PERMUTE_EMPTY,
          [_rand((4,), 261)]),
         ("async collectives (start/done)", _ASYNC_COLLECTIVES,
@@ -8093,32 +8127,12 @@ def _declines():
          lambda x: jax.lax.bitcast_convert_type(x, jnp.int2),
          [np.array([1.0, 2.0], ml_dtypes.float6_e2m3fn)],
          "bitcast_convert between f6E2M3FN and i2"),
-        # The subnormal-divisor fold's shape -- `x / broadcast(select(p, C,
-        # y))`, C an f32 subnormal (jax's MX quantize divides by `where(s ==
-        # 0, 2^-127, s)`) -- with the select made OUTSIDE the scan body that
-        # divides: the fold needs the select's own operands and cannot reach
-        # them, XLA:CPU folds it anyway (it hoists the invariant 1/select out
-        # of the loop; finite), and Metal's plain divide by the flushed
-        # 2^-127 would be NaN / inf, so it declines.
-        ("a subnormal divisor select made outside the loop",
-         lambda xs, z: (lambda d: jax.lax.scan(
-             lambda c, x: (c, x / d[:, None]), 0.0, xs)[1])(
-                 jnp.where(z == 0, np.float32(2.0 ** -127), z)),
-         [np.ones((2, 4, 8), np.float32),
-          np.array([0, 1, 2, 4], np.float32)],
-         "a select of a subnormal constant made outside the region that "
-         "divides by it"),
-        # ...and outside a cond whose predicate is a Python bool: XLA's
-        # ConditionalSimplifier inlines the taken branch, so XLA:CPU folds
-        # there too (finite), and the plain divide would be NaN / inf.
-        ("a subnormal divisor select made outside a branch taken at compile "
-         "time",
-         lambda x, z: (lambda d: jax.lax.cond(
-             True, lambda x: x / d[:, None], lambda x: x, x))(
-                 jnp.where(z == 0, np.float32(2.0 ** -127), z)),
-         [np.ones((4, 8), np.float32), np.array([0, 1, 2, 4], np.float32)],
-         "a select of a subnormal constant made outside the region that "
-         "divides by it"),
+        # (Two cases left this list at the jax 0.12.1 pin: a subnormal-divisor
+        # select made outside a scan body, or outside a branch taken at
+        # compile time.  They declined because XLA:CPU folded them and the
+        # plain divide would not; XLA:CPU no longer folds `A / broadcast(B)`
+        # without fast math, so both divide at run time on both backends --
+        # tests/test_narrow_bitcast.py holds them to CPU.)
         # A custom call whose target has no handler declines by NAME, so a
         # program that reaches an unknown external is a missing feature and
         # never a wrong answer.  (Written by hand: jax emits no such call.)

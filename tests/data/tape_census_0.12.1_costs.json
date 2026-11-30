@@ -1,0 +1,48 @@
+{
+ "recorded": "metaljax 0.12.1 integration bundle frozen-j0121-int2-9707130c (main 5e56ffd + the MLX v0.32.5 plugin edits + the jax 0.12.1 port + the fma wiring), built against SDK mlx-0325-sdk-r9, whose MLX_HAS_FMA switches METALJAX_MLX_HAS_FMA on, on jax/jaxlib 0.12.1, 2026-11-30 (logs/jax0121/integrate/runs2/census.stderr; the earlier integration builds 5dbc0574 (SDK r5), 91b76bf9 (r7) and 65bcab0a (r8) gave the same counts).  Upper bounds.  Every f32 stablehlo.fma lowers to MLX's fusing mx::fma (kFmaMlx, proven at first use) and fuses into the compiled graph.  History: the port's kernel path (frozen-j0121-jax-5bce38ad / 1428396d, one non-fusing kernel dispatch per fma) had dispatches poly_erfc 15, poly_gelu_exact 16, poly_normal 71, poly_polyval 5, moe_gelu_exact 39; 0.12.0 on jax 0.12.0.1 had fma 0 and dispatches 6 / 8 / 47 / 1 / 31.  Raising them is a regression (back to the kernel path is +10 / +8 / +15 / +4 / +8).  poly_normal's 56 against 0.12.0's 47 is NOT fma and not the plugin: it is jax 0.12.1's erf_inv lowering -- 251 tape entries against 231 (stablehlo.fma +8, select +5, compare +3, constant +3, bitcast_convert +2, or +2, subtract +2, abs / and / not / divide / log +1 each; multiply -4, add -4, log_plus_one -1, negate -1) -- and the same program under METALJAX_FMA=unfused (no fma at all) costs 57 (logs/jax0121/integrate/runs2/census_unfused.stderr): a jax-side cost.",
+ "cases": {
+  "poly_erfc": {
+   "fma": 10,
+   "dispatches": 5
+  },
+  "poly_gelu_exact": {
+   "fma": 10,
+   "dispatches": 8
+  },
+  "poly_normal": {
+   "fma": 8,
+   "dispatches": 56
+  },
+  "poly_polyval": {
+   "fma": 5,
+   "dispatches": 1
+  },
+  "moe_gelu_exact": {
+   "fma": 10,
+   "dispatches": 31
+  }
+ },
+ "floors": {
+  "poly_erfc": {
+   "fma": 10,
+   "dispatches": 5
+  },
+  "poly_gelu_exact": {
+   "fma": 10,
+   "dispatches": 8
+  },
+  "poly_normal": {
+   "fma": 8,
+   "dispatches": 47
+  },
+  "poly_polyval": {
+   "fma": 5,
+   "dispatches": 1
+  },
+  "moe_gelu_exact": {
+   "fma": 10,
+   "dispatches": 31
+  }
+ },
+ "floors_note": "Lower bounds (round-3 T5), so a parse failure or a dropped case cannot read as a pass: every pinned case present; fma = jax 0.12.1's own count of stablehlo.fma on the tape (floor = pin: a changed lowering shows in either direction); dispatches >= the 0.12.0 stack's count for the same program (frozen-0120rc2-07ccf7b6 on jax 0.12.0.1, where each was one chlo op) -- except poly_erfc, whose fused program (5) takes one dispatch fewer than 0.12.0's (6), so its floor is the fused count.  A change below a floor moves it in a reviewed commit."
+}

@@ -306,7 +306,7 @@ def test_a_donor_xla_consumes_is_deleted(case):
     _check(case, CONSUMED)
 
 
-# --- a donor the caller still references (a known divergence) ---------------
+# --- a donor the caller still references ------------------------------------
 
 _VIEWED = {
     "same aval (t * 2)": (lambda t: t * 2, A),
@@ -314,27 +314,15 @@ _VIEWED = {
 }
 
 
-class DonorDiverges(Exception):
-    """The one failure the strict xfail below expects: Metal deleted a donor
-    XLA:CPU kept.  Anything else in that test -- a wrong CPU premise, a
-    wrong output, a disturbed view -- fails it plainly instead of hiding
-    behind the known divergence."""
-
-
-@pytest.mark.xfail(strict=True, raises=DonorDiverges, reason=(
-    "known divergence, not fixed: XLA:CPU keeps a donor it would consume "
-    "while an external reference holds its buffer -- np.asarray's zero-copy "
-    "view on CPU (PrepareArguments' allow_fallback_for_donation) -- and "
-    "Metal deletes it, because np.asarray of a Metal array is a host copy "
-    "that leaves no reference to detect"))
 @pytest.mark.parametrize("case", list(_VIEWED))
 def test_a_donor_with_a_live_numpy_view(case):
     """`v = np.asarray(x)` held across `jit(f, donate_argnums=0)(x)`, for a
-    donor XLA:CPU consumes when nothing references it (the view dropped
-    first, it does -- X5 in the probe): CPU keeps `x` (the call copies) and
-    `v` intact; Metal deletes `x`.  Only that deletion is the expected
-    failure (`DonorDiverges`); the premise, the outputs and the view are
-    checked as in any test."""
+    donor XLA:CPU consumes when nothing references it.  Through jax 0.12.0.1
+    XLA:CPU KEPT such a donor (the zero-copy view counted as a reference:
+    PrepareArguments' allow_fallback_for_donation) and Metal deleted it -- a
+    strict xfail here.  jaxlib 0.12.1's CPU consumes it too (first-contact,
+    the xfail's premise assertion failed), so the two backends agree: the
+    donor is deleted, the output and the (host-copied) view are intact."""
     fn, host = _VIEWED[case]
 
     def run(b):
@@ -344,16 +332,12 @@ def test_a_donor_with_a_live_numpy_view(case):
         before = v.copy()
         out = np.asarray(jax.jit(fn, donate_argnums=0)(x))
         kept = not x.is_deleted()
-        return (kept, out, bool(np.array_equal(v, before)),
-                _snap(x) if kept else None)
+        return (kept, out, bool(np.array_equal(v, before)))
 
     cpu, metal = _both(run)
-    assert cpu[0], "XLA:CPU consumed a donor with a live view: premise wrong"
     np.testing.assert_array_equal(metal[1], cpu[1])
     assert metal[2] and cpu[2]
-    if metal[0] != cpu[0]:
-        raise DonorDiverges("Metal deleted the donor CPU kept")
-    np.testing.assert_array_equal(metal[3], cpu[3])
+    assert metal[0] == cpu[0] is False, (metal[0], cpu[0])
 
 
 # --- the clash check follows the same set -------------------------------------

@@ -124,6 +124,8 @@ const absl::flat_hash_set<std::string>& SimpleOps() {
       "stablehlo.round_nearest_even", "stablehlo.rsqrt", "stablehlo.sign",
       "stablehlo.sine", "stablehlo.sqrt", "stablehlo.tan", "stablehlo.tanh",
       "chlo.square",
+      // StableHLO 1.23 (jax 0.12.1); no Stage 1 counterpart
+      "stablehlo.exp2", "stablehlo.log2",
       // binary (ops/elementwise.py _BINARY)
       "stablehlo.add", "stablehlo.multiply", "stablehlo.subtract",
       "stablehlo.maximum", "stablehlo.minimum", "stablehlo.and",
@@ -165,7 +167,8 @@ bool IsUnaryRegridOp(absl::string_view name) {
          name == "stablehlo.round_nearest_even" || name == "stablehlo.rsqrt" ||
          name == "stablehlo.sign" || name == "stablehlo.sine" ||
          name == "stablehlo.sqrt" || name == "stablehlo.tan" ||
-         name == "stablehlo.tanh";
+         name == "stablehlo.tanh" || name == "stablehlo.exp2" ||
+         name == "stablehlo.log2";
 }
 
 // The sub-byte INTEGER grids, whose values live in an int8/uint8 storage.
@@ -654,7 +657,9 @@ class AutoResultOrders {
     if (op->getName().getStringRef() != "stablehlo.composite") return false;
     auto name = op->getAttrOfType<mlir::StringAttr>("name");
     return name &&
-           (name.getValue() == "chlo.erf" || name.getValue() == "chlo.tan");
+           (name.getValue() == "chlo.erf" || name.getValue() == "chlo.tan" ||
+            name.getValue() == "chlo.cosh" || name.getValue() == "chlo.sinh" ||
+            name.getValue() == "chlo.acos" || name.getValue() == "chlo.asin");
   }
 
   static bool IsElementwiseOp(mlir::Operation* op) {
@@ -1395,9 +1400,45 @@ bool MovesProgramArgument(mlir::ModuleOp module, mlir::Value v,
 // canonicalizations, the rank-0 window and the non-identity inits in
 // int1/round5/r5b/probe-logs/probe_r5b_const-*.log and
 // probe_r5b_more-*.log.
+// Whether `v` is a `stablehlo.complex(re, im)` -- through the moves
+// `MovesProgramArgument` allows (no broadcast), the calls XLA inlines and the
+// identity aliases.  XLA:CPU's simplifier does not see a broadcast through
+// kComplex, so HandleReduceWindow's "cumsum-like ... on broadcasted
+// constants" block never claims such an operand and its 1x1 rule hands back
+// x, bit for bit: measured on both jax pins, `cumsum(complex(re(b), im(b)))`
+// of a broadcast b = -0 - 0j is -0 - 0j on XLA:CPU (port probes/c64forms.txt),
+// where 0 + x is +0 + 0j.  jax 0.12.1 makes this the everyday case: a complex
+// times a real scalar is now `complex(re * s, im * s)` (jax 7c57966), not a
+// complex multiply.
+bool IsComplexOfParts(mlir::ModuleOp module, mlir::Value v,
+                      std::vector<mlir::Operation*> calls) {
+  const int64_t top = StaticNumel(v);
+  for (int hops = 0; hops < 64; hops++) {
+    v = SeeThroughCalls(module, v, &calls, /*one_use=*/nullptr,
+                        /*loop_carries=*/false);
+    if (mlir::isa<mlir::BlockArgument>(v)) return false;
+    mlir::Operation* def = v.getDefiningOp();
+    if (mlir::isa<mlir::stablehlo::ComplexOp>(def))
+      return StaticNumel(v) >= 0 && StaticNumel(v) == top;
+    if (IsIdentityAlias(def)) {
+      v = def->getOperand(mlir::cast<mlir::OpResult>(v).getResultNumber());
+      continue;
+    }
+    if (!mlir::isa<mlir::stablehlo::ReshapeOp, mlir::stablehlo::TransposeOp,
+                   mlir::stablehlo::ReverseOp>(def))
+      return false;
+    v = def->getOperand(0);
+  }
+  return false;
+}
+
 bool FoldIsCpuInput(mlir::ModuleOp module, mlir::Value operand,
                     const std::vector<mlir::Operation*>& calls) {
-  return MovesProgramArgument(module, operand, calls);
+  return MovesProgramArgument(module, operand, calls) ||
+         (mlir::isa<mlir::ComplexType>(
+              mlir::cast<mlir::ShapedType>(operand.getType())
+                  .getElementType()) &&
+          IsComplexOfParts(module, operand, calls));
 }
 
 int64_t Product(const std::vector<int64_t>& xs) {
@@ -2766,6 +2807,28 @@ const bool kFoldPass = EnvOn("METALJAX_FOLD");
 // literally, as the 0.11.9 lowering did (for A/B and bisection: MX quantize
 // is then NaN on zero blocks again).
 const bool kSubnormalDivFold = EnvOn("METALJAX_SUBNORMAL_DIV_FOLD");
+// ...and its `A / broadcast(select(p, C, y))` arm, OFF since the jax 0.12.1
+// pin.  That arm mimicked XLA:CPU's AlgebraicSimplifier rewriting `A /
+// broadcast(B)` (B of one use) as `A * broadcast(1/B)` on CPU, after which
+// LLVM folded `1 / select(p, C, y)`.  At XLA 97b8433b the rewrite needs fast
+// math (algebraic_simplifier.cc HandleDivide: `options_.executing_on_cpu()
+// && options_.enable_sink_broadcast() && options_.enable_fast_math()`, the
+// non-complex exception removed: "introduces an intermediate rounded
+// reciprocal"), which jax's CPU backend does not enable: XLA:CPU divides at
+// run time by its DAZ-flushed constant (NaN / inf where 0.12.0.1 gave +-0;
+// measured, first-contact cpu-subnormal-select-e8m0.txt and port
+// probes/subnormal_div.txt), and so does Metal's plain divide.  The `A /
+// Const` arm stays: XLA still inverts a constant divisor at compile time
+// (`A / Const` -> `A * (1/Const)`, measured unchanged).  =1 restores the
+// 0.12.0 arm (and its out-of-reach decline) for A/B.
+const bool kSubnormalDivBcastFold =
+    EnvInt("METALJAX_SUBNORMAL_DIV_BCAST_FOLD", 0) != 0;
+// The out-of-reach decline (a select of a subnormal constant beyond this
+// frame, where XLA:CPU used to bring 1/B to it and fold): with the rewrite
+// gone XLA:CPU divides there at run time (NaN / inf), as the plain divide
+// here does, so it is off by default; =1 restores it for A/B.
+const bool kSubnormalDivOutOfReachDecline =
+    EnvInt("METALJAX_SUBNORMAL_DIV_DECLINE", 0) != 0;
 // The words that decline names, which `LowerWhile` also looks for: an msl
 // kernel is no way around it.
 constexpr char kSubnormalSelectOutOfReach[] =
@@ -2903,9 +2966,9 @@ bool ViewOpcode(int op) {
 // estimate (a broadcast read only by these costs nothing beyond its source)
 // and the uniform rule (a payload read only by these may be a one-element
 // view).  Admitted:
-//   * the elementwise ops (unary, binary, compare/select/clamp, the dtype
-//     and complex-part ops, the bit counts): MLX's elementwise kernels take
-//     general strides.  Excluded among them: kRemainder (the float fmod
+//   * the elementwise ops (unary, binary, compare/select/clamp, fma, the
+//     dtype and complex-part ops, the bit counts): MLX's elementwise kernels
+//     take general strides.  Excluded among them: kRemainder (the float fmod
 //     kernel flattens its operands -- a reshape of a broadcast copies -- and
 //     a custom kernel binds them row-contiguous) and kTan / kTanh (the
 //     complex64 forms are custom kernels with row-contiguous inputs; the
@@ -2920,10 +2983,40 @@ bool ViewOpcode(int op) {
 // is NOT lazy: MLX's reduce and matmul copy a broadcast operand to a dense
 // buffer (GeneralReduce / check_transpose -> contiguous_copy_gpu), and the
 // rest are not proven otherwise.
+//
+// An explicit list, not an opcode range (review CROSS-3): an op added to
+// the enum is NOT lazy until someone has read its handler and listed it
+// here.  The 0.12.1 port's kExp2 / kLog2 (MLX ops: exp2_f32's composition,
+// mx::log2) and kCosh / kSinh / kAcos / kAsin (mx::cosh / sinh / arccos /
+// arcsin, halves through astype) read strides like the rest.
 bool FoldLazyElementwise(int op) {
-  if (op >= kAbs && op <= kClamp)
-    return op != kRemainder && op != kTan && op != kTanh;
   switch (op) {
+    // unary
+    case kAbs: case kCbrt: case kCeil: case kCos: case kErf: case kErfInv:
+    case kExp: case kExpm1: case kFloor: case kIsFinite: case kLog:
+    case kLog1p: case kLogistic: case kNegate: case kNot: case kRoundAfz:
+    case kRoundEven: case kRsqrt: case kSign: case kSin: case kSqrt:
+    case kSquare:
+    case kExp2: case kLog2:
+    case kCosh: case kSinh: case kAcos: case kAsin:
+    // binary (not kRemainder)
+    case kAdd: case kMultiply: case kSubtract: case kMaximum: case kMinimum:
+    case kAnd: case kOr: case kXor: case kDivide: case kPower: case kAtan2:
+    case kShiftLeft: case kShiftRightLogical: case kShiftRightArithmetic:
+    // selection
+    case kCompare: case kSelect: case kClamp:
+    // ternary: stablehlo.fma in all three modes reads a zero-stride operand
+    // in place -- kFmaMlx is MLX's strided ternary kernel (or a fused
+    // Compiled one), kFmaUnfused a multiply and an add, and kFmaKernel's
+    // `one_value` (ops_elementwise.cc) passes an operand holding ONE value
+    // (a uniform payload's view: data_size() == 1) as a one-element view.
+    // A uniform payload computed from a hoisted constant and read by an fma
+    // in a cond branch was held dense (0.25 MB at 2^16 f32) while kFma was
+    // out of this list, and is a one-element view with it (tests/test_fma_
+    // mlx.py test_uniform_payload_read_by_fma_is_a_view).  (Under kFmaKernel
+    // a NON-uniform broadcast is flattened to a full copy, the result-sized
+    // kind of transient METALJAX_FOLD_EVAL_MB does not count.)
+    case kFma:
     case kConvert:
     case kReducePrecision:
     case kReal:
@@ -5414,6 +5507,8 @@ class Lowering {
       const;
   absl::StatusOr<std::vector<int64_t>> LowerReverse(mlir::Operation* op);
   absl::StatusOr<std::vector<int64_t>> LowerPopcnt(mlir::Operation* op);
+  absl::StatusOr<std::vector<int64_t>> LowerFma(mlir::Operation* op);
+  absl::StatusOr<bool> LowerDirectComposite(mlir::Operation* op);
   absl::StatusOr<std::vector<int64_t>> LowerFft(mlir::Operation* op);
   absl::StatusOr<std::vector<int64_t>> LowerGather(mlir::Operation* op);
   // ...and the one with no `_lower_*` to be named after: Stage 1's tape
@@ -6364,11 +6459,11 @@ absl::StatusOr<std::vector<int64_t>> Lowering::LowerDotGeneral(
 // accepts a zero- or one-dimensional start), which is zero extra nodes.
 //
 // Bit-exact by construction: the clamp a constant axis gets here is the same
-// `clip(astype(c, int32), 0, dim - size)` the handler applied to it, computed
-// on the same value, and an omitted axis starts at 0 -- which is what
-// clamping a zero constant yields for every non-negative bound.  The
-// `static_cast<int32_t>` mirrors `mx::astype(..., int32)`'s truncation, so a
-// wide constant that wrapped there wraps identically here.
+// `clip(index_as_int32(c), 0, dim - size)` the handler applies to it,
+// computed on the same value, and an omitted axis starts at 0 -- which is
+// what clamping a zero constant yields for every non-negative bound.  A wide
+// constant saturates on both sides (it used to WRAP on both: a uint32 2^31
+// start read as negative and clamped to 0).
 //
 // Layout: `[nstart, (axis, is_const, value) x nstart]`.  `is_const` axes
 // carry their resolved start; the others read operand `first + axis` and
@@ -6389,8 +6484,10 @@ int64_t AppendStartPlan(mlir::Operation* op, size_t first,
       plan.push_back({static_cast<int64_t>(i), 0, 0});
       continue;
     }
-    int64_t v = static_cast<int32_t>(*c);
-    v = std::min<int64_t>(std::max<int64_t>(v, 0), bounds[i]);
+    // Clamped as the value it is (SplatInt zero-extends an unsigned one), as
+    // the handler's `index_as_int32` saturation then clip does at run time:
+    // a uint32 2^31 starts at the bound, not -- wrapped -- at 0.
+    int64_t v = std::min<int64_t>(std::max<int64_t>(*c, 0), bounds[i]);
     if (v != 0) plan.push_back({static_cast<int64_t>(i), 1, v});
   }
   if (plan.empty()) plan.push_back({0, 1, 0});
@@ -6879,6 +6976,118 @@ absl::StatusOr<std::vector<int64_t>> Lowering::LowerReverse(
 // width is the operand's.  Both choices are dtype questions the element type
 // answers statically, so the tape carries the answers and the C++ handler
 // carries the arithmetic.
+// `chlo.cosh` / `chlo.sinh` / `chlo.acos` / `chlo.asin` composites (jaxlib's
+// serializer wraps those CHLO ops, ChloPreserveHighLevelOps) as ONE op, not
+// their decomposition.  Since XLA 97b8433b XLA:CPU compiles them so too
+// (cpu_client.cc passes getCpuChloToHighLevelMhloOptions(): direct mhlo.cosh
+// / sinh / acos / asin for every non-f64 real type, through libm's coshf
+// etc.), where at d8679698 it ran the CHLO decompositions -- the same
+// formulas this plugin inlined.  Measured (port notes probes/trig_*.txt):
+// XLA:CPU's f32 cosh / sinh moved by up to 24 ULP (92 % of points, cosh
+// bias -9.8 ULP), and the decomposition stayed 25 ULP from the new CPU; acos
+// / asin moved by 2.  So f32 / f16 / bf16 operands take MLX's cosh / sinh /
+// arccos / arcsin (metal::precise::*), the halves computed in f32 and
+// rounded once as XLA:CPU does; f64 (declined anyway) and complex keep the
+// decomposition, as XLA:CPU does (ElementaryFunctionExpander).
+absl::StatusOr<bool> Lowering::LowerDirectComposite(mlir::Operation* op) {
+  auto nm = op->getAttrOfType<mlir::StringAttr>("name");
+  if (!nm || op->getNumOperands() != 1 || op->getNumResults() != 1)
+    return false;
+  const llvm::StringRef n = nm.getValue();
+  const char* pseudo = n == "chlo.cosh"   ? "metaljax.cosh"
+                       : n == "chlo.sinh" ? "metaljax.sinh"
+                       : n == "chlo.acos" ? "metaljax.acos"
+                       : n == "chlo.asin" ? "metaljax.asin"
+                                          : nullptr;
+  if (pseudo == nullptr) return false;
+  auto t = mlir::dyn_cast<mlir::RankedTensorType>(op->getResult(0).getType());
+  if (!t || op->getOperand(0).getType() != op->getResult(0).getType())
+    return false;
+  std::optional<std::string> el = TapeElementName(t.getElementType());
+  if (!el.has_value() || (*el != "f32" && *el != "f16" && *el != "bf16"))
+    return false;
+  ASSIGN_OR_RETURN(int opcode, Opcode(pseudo));
+  ASSIGN_OR_RETURN(int in, Slot(op->getOperand(0)));
+  std::vector<int> outs{Bind(op->getResult(0))};
+  Emit(opcode, {in}, outs, {}, std::nullopt, ResultBytes(op));
+  return true;
+}
+
+// stablehlo.fma (StableHLO 1.24): one rounding in the result type.
+//   * f32: XLA:CPU's answer (math.fma -> llvm.fma; fusion_emitter.cc
+//     CheckSupportedCpuFmaOps admits only F32 / F64);
+//   * f16: XLA:CPU REFUSES it ("Fma is not supported for element type f16 on
+//     CPU"); the GPU has a native half fma, so metal answers it -- beyond CPU,
+//     held to jax._src.lax_reference.fma -- when the kernel is proven to round
+//     once in half (prove_fma_kernel's f16_upcast / f16_midpoint cases);
+//   * bf16: declined.  Neither backend has a bf16 fma, an f32 fma rounded to
+//     bf16 rounds twice (jax's bf16_midpoint (1.5, 1 + 2^-7, -2^-24): 1.5078125
+//     once, 1.515625 through f32), and XLA:CPU refuses it too.  jax's own
+//     lax.fmuladd (every polynomial) never asks: for bf16 / f16 it converts to
+//     f32 and fmas there (lax.py _fmuladd_lower, native_dtypes f32 / f64), so
+//     only an explicit lax.fma on bf16 operands meets this decline;
+//   * narrow grids, f64 and complex: declined (XLA:CPU refuses all of them).
+// The attribute is the FmaMode (runtime/program.h):
+//   * METALJAX_FMA=unfused (`FmaPolicyUnfused`): a * b + c, two roundings,
+//     on every path and every float type (an msl_scan loop declines to the
+//     compiled path);
+//   * otherwise exact.  f32 takes MLX's fused primitive (kFmaMlx) when all
+//     three hold: the vendored MLX has one (METALJAX_MLX_HAS_FMA, derived
+//     from MLX's MLX_HAS_FMA in program.h), METALJAX_FMA is not `kernel`
+//     (`FmaPolicyKernel`, the run-time A/B switch), and `prove_mlx_fma`
+//     proves it at first use -- any shape, static or dynamic.  Otherwise
+//     (and always for f16) the plugin's one-op kernel (kFmaKernel), proven
+//     here per dtype, which needs a static shape under 2^31 elements -- a
+//     decline naming the switch if it cannot be proven, and
+//     RESOURCE_EXHAUSTED (not a decline) if either proof ran out of memory.
+absl::StatusOr<std::vector<int64_t>> Lowering::LowerFma(mlir::Operation* op) {
+  if (op->getNumOperands() != 3 || op->getNumResults() != 1)
+    return Decline("fma arity");
+  auto t = mlir::dyn_cast<mlir::RankedTensorType>(op->getResult(0).getType());
+  if (!t) return Decline("fma on a non-tensor");
+  std::optional<std::string> el = TapeElementName(t.getElementType());
+  if (!el.has_value() || (*el != "f32" && *el != "f16" && *el != "bf16"))
+    return Decline(absl::StrCat("fma on ", el.value_or("this element type")));
+  for (mlir::Value v : op->getOperands())
+    if (v.getType() != op->getResult(0).getType())
+      return Decline("fma operands of differing types");
+  if (FmaPolicyUnfused()) return std::vector<int64_t>{kFmaUnfused};
+  if (*el == "bf16")
+    return Decline(
+        "fma on bf16: no single-rounding bf16 fma exists on this GPU (an f32 "
+        "fma rounded to bf16 rounds twice) and XLA:CPU refuses it too; "
+        "lax.fmuladd computes bf16 through f32, METALJAX_FMA=unfused computes "
+        "a * b + c in bf16");
+#if defined(METALJAX_MLX_HAS_FMA) && METALJAX_MLX_HAS_FMA
+  // f32: MLX's fusing primitive, proven at first use (`prove_mlx_fma`:
+  // standalone and inside an mx::compile graph).  Unproven: the kernel
+  // below, with its own proof -- speed, never a value.
+  if (*el == "f32" && !FmaPolicyKernel()) {
+    const FmaProof mlx_proof = prove_mlx_fma(mx::float32);
+    if (mlx_proof == FmaProof::kOom)
+      return absl::ResourceExhaustedError(
+          "metaljax-native: out of memory while proving MLX's fma");
+    if (mlx_proof == FmaProof::kProven) return std::vector<int64_t>{kFmaMlx};
+  }
+#endif
+  if (!t.hasStaticShape() || t.getNumElements() >= (int64_t{1} << 31))
+    return Decline(
+        "fma: the exact kernel needs a static shape under 2^31 elements "
+        "(METALJAX_FMA=unfused computes a * b + c instead)");
+  std::optional<mx::Dtype> dt = MxDtypeOf(t.getElementType());
+  const FmaProof proof =
+      dt.has_value() ? prove_fma_kernel(*dt) : FmaProof::kFailed;
+  if (proof == FmaProof::kOom)
+    return absl::ResourceExhaustedError(
+        "metaljax-native: out of memory while building the fma kernel");
+  if (proof != FmaProof::kProven)
+    return Decline(absl::StrCat(
+        "fma: no exact fused multiply-add for ", *el,
+        " (the plugin's kernel would not build or did not round once; "
+        "METALJAX_FMA=unfused computes a * b + c, two roundings)"));
+  return std::vector<int64_t>{kFmaKernel};
+}
+
 absl::StatusOr<std::vector<int64_t>> Lowering::LowerPopcnt(
     mlir::Operation* op) {
   auto t = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(0).getType());
@@ -6909,16 +7118,13 @@ absl::StatusOr<std::vector<int64_t>> Lowering::LowerPopcnt(
   else if (unsigned_name == "ui64") bits = 64;
   else if (unsigned_name == "ui4") bits = 4;
   else if (unsigned_name == "ui2") bits = 2;
-  // Except an int4 POPCNT, which XLA widens to s8 before it counts (both
-  // backends run FloatNormalization(S4 -> S8); FloatSupport exempts clz and
-  // the right shifts from that upcast because it changes their answers, but
-  // not popcnt).  jax's answer for a negative int4 is therefore the popcount
-  // of its sign-extended byte, wrapped back to 4 bits -- popcnt(int4(-1)) is
-  // 8, which is -8 -- and that is matched here, bit for bit with jax-CPU.
-  // int2 is not widened (there is no S2 normalization) and a uint4's
-  // widening is a zero extension, which counts the same.
-  if (*el == "i4" && op->getName().getStringRef() == "stablehlo.popcnt")
-    bits = 8;
+  // (Through jax 0.12.0.1 an int4 POPCNT was the exception: XLA widened it
+  // to s8 before counting -- FloatNormalization(S4 -> S8), from which
+  // FloatSupport exempted clz and the right shifts but not popcnt -- so
+  // popcnt(int4(-1)) was 8, read -8, and this matched it.  XLA 97b8433b's
+  // float_support.cc exempts kPopulationCount too: XLA:CPU now counts the
+  // four logical bits (int4 -1 -> 4; first-contact cpu-int4-popcnt.txt), and
+  // so does this.)
   // A bool widens to uint8, and the handler counts over mx::bool_'s byte.
   if (*el == "i1") bits = 8;
   return std::vector<int64_t>{*ucode, view, wide ? 1 : 0, bits, code};
@@ -11171,7 +11377,11 @@ absl::Status Lowering::LowerOpImpl(mlir::Operation* op) {
   // callee's block on the caller's arrays, so inlining is a transliteration
   // of the handler and not an optimization.
   if (name == "func.call") return Inline(op, "callee");
-  if (name == "stablehlo.composite") return Inline(op, "decomposition");
+  if (name == "stablehlo.composite") {
+    ASSIGN_OR_RETURN(bool direct, LowerDirectComposite(op));
+    if (direct) return absl::OkStatus();
+    return Inline(op, "decomposition");
+  }
 
   // Ops whose handler is `return list(ins)`: the result IS the operand array.
   // Lowered by aliasing slots, so no entry reaches the tape and the aliasing
@@ -11381,6 +11591,8 @@ absl::Status Lowering::LowerOpImpl(mlir::Operation* op) {
   } else if (name == "stablehlo.popcnt" ||
              name == "stablehlo.count_leading_zeros") {
     ASSIGN_OR_RETURN(attrs, LowerPopcnt(op));
+  } else if (name == "stablehlo.fma") {
+    ASSIGN_OR_RETURN(attrs, LowerFma(op));
   } else if (name == "stablehlo.fft") {
     ASSIGN_OR_RETURN(attrs, LowerFft(op));
   } else if (name == "stablehlo.select_and_scatter") {
@@ -11686,7 +11898,13 @@ std::optional<uint32_t> Lowering::UniformF32(
     mlir::Operation* d = DefiningOpThroughCalls(v, &calls, nullptr);
     if (d == nullptr) return std::nullopt;
     const llvm::StringRef n = d->getName().getStringRef();
-    if ((IsMove(n) || n == "stablehlo.slice" || n == "stablehlo.negate") &&
+    // An identity convert (jax's weak-type `convert` f32 -> f32, between a
+    // `jnp.full` and its use) is the value itself (round-2 review N1).
+    const bool identity_convert =
+        n == "stablehlo.convert" && d->getNumOperands() == 1 &&
+        d->getOperand(0).getType() == d->getResult(0).getType();
+    if ((IsMove(n) || n == "stablehlo.slice" || n == "stablehlo.negate" ||
+         identity_convert) &&
         d->getNumOperands() == 1) {
       if (n == "stablehlo.negate") sign ^= 0x80000000u;
       v = d->getOperand(0);
@@ -12108,6 +12326,57 @@ absl::StatusOr<bool> Lowering::LowerDivideFold(mlir::Operation* op) {
     return true;
   }
 
+  // With the rewrite gone (kSubnormalDivBcastFold's note) XLA:CPU still folds
+  // one form: a COMPILE-TIME CONSTANT dividend over the broadcast select --
+  // `0.5 / broadcast(select(p, C, y))`, and jax's VJP of `x / d[:, None]`,
+  // `broadcast(1.0) / broadcast(d)`: XLA sinks the two broadcasts past the
+  // divide and LLVM folds `c / select(p, C, y)` into `select(p, c / C, c / y)`
+  // with c / C exact at compile time (measured on jax 0.12.1:
+  // test_narrow_bitcast's `0.5 / broadcast(where(z == 0, C, z))` and the
+  // value_and_grad seed are finite on XLA:CPU where `x / broadcast(..)` of a
+  // run-time x is NaN / inf).  So the arm below stays on for exactly that
+  // dividend.
+  // "Compile-time constant" is judged on operand 0 itself, not only through a
+  // broadcast chain: a splat `stablehlo.constant` (a closed-over numpy array
+  // of at most 1 KiB, which jax 0.12.1 still inlines) and a reshape /
+  // transpose of a broadcast constant are constants to XLA too, and XLA:CPU
+  // folds them (round-2 review N1: 64 of 128 inf on Metal against 0 on CPU
+  // 0.12.1 and on 0.12.0 before this test was widened).  A uniform array
+  // (`UniformF32`, through moves, slices and negates), or a single-element
+  // root under moves that XLA's folder evaluates (`CompileTimeConstant`).  A
+  // non-uniform constant array is divided at run time on CPU (`big const`
+  // above 1 KiB is an argument anyway), so it stays out.
+  if (!kSubnormalDivBcastFold) {
+    const MergedBcast a0 = MergedBroadcast(op, 0);
+    bool constant_dividend =
+        a0.is && (a0.shape.empty()
+                      ? CompileTimeConstant(a0.root, a0.root_calls)
+                      : UniformF32(a0.root, a0.root_calls).has_value());
+    if (!constant_dividend)
+      constant_dividend = UniformF32(op->getOperand(0), inline_ops_).has_value();
+    if (!constant_dividend) {
+      mlir::Value r = op->getOperand(0);
+      std::vector<mlir::Operation*> rc = inline_ops_;
+      for (int depth = 0; depth < 16; depth++) {
+        std::vector<mlir::Operation*> below = rc;
+        mlir::Operation* d = DefiningOpThroughCalls(r, &below, nullptr);
+        const bool same_type_convert =
+            d != nullptr &&
+            d->getName().getStringRef() == "stablehlo.convert" &&
+            d->getNumOperands() == 1 &&
+            d->getOperand(0).getType() == d->getResult(0).getType();
+        if (d == nullptr ||
+            !(IsMove(d->getName().getStringRef()) || same_type_convert) ||
+            d->getNumOperands() != 1)
+          break;
+        r = d->getOperand(0);
+        rc = std::move(below);
+      }
+      constant_dividend = StaticNumel(r) == 1 && CompileTimeConstant(r, rc);
+    }
+    if (!constant_dividend) return false;
+  }
+
   // `A / broadcast(select(p, C, y))`, possibly through more movement (jax's
   // `s[:, None]` is a broadcast of a broadcast, which XLA merges; a reshape
   // or a transpose between fuses into the same CPU kernel, where LLVM's
@@ -12199,6 +12468,7 @@ absl::StatusOr<bool> Lowering::LowerDivideFold(mlir::Operation* op) {
       for (unsigned arm : {1u, 2u}) {
         std::optional<uint32_t> b = UniformF32(d->getOperand(arm), walk);
         if (b.has_value() && ReciprocalOfSubnormal(*b).has_value()) {
+          if (!kSubnormalDivOutOfReachDecline) return false;
           if (!XlaJoinsTheSelect(op, d, walk)) return false;
           return Decline(absl::StrCat(
               "an f32 divide by ", kSubnormalSelectOutOfReach,

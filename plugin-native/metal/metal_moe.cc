@@ -221,7 +221,11 @@ const absl::flat_hash_set<std::string>& Elementwise() {
       "stablehlo.shift_left", "stablehlo.shift_right_arithmetic",
       "stablehlo.shift_right_logical", "stablehlo.sign", "stablehlo.sine",
       "stablehlo.sqrt", "stablehlo.subtract", "stablehlo.tan",
-      "stablehlo.tanh", "stablehlo.xor"};
+      "stablehlo.tanh", "stablehlo.xor",
+      // StableHLO 1.23 (jax 0.12.1).  Not stablehlo.fma: the MoE emitter
+      // lowers only attribute-free ops (`SimpleOps`), and fma carries its
+      // FmaMode (metal_lowering.cc `LowerFma`).
+      "stablehlo.exp2", "stablehlo.log2"};
   return *set;
 }
 

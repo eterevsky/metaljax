@@ -580,7 +580,13 @@ MetalMemorySpace::MetalMemorySpace(xla::PjRtClient* client, int id,
       id_(id),
       kind_(kind),
       kind_id_(kind_id),
-      debug_string_(absl::StrFormat("MetalMemory(id=%d, kind=%s)", id, kind)) {}
+      debug_string_(absl::StrFormat("MetalMemory(id=%d, kind=%s)", id, kind)),
+      // PJRT C API 0.118's PJRT_Memory.local_device_id / memory_kind_id: the
+      // one device (local id 0) and this space's own kind id (1 for
+      // pinned_host).  Nothing in jaxlib reads them at XLA 97b8433b (only the
+      // stream-executor client fills and reads its own); published right so a
+      // later reader is not handed -1 / 0.
+      capi_delegator_(this, /*local_device_id=*/0, kind_id) {}
 
 absl::Span<xla::PjRtDevice* const> MetalMemorySpace::devices() const {
   return client_->devices();

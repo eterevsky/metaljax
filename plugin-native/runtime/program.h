@@ -85,6 +85,18 @@
 
 #include <mlx/mlx.h>
 
+// METALJAX_MLX_HAS_FMA: stablehlo.fma's kFmaMlx path (FmaMode below) is
+// compiled in exactly when the MLX headers declare the fusing `mx::fma` --
+// the vendored fork's mlx/ops.h defines MLX_HAS_FMA beside the declaration
+// (fix-0.32.5/fma-primitive) -- so a build against an MLX without the
+// primitive falls back to the plugin's kernel by itself.  Defined here, the
+// one place, for every unit that includes this header; `-DMETALJAX_MLX_HAS_FMA=0`
+// still compiles the path out, and METALJAX_FMA=kernel bypasses it at run
+// time (an A/B needs no rebuild).
+#if !defined(METALJAX_MLX_HAS_FMA) && defined(MLX_HAS_FMA) && MLX_HAS_FMA
+#define METALJAX_MLX_HAS_FMA 1
+#endif
+
 namespace mx = mlx::core;
 
 namespace metaljax {
@@ -93,17 +105,30 @@ namespace metaljax {
 // opcodes
 // --------------------------------------------------------------------------
 
+// A new opcode is NOT a lazy fold reader until it is listed in
+// metal_lowering.cc `FoldLazyElementwise` (an explicit case list: read the
+// handler -- does it read a zero-stride operand in place? -- before adding).
 enum Op : int {
   // unary
   kAbs = 0, kCbrt, kCeil, kCos, kErf, kErfInv, kExp, kExpm1, kFloor,
   kIsFinite, kLog, kLog1p, kLogistic, kNegate, kNot, kRoundAfz, kRoundEven,
   kRsqrt, kSign, kSin, kSqrt, kTan, kTanh, kSquare,
+  // StableHLO 1.23 (jax 0.12.1 emits them for lax.exp2 / lax.log2)
+  kExp2, kLog2,
+  // chlo.cosh / sinh / acos / asin composites as one op (metal_lowering.cc
+  // `LowerDirectComposite`), real types only
+  kCosh, kSinh, kAcos, kAsin,
   // binary
   kAdd, kMultiply, kSubtract, kMaximum, kMinimum, kAnd, kOr, kXor,
   kDivide, kRemainder, kPower, kAtan2,
   kShiftLeft, kShiftRightLogical, kShiftRightArithmetic,
   // selection
   kCompare, kSelect, kClamp,
+  // ternary arithmetic: StableHLO 1.24's single-rounding fused multiply-add
+  // (jax 0.12.1's lax.fma / lax.fmuladd, so every float lax.polynomial,
+  // erf_inv and therefore jax.random.normal).  attrs[0] is the FmaMode the
+  // lowering chose (below).
+  kFma,
   // dtype
   kConvert, kReducePrecision,
   // complex64 (ops/elementwise.py _real / _imag / _complex / _fft)
@@ -220,6 +245,60 @@ bool prove_float_remainder(mx::Dtype dt);
 // lowering (ops_elementwise.cc); false = the fused-op spelling runs.
 bool prove_complex_tanh(bool tan);
 
+// kFma's attrs[0]: how the single-rounding multiply-add is computed.  The
+// lowering (metal_lowering.cc `LowerFma`) picks it once per entry.
+//
+// Switching kFmaMlx on (the MLX fork's fusing primitive), what the drop-in
+// needs -- nothing else in the plugin changes:
+//   * the symbol: `mlx::core::array fma(const array& a, const array& b,
+//     const array& c, StreamOrDevice s = {})` in mlx/ops.h, a Primitive that
+//     mx::compile fuses (compile.cpp `is_fusable`) and whose fused-kernel
+//     spelling AND standalone kernel are `metal::fma` in the operand type
+//     (half fma native for f16, never through float), with broadcasting
+//     like the other ternary ops;
+//   * the guard: METALJAX_MLX_HAS_FMA, derived from MLX's own MLX_HAS_FMA
+//     at the top of this header (mlx/ops.h defines it beside the
+//     declaration, so the symbol and the switch cannot disagree);
+//     METALJAX_FMA=kernel takes the kernel path at run time instead;
+//   * the paths that change: `LowerFma` takes kFmaMlx for f32 once
+//     `prove_mlx_fma` has proven mx::fma (standalone and fused inside an
+//     mx::compile graph), else falls back to the kernel and its proof (f16
+//     stays on kFmaKernel until a probe of mx::fma on half, inside an
+//     mx::compile graph, shows one rounding);
+//     `step_elementwise` kFma calls mx::fma; msl_scan is unchanged (its
+//     kernels spell `metal::fma` themselves).  Expected gain: every fma of
+//     a jax 0.12.1 polynomial (erfc 10, exact gelu 10, erf_inv 8, ndtr 27,
+//     i0e 11, polyval one per coefficient) stops being its own dispatch.
+//   kFmaMlx     MLX's own fused primitive `mx::fma` -- compiled in only with
+//               METALJAX_MLX_HAS_FMA (the vendored MLX's fma branch); it
+//               fuses into mx::compile graphs like any elementwise op.
+//   kFmaUnfused a * b + c, two roundings (METALJAX_FMA=unfused): NOT
+//               XLA:CPU's answer; up to 1 ULP per op, so jax.random.normal
+//               and every polynomial special function stop being
+//               bit-identical to the CPU backend.
+//   kFmaKernel  the plugin's own one-op Metal kernel (`metal::fma`), exact,
+//               f32 and (native half) f16, proven per dtype at lowering
+//               (`prove_fma_kernel`); one dispatch per op that does not fuse
+//               with its neighbours.
+enum FmaMode : int64_t { kFmaMlx = 0, kFmaUnfused = 1, kFmaKernel = 2 };
+// Build and probe the exact fma kernel for `dt` (f32 / f16; bf16 is never a
+// candidate), synchronously, once per dtype, outside any trace.  kFailed: it
+// would not build or did not round once (cached; the lowering declines, or
+// takes the unfused spelling only when METALJAX_FMA=unfused asked for it).
+// kOom: the probe ran out of memory -- NOT cached, and the lowering answers
+// RESOURCE_EXHAUSTED, never a decline.
+enum class FmaProof { kProven, kFailed, kOom };
+FmaProof prove_fma_kernel(mx::Dtype dt);
+// kFmaMlx's first-use proof (ops_elementwise.cc): MLX's `mx::fma` on f32,
+// standalone AND fused inside an mx::compile graph, once per process, outside
+// any trace; the same three outcomes (kFailed cached: the lowering falls back
+// to the kernel and its proof; kOom not cached: RESOURCE_EXHAUSTED).  Always
+// kFailed in a build without METALJAX_MLX_HAS_FMA (an MLX without
+// MLX_HAS_FMA), and for any dtype but f32 (it never reads METALJAX_FMA:
+// under =kernel LowerFma does not call it)
+// (f16 stays on the kernel).
+FmaProof prove_mlx_fma(mx::Dtype dt);
+
 bool is_bool(const mx::Dtype& d);
 bool is_float(const mx::Dtype& d);
 bool is_complex(const mx::Dtype& d);
@@ -245,6 +324,14 @@ mx::array scatter_add_wide(const mx::array& a,
                            const std::vector<mx::array>& idx,
                            const mx::array& u, const std::vector<int>& axes);
 mx::array total_order_key(const mx::array& x);
+// An integer index (gather / scatter start component, dynamic-slice start)
+// as int32 for the clamps and bounds tests that follow it, with every value
+// outside int32's range SATURATED rather than wrapped: a uint32 / uint64
+// index >= 2^31 becomes INT32_MAX (past every bound, so a gather clamps it to
+// the last element and a scatter drops it, as XLA does), an int64 one beyond
+// either end its end.  int32 and the narrower types are the plain cast, the
+// node the hot path always had (ops_index.cc).
+mx::array index_as_int32(const mx::array& v);
 
 // The complex64 rearrangements (C99 Annex G where MLX's kernels are naive).
 mx::array make_complex(mx::array re, mx::array im);

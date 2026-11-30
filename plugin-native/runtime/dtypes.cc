@@ -131,12 +131,13 @@ bool is_emulated(int64_t code) {
 // float32 bits -> f8E8M0FNU code, uint32 in and out: the plugin's
 // metal_dtypes.cc `E8m0Code` (whose header states the rule and how it was
 // checked), op for op -- 0xFF for 0 and for everything from 0x7F400000 up
-// (every sign bit included), else (u + 0x400000 - [u < 0x800000]) >> 23.
+// (every sign bit included), else (u + (u < 0x800000 ? 0x200000 :
+// 0x400000)) >> 23 (XLA:CPU's subnormal rounding point since jax 0.12.1).
 // The add can wrap only above 0xFFC00000, which the NaN arm discards.
 mx::array e8m0_code(const mx::array& u) {
   auto u32 = [](uint32_t v) { return mx::array(v, mx::uint32); };
   const mx::array round = mx::where(mx::less(u, u32(0x00800000)),
-                                    u32(0x003FFFFF), u32(0x00400000));
+                                    u32(0x00200000), u32(0x00400000));
   const mx::array code = mx::right_shift(mx::add(u, round), u32(23));
   const mx::array nan = mx::logical_or(
       mx::equal(u, u32(0)), mx::greater_equal(u, u32(0x7F400000)));
@@ -254,7 +255,24 @@ mx::array quantize_emulated(const mx::array& x, int64_t code) {
   // NaN to a zero, which is what the host transfer does. (Do NOT substitute
   // a literal -0 here -- MLX bakes scalar constants into its fused kernels
   // and the sign of a zero does not survive that.)
-  q = mx::where(isnan, f, q);
+  //
+  // Except f4E2M1FN, whose convert XLA:CPU computes (jaxlib 0.12.1, measured:
+  // NaN and -NaN both -> -0; probes in the port notes): a device-side read
+  // of a converted NaN must see CPU's -0, not the NaN in storage -- since the
+  // jax 0.12.1 pin MX quantize's zero blocks reach the convert as NaN
+  // quotients (XLA:CPU no longer folds their divide, kSubnormalDivBcastFold).
+  // The -0 is the bit pattern 0x80000000 (an integer constant, which MLX
+  // bakes faithfully), not a float literal.  f6 keeps the NaN: XLA:CPU cannot
+  // compile an f6 convert at all ("Invalid bitcast i6 to i8"), so there is
+  // no reference to follow.
+  if (g.nmant == 1 && g.maxval == 6.0) {
+    q = mx::where(isnan, mx::view(mx::broadcast_to(u32(0x80000000),
+                                                   f.shape()),
+                                  mx::float32),
+                  q);
+  } else {
+    q = mx::where(isnan, f, q);
+  }
   return mx::astype(q, storage);
 }
 

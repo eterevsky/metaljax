@@ -148,9 +148,11 @@ class MetalLoadedExecutable final : public xla::PjRtLoadedExecutable {
   const xla::DeviceAssignment& device_assignment() const override {
     return device_assignment_;
   }
-  absl::Span<const LogicalDeviceIds> addressable_device_logical_ids()
-      const override {
-    return logical_ids_;
+  // XLA 97b8433b (jax 0.12.1) made this StatusOr<Span> with a default
+  // Unimplemented body; we keep answering it (one replica, one partition).
+  absl::StatusOr<absl::Span<const LogicalDeviceIds>>
+  addressable_device_logical_ids() const override {
+    return absl::Span<const LogicalDeviceIds>(logical_ids_);
   }
   absl::Span<xla::PjRtDevice* const> addressable_devices() const override {
     return devices_;

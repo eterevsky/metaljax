@@ -67,17 +67,20 @@ int EmulatedBits(int kind);
 float EmulatedDecode(int kind, uint8_t code);
 uint8_t EmulatedEncode(int kind, float value);
 
-// float32 BITS -> f8E8M0FNU code: ml_dtypes' cast, which is also XLA:CPU's
-// convert -- the three agree on all 2^32 patterns (~/.cache/metaljax-bench/
-// logs/jax0120/narrowfloat-fix/e8m0_exhaustive_cpu.log; the host check
-// e8m0_host_check.cc there ran a copy of this function, identical to the
-// text below when it ran).  A power of two rounds up from 1.5 * 2^k
-// (mantissa field >= 0x400000, ties up); a subnormal is 2^-127 (code 0) up
-// to and including 2^-127 itself and 2^-126 above it; zero, a sign bit (-0
-// too), an infinity, a NaN and anything from 1.5 * 2^127 up are the NaN code
-// 0xFF.  As integer arithmetic: 0xFF if u == 0 or u >= 0x7F400000 (unsigned,
-// so every negative is caught too), else (u + 0x400000 - [u < 0x800000]) >>
-// 23.  The device's copy of this rule is runtime/dtypes.cc `e8m0_code`
+// float32 BITS -> f8E8M0FNU code: XLA:CPU's convert at the jax 0.12.1 pin.
+// A power of two rounds up from 1.5 * 2^k (mantissa field >= 0x400000, ties
+// up); a SUBNORMAL is 2^-127 (code 0) below 1.5 * 2^-127 and 2^-126 from it
+// up -- the same rounding point as every other binade (mantissa field >=
+// 0x600000; measured, the CPU of jax 0.12.1 against 0.12.0.1 differs on
+// exactly the 2,097,152 positive subnormals 0x400001..0x5FFFFF plus their
+// random-spread twins, 2,097,677 of the test's 18,880,512 patterns, first-
+// contact e8m0-*.npy; XLA:CPU and ml_dtypes agreed on all 2^32 patterns at
+// 0.12.0.1, when a subnormal above 2^-127 went to 2^-126:
+// ~/.cache/metaljax-bench/logs/jax0120/narrowfloat-fix/
+// e8m0_exhaustive_cpu.log); zero, a sign bit (-0 too), an infinity, a NaN
+// and anything from 1.5 * 2^127 up are the NaN code 0xFF.  As integer
+// arithmetic: 0xFF if u == 0 or u >= 0x7F400000 (unsigned, so every negative
+// is caught too), else (u + (u < 0x800000 ? 0x200000 : 0x400000)) >> 23.  The device's copy of this rule is runtime/dtypes.cc `e8m0_code`
 // (kNarrowCodec mode 1 and the convert's `quantize_emulated`);
 // tests/test_narrow_bitcast.py holds both to XLA:CPU.
 uint8_t E8m0Code(uint32_t f32_bits);

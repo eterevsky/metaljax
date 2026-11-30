@@ -154,7 +154,7 @@ def _child(group, msl):
 
 @functools.lru_cache(maxsize=None)
 def _cpu(name):
-    return C.tree_bits(C.run(name, jax.devices("cpu")[0]))
+    return C.tree_bits(C.run(name, jax.devices("cpu")[0], ref=True))
 
 
 def _uint(a):

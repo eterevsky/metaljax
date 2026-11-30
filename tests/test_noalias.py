@@ -331,23 +331,33 @@ def test_donating_device_put_reuses_the_buffer(route):
     np.testing.assert_array_equal(metal[2], base)
 
 
-def test_donation_across_memory_kinds_is_refused():
-    """...and across memory kinds IFRT copies (CopyToMemorySpace), then
-    refuses: "Donation across different memory kinds is not implemented."
-    The source survives, on both backends."""
+def test_donation_across_memory_kinds_matches_cpu():
+    """...and across memory kinds.  Through jaxlib 0.12.0.1 IFRT copied
+    (CopyToMemorySpace) and then refused: "Donation across different memory
+    kinds is not implemented", the source surviving.  jaxlib 0.12.1 no
+    longer raises on CPU (first-contact cpu-donation-memkind.txt: no raise,
+    x not deleted) -- a jaxlib change above the plugin -- so the test now
+    holds Metal to whatever CPU does: raise or not, the source deleted or
+    not, and the copy's values."""
     base = np.arange(64, dtype=np.float32)
 
     def run(b):
         d = _dev(b)
         x = _put(base, d)
-        with pytest.raises(jax.errors.JaxRuntimeError,
-                           match="Donation across different memory kinds"):
-            jax.device_put(x, _sharding(d, "pinned_host"), donate=True)
-        return x.is_deleted(), _read(x)
+        try:
+            y = jax.device_put(x, _sharding(d, "pinned_host"), donate=True)
+            raised, val = None, np.asarray(y)
+        except jax.errors.JaxRuntimeError as e:
+            raised, val = str(e).split("\n")[0], None
+        return raised, x.is_deleted(), (_read(x) if not x.is_deleted()
+                                        else None), val
 
     cpu, metal = _both(run)
-    assert cpu[0] is metal[0] is False
-    np.testing.assert_array_equal(metal[1], base)
+    assert metal[0] == cpu[0] and metal[1] == cpu[1], (metal[:2], cpu[:2])
+    if cpu[2] is not None:
+        np.testing.assert_array_equal(metal[2], base)
+    if cpu[3] is not None:
+        np.testing.assert_array_equal(metal[3], base)
 
 
 # --- the copy is resident -------------------------------------------------------

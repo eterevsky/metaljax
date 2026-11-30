@@ -1,33 +1,37 @@
 # Bazel workspace for the fully-native metaljax PJRT plugin (Stage 2).
 #
-# The XLA dependency is a *local* checkout (metaljax/xla-d8679698), pinned to
-# the exact commit jax 0.12.0 / 0.12.0.1 use:
-# d867969800d4a8fd045505eabc65e1e66f30794f, the archive_override in
-# jax-v0.12.0.1/MODULE.bazel.  (Earlier pins stay checked out for building
-# older commits: 91888df6, jax 0.11.2's XLA, in metaljax/xla-91888df6 until
-# the jax 0.12 move; 131bf41, jax 0.11.0's, in metaljax/xla before
-# 2026-09-23.)  Using local_repository instead of tf_http_archive avoids
-# re-downloading ~500 MB and is the arrangement JAX itself documents for local
-# XLA development.
+# The XLA dependency is a *local* checkout (metaljax/xla-97b8433b), pinned to
+# the exact commit jax 0.12.1 uses:
+# 97b8433b3ed82b78b742f751d2c7f510e5d78d25, the archive_override in
+# jax-v0.12.1/MODULE.bazel (jax applies one patch to it,
+# third_party/xla/wsl_vmm_large_allocations.patch -- CUDA allocator code we
+# never build; not applied here, as d8679698's three were not).  (Earlier
+# pins stay checked out for building older commits: d8679698, jax
+# 0.12.0 / 0.12.0.1's XLA, in metaljax/xla-d8679698; 91888df6, jax 0.11.2's,
+# in metaljax/xla-91888df6; 131bf41, jax 0.11.0's, in metaljax/xla.)  Using
+# local_repository instead of tf_http_archive avoids re-downloading ~500 MB
+# and is the arrangement JAX itself documents for local XLA development.
 #
-# jax 0.12 itself is bzlmod-only (and on Bazel 9.2, which ignores WORKSPACE).
+# jax 0.12 itself is bzlmod-only (and on Bazel 9.3, which ignores WORKSPACE).
 # XLA at this pin defaults to bzlmod too but still supports WORKSPACE mode
 # behind its `--config=workspace` ("to be removed after bzlmod migration is
-# complete"; XLA CI still builds it); we stay on WORKSPACE with Bazel 8.7.0
-# (XLA's own .bazelversion) and set the same two flags that config sets
-# directly in .bazelrc.
+# complete"; XLA CI still builds it); we stay on WORKSPACE and set the same
+# two flags that config sets directly in .bazelrc.  (XLA's own .bazelversion
+# moved 8.7.0 -> 8.8.2 at this pin; .bazelversion here stays 8.7.0 until a
+# build says otherwise -- notes/jax-0.12-pin.md, the 0.12.1 port notes.)
 #
-# The load() cascade below mirrors xla-d8679698/WORKSPACE (byte-identical to
-# 91888df6's), with the Linux register_toolchains() lines and the PJRT-wheel
-# versioning repos (nightly_timestamp, rc_number) dropped: we build C++ only,
-# for macOS arm64.
+# The load() cascade below mirrors xla-97b8433b/WORKSPACE (which differs from
+# d8679698's only by a new Linux register_toolchains() line and the CCCL
+# 3.2.0 -> 3.4.0 dict), with the Linux register_toolchains() lines and the
+# PJRT-wheel versioning repos (nightly_timestamp, rc_number) dropped: we
+# build C++ only, for macOS arm64.
 # The GPU-vendor repository rules stay, as no-ops (see the note above them).
 # buildifier: disable=load-on-top
 workspace(name = "metaljax_plugin_native")
 
 local_repository(
     name = "xla",
-    path = "/Users/oleg/metaljax/xla-d8679698",
+    path = "/Users/oleg/metaljax/xla-97b8433b",
 )
 
 load("@xla//:workspace4.bzl", "xla_workspace4")
@@ -43,8 +47,8 @@ load("@bazel_features//:deps.bzl", "bazel_features_deps")
 bazel_features_deps()
 
 # New at 91888df6 (mirrors XLA's WORKSPACE): rules_cc moved 0.2.0 -> 0.2.20
-# (0.2.25 at d8679698), whose WORKSPACE setup needs its compatibility proxy
-# repo created before anything loads rules_cc's cc_* rules.
+# (0.2.25 at d8679698 and 97b8433b), whose WORKSPACE setup needs its
+# compatibility proxy repo created before anything loads rules_cc's cc_* rules.
 load("@rules_cc//cc:extensions.bzl", "compatibility_proxy_repo")
 
 compatibility_proxy_repo()
@@ -121,10 +125,10 @@ load(
     "@rules_ml_toolchain//gpu/cuda:cuda_redist_versions.bzl",
     "REDIST_VERSIONS_TO_BUILD_TEMPLATES",
 )
-load("@xla//third_party/cccl:workspace.bzl", "CCCL_3_2_0_DIST_DICT", "CCCL_GITHUB_VERSIONS_TO_BUILD_TEMPLATES")
+load("@xla//third_party/cccl:workspace.bzl", "CCCL_3_4_0_DIST_DICT", "CCCL_GITHUB_VERSIONS_TO_BUILD_TEMPLATES")
 
 cuda_redist_init_repositories(
-    cuda_redistributions = CUDA_REDISTRIBUTIONS | CCCL_3_2_0_DIST_DICT,
+    cuda_redistributions = CUDA_REDISTRIBUTIONS | CCCL_3_4_0_DIST_DICT,
     redist_versions_to_build_templates = REDIST_VERSIONS_TO_BUILD_TEMPLATES | CCCL_GITHUB_VERSIONS_TO_BUILD_TEMPLATES,
 )
 

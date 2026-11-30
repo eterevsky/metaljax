@@ -179,9 +179,9 @@ uint8_t EmulatedEncode(int kind, float value) {
 
 uint8_t E8m0Code(uint32_t u) {
   // The header has the rule; `u < 0x800000` is the zero exponent field, where
-  // the rounding point moves from 1.5 * 2^k to just above 2^-127.
+  // the rounding point is 1.5 * 2^-127 (mantissa 0x600000).
   if (u == 0 || u >= 0x7F400000u) return 0xFF;
-  return static_cast<uint8_t>((u + (u < 0x800000u ? 0x3FFFFFu : 0x400000u)) >>
+  return static_cast<uint8_t>((u + (u < 0x800000u ? 0x200000u : 0x400000u)) >>
                               23);
 }
 

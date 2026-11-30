@@ -403,12 +403,10 @@ def test_f32_to_f4_rounds_once():
                                   xs.astype(F4).view(np.uint8) & 0xF)
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "known, a CPU-side difference: inside a loop body XLA:CPU converts f32 "
-    "to f4E2M1FN through f16 and rounds twice (-2.50016 -> f16 -2.5, a tie "
-    "-> -2), where the f32 value rounds once to -3 (ml_dtypes, Metal, and "
-    "XLA:CPU itself outside a loop); it reaches an mxfp4 quantize's codes in "
-    "a scan as 1-code differences when x / scale lands there"))
+# (A strict xfail through jax 0.12.0.1: inside a loop body XLA:CPU converted
+# f32 to f4E2M1FN through f16 and rounded twice.  XLA:CPU at the jax 0.12.1
+# pin rounds once there too -- the test XPASSed on first contact -- so it is a
+# plain test again.)
 def test_f32_to_f4_in_a_scan_matches_cpu():
     # ~/.cache/metaljax-bench/logs/jax0120/narrowfloat/round4/
     # cpu_f4_rounding-cpu.log
@@ -551,11 +549,10 @@ def test_cpu_changes_moved_f8_nans(form):
     check_bits(_MOVES[form][0], E5_MOVED.view(E5), np.int32(1))
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "known, older than the bitcast, per element: a NaN converted to "
-    "f4E2M1FN stays a NaN in the device's float16 storage, so a device-side "
-    "read sees NaN where XLA:CPU's convert gives -0 (the host transfer and "
-    "the encode table give a zero)"))
+# (A strict xfail through 0.12.0: a converted NaN stayed NaN in the f4
+# storage.  Since the jax 0.12.1 pin the convert writes XLA:CPU's -0 for it
+# (runtime/dtypes.cc quantize_emulated), because MX quantize's zero blocks now
+# reach the convert as NaN quotients.)
 def test_f4_nan_read_on_device_is_cpus_zero():
     x = np.array([np.nan, -np.nan, 1.0, 2.5], np.float32)
     check_bits(lambda x: x.astype(F4).astype(jnp.float32), x)
@@ -716,9 +713,16 @@ def test_scaled_dot_general_zero_blocks(mode, dtype):
         assert len(got) == len(want)
         for g, w in zip(got, want):
             g, w = g.astype(np.float32), w.astype(np.float32)
-            assert np.isfinite(w).all()
-            assert np.isfinite(g).all(), f"{int((~np.isfinite(g)).sum())} non-finite"
-            np.testing.assert_allclose(g, w, rtol=1e-5, atol=1e-4)
+            # the same non-finite elements as XLA:CPU (`_close` says why)
+            fin = np.isfinite(w)
+            assert np.array_equal(np.isfinite(g), fin), (
+                f"{int((np.isfinite(g) != fin).sum())} finite on one side")
+            # ...and the same KIND of non-finite: NaN, +inf, -inf (round-2
+            # review T5: a Metal inf where CPU has NaN used to pass)
+            np.testing.assert_array_equal(np.isnan(g), np.isnan(w))
+            np.testing.assert_array_equal(np.isposinf(g), np.isposinf(w))
+            np.testing.assert_array_equal(np.isneginf(g), np.isneginf(w))
+            np.testing.assert_allclose(g[fin], w[fin], rtol=1e-5, atol=1e-4)
 
 
 def test_divide_by_the_subnormal_constant_folds_like_cpu():
@@ -870,13 +874,8 @@ def test_divide_by_a_subnormal_xla_cpu_does_not_fold():
         a, z)
 
 
-_P7P8 = pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "known, Metal-favoured, left so pending Oleg's call (recommended, with "
-    "the scan carry): XLA turns a reshape of a broadcast scalar, or a transpose "
-    "of a broadcast, into a broadcast it sinks with the divisor's -- a "
-    "run-time divide by its flushed 2^-127, inf / NaN -- where the fold "
-    "multiplies; following it would also make the MX gradient through a "
-    "zero broadcast-scalar cotangent NaN like XLA:CPU's"))
+# (_P7P8 was a strict xfail through 0.12.0, a Metal-favoured fold.  The
+# broadcast fold is off since the pin: Metal divides at run time as CPU does.)
 
 
 def _dividends_xla_turns_into_broadcasts():
@@ -896,7 +895,6 @@ def _dividends_xla_turns_into_broadcasts():
     }
 
 
-@_P7P8
 @pytest.mark.parametrize("form", list(_dividends_xla_turns_into_broadcasts()))
 def test_a_dividend_xla_turns_into_a_broadcast(form):
     # XLA:CPU's side is held outside the xfail (pytest.fail is no
@@ -909,12 +907,44 @@ def test_a_dividend_xla_turns_into_a_broadcast(form):
     check_bits(f, *args)
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "known, per element (Metal's flush-to-zero), not the fold's: a "
-    "subnormal divisor XLA cannot see as a constant either (behind an "
-    "optimization_barrier) is a run-time divide on both sides; captured "
-    "into a scan, XLA:CPU's generated code divides by it exactly where "
-    "Metal flushes it (inf / NaN for CPU's finite x * 2^127)"))
+def _constant_dividends():
+    # Compile-time-constant dividends that are NOT a broadcast at the divide
+    # (round-2 review N1): XLA:CPU 0.12.1 folds `c / select(p, C, y)` for
+    # them (finite), as Metal 0.12.0 did; the port's first narrowed rule
+    # looked only through a broadcast chain and divided them literally (64
+    # of 128 inf).
+    C = np.float32(2.0 ** -127)
+    rng = np.random.default_rng(0)
+    z = np.abs(rng.standard_normal(4)).astype(np.float32)
+    z[0] = 0
+    z[3] = 0
+    W = lambda z: jnp.where(z == 0, C, z)  # noqa: E731
+    SPL = np.full((4, 32), 0.5, np.float32)   # 512 B: stays an inlined splat
+    return {
+        "splat_constant": (lambda z: SPL / W(z)[:, None], (z,)),
+        "reshape_of_a_broadcast_constant": (
+            lambda z: jnp.reshape(jnp.full((128,), 0.5), (4, 32)) /
+            W(z)[:, None], (z,)),
+        "transpose_of_a_broadcast_constant": (
+            lambda z: jnp.full((32, 4), 0.5).T / W(z)[:, None], (z,)),
+    }
+
+
+@pytest.mark.parametrize("form", list(_constant_dividends()))
+def test_a_constant_dividend_that_is_not_a_broadcast_folds(form):
+    f, args = _constant_dividends()[form]
+    with jax.default_device(jax.devices("cpu")[0]):
+        cpu = np.asarray(jax.jit(f)(*args))
+    if not np.isfinite(cpu).all():
+        pytest.fail(f"XLA:CPU changed: {int((~np.isfinite(cpu)).sum())} "
+                    "non-finite")
+    check_bits(f, *args)
+
+
+# (A strict xfail through jax 0.12.0.1: XLA:CPU's generated code divided by
+# the barriered 2^-127 exactly where Metal flushes it.  jaxlib 0.12.1's CPU
+# flushes it too -- inf / NaN on both sides, the test XPASSed on first
+# contact -- so it is a plain test again.)
 def test_barriered_subnormal_divisor_in_a_loop():
     x = np.array([0, -0.0, 0.5, -0.25], np.float32)
     check_bits(lambda xs: (lambda c0: lax.scan(
@@ -1023,9 +1053,9 @@ def _outside_dividend_forms():
 
 @pytest.mark.parametrize("form", list(_outside_dividend_forms()))
 def test_a_broadcast_dividend_from_outside_the_region_folds(form):
+    # (Through 0.12.0 XLA:CPU folded these, finite, and so did Metal.  Since
+    # the pin CPU divides at run time and Metal's plain divide matches it.)
     f, args = _outside_dividend_forms()[form]
-    cpu = [np.asarray(o) for o in jax.tree.leaves(_cpu_jit(f, *args))]
-    assert _FINITE(cpu)
     check_bits(f, *args)
 
 
@@ -1127,14 +1157,13 @@ def test_divide_by_a_subnormal_select_out_of_reach(form):
     # loop forms to NaN; 6af424e0 ran the constant-predicate ones to NaN and
     # declined loop_in_cond and while_cond, which XLA:CPU does not fold).
     # Elsewhere the plain divide is CPU's own, bit for bit.
-    f, args, folds, cpu_shows = _out_of_reach_forms()[form]
-    cpu = [np.asarray(o) for o in jax.tree.leaves(_cpu_jit(f, *args))]
-    assert cpu_shows(cpu), cpu
-    if folds:
-        msg = _declined(f, *args)
-        assert "UNIMPLEMENTED" in msg and _OUT_OF_REACH in msg, msg
-    else:
-        check_bits(f, *args)
+    # Since the jax 0.12.1 pin XLA:CPU no longer brings 1/B to a select out
+    # of reach (the rewrite needs fast math): it divides at run time by the
+    # flushed constant, NaN / inf, and the plain divide here is the same --
+    # the decline that guarded the folding forms is off
+    # (METALJAX_SUBNORMAL_DIV_DECLINE=1 restores it).
+    f, args, _, _ = _out_of_reach_forms()[form]
+    check_bits(f, *args)
 
 
 def _mx_stack(dtype):
@@ -1212,10 +1241,19 @@ def _close(got, want, half):
     for g, w in zip(got, want):
         g, w = np.asarray(g).astype(np.float32), np.asarray(w).astype(
             np.float32)
-        assert np.isfinite(w).all()
-        assert np.isfinite(g).all(), f"{int((~np.isfinite(g)).sum())} non-finite"
-        np.testing.assert_allclose(g, w, rtol=1e-2 if half else 1e-5,
+        # Since the jax 0.12.1 pin XLA:CPU divides an MX zero block by its
+        # flushed 2^-127 at run time (NaN / inf; the A / broadcast(B) rewrite
+        # needs fast math), and so does Metal: the non-finite elements must
+        # be the same ones, the rest CPU's values.
+        fin = np.isfinite(w)
+        assert np.array_equal(np.isfinite(g), fin), (
+            f"{int((np.isfinite(g) != fin).sum())} elements finite on one "
+            "side only")
+        np.testing.assert_allclose(g[fin], w[fin], rtol=1e-2 if half else 1e-5,
                                    atol=1e-2 if half else 1e-4)
+        np.testing.assert_array_equal(np.isnan(g), np.isnan(w))
+        np.testing.assert_array_equal(np.isposinf(g), np.isposinf(w))
+        np.testing.assert_array_equal(np.isneginf(g), np.isneginf(w))
 
 
 def _cpu(f, *args):
@@ -1309,16 +1347,12 @@ def test_scaled_dot_general_scan_over_layers_value_and_grad(mode, dtype):
            dtype != np.float32)
 
 
-_SCAN_SINKING = pytest.mark.xfail(strict=True, reason=(
-    "known, Metal-favoured, pending Oleg's call: XLA:CPU does not sink a "
-    "broadcast-of-constant loop invariant (WhileLoopConstantSinking with "
-    "sink_broadcast_of_constants=false), so its scan divides by the flushed "
-    "2^-127 at run time (NaN) where metaljax's fold sees through the carry "
-    "and is finite"))
 
 
-@pytest.mark.parametrize("mode", [pytest.param("mxfp8", marks=_SCAN_SINKING),
-                                  "mxfp4"])
+# (_SCAN_SINKING was a strict xfail on mxfp8 through 0.12.0: the fold made
+# Metal's scan finite where CPU's was NaN.  The broadcast fold is off since
+# the jax 0.12.1 pin, so Metal's scan gives CPU's NaN: a plain test again.)
+@pytest.mark.parametrize("mode", ["mxfp8", "mxfp4"])
 @pytest.mark.parametrize("dtype", [np.float32, ml_dtypes.bfloat16])
 def test_scan_over_layers_value_and_grad_vs_cpus_own_scan(mode, dtype):
     # Metal's scan against XLA:CPU's OWN scan, NaNs compared as values: the
@@ -1336,11 +1370,7 @@ def test_scan_over_layers_value_and_grad_vs_cpus_own_scan(mode, dtype):
             atol=1e-2 if dtype != np.float32 else 1e-4, equal_nan=True)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "the same known, Metal-favoured deviation as the MX scan (pending "
-    "Oleg's call): jax's value_and_grad hoists the select's broadcast 2^-127 "
-    "arm out of the forward scan as an invariant carry, which XLA:CPU does "
-    "not sink"))
+# (A strict xfail through 0.12.0, the scan deviation above; plain since the pin.)
 def test_value_and_grad_hoists_the_constant_arm_out_of_a_scan():
     # Plain f32, review-4 P32g: the dividend AND the select's C arm are
     # invariant carries of the forward scan (jax's residuals).  0946b827
@@ -1363,16 +1393,19 @@ def test_value_and_grad_hoists_the_constant_arm_out_of_a_scan():
 
     f = jax.value_and_grad(loss, argnums=0)
     cpu = [np.asarray(o) for o in jax.tree.leaves(_cpu_jit(f, h0, w1, zs))]
-    if not np.isnan(cpu[0]):
-        pytest.fail(f"XLA:CPU's scan changed: {cpu[0]}")
-    if not _FINITE(run_metal(f, h0, w1, zs)):
-        pytest.fail("Metal's scan is not finite")
+    assert np.isnan(cpu[0]), f"XLA:CPU's scan changed: {cpu[0]}"
     check_bits(f, h0, w1, zs)
 
 
 # ------------------------------------------ the fold under an explicit mesh
 
-_MESHES = ["explicit", "set_mesh", "shardy_off"]
+# ("shardy_off" -- the Shardy partitioner off, values in `custom_call
+# @Sharding` -- is gone: jax 0.12.1 made jax_use_shardy_partitioner a no-op,
+# "Shardy is now always enabled" (config.py), and jax emits no @Sharding
+# custom call any more, so the variant only re-ran set_mesh.  Removed rather
+# than rewritten: a module jax can no longer emit; the plugin's look-through
+# of @Sharding stays in metal_alias.h, untested from here -- port notes.)
+_MESHES = ["explicit", "set_mesh"]
 
 
 def _on_mesh(f, args, how, dev):
@@ -1380,26 +1413,17 @@ def _on_mesh(f, args, how, dev):
     by default (`jax.make_mesh`: Explicit axes): its inputs placed on the
     mesh ("explicit"), or also traced under `jax.set_mesh` ("set_mesh").
     jax then wraps nearly every value in `sdy.sharding_constraint` -- the
-    select's arms, the select and each broadcast before the divide -- or,
-    with the Shardy partitioner off ("shardy_off"), in `custom_call
-    @Sharding`."""
+    select's arms, the select and each broadcast before the divide."""
     from jax.sharding import NamedSharding, PartitionSpec as P
     mesh = jax.make_mesh((1,), ("x",), devices=[dev])
-    shardy = jax.config.jax_use_shardy_partitioner
-    try:
-        if how == "shardy_off":
-            jax.config.update("jax_use_shardy_partitioner", False)
-        if how in ("set_mesh", "shardy_off"):
-            with jax.set_mesh(mesh):
-                xs = [jax.device_put(a, NamedSharding(mesh, P()))
-                      for a in args]
-                out = jax.jit(f)(*xs)
-        else:
+    if how == "set_mesh":
+        with jax.set_mesh(mesh):
             xs = [jax.device_put(a, NamedSharding(mesh, P())) for a in args]
             out = jax.jit(f)(*xs)
-        return [np.asarray(o) for o in jax.tree.leaves(out)]
-    finally:
-        jax.config.update("jax_use_shardy_partitioner", shardy)
+    else:
+        xs = [jax.device_put(a, NamedSharding(mesh, P())) for a in args]
+        out = jax.jit(f)(*xs)
+    return [np.asarray(o) for o in jax.tree.leaves(out)]
 
 
 def _mesh_pair(f, args, how):
@@ -1497,14 +1521,15 @@ def test_scan_over_layers_value_and_grad_under_a_mesh(mode, how):
 def test_out_of_reach_declines_under_a_mesh(form, how):
     # ...and the select made outside the region still DECLINES there, not
     # NaN (6af424e0: 32 of 128 NaN for the scan, where CPU is finite).
+    # ...the same on a mesh: no decline, XLA:CPU's run-time divide.
     from helpers import metal_device
-    f, args, folds, _ = _out_of_reach_forms()[form]
-    assert folds
-    assert _FINITE(_on_mesh(f, args, how, jax.devices("cpu")[0]))
-    with pytest.raises(Exception) as exc:
-        _on_mesh(f, args, how, metal_device())
-    assert "UNIMPLEMENTED" in str(exc.value) and _OUT_OF_REACH in str(
-        exc.value), str(exc.value)
+    f, args, _, _ = _out_of_reach_forms()[form]
+    got = _on_mesh(f, args, how, metal_device())
+    want = _on_mesh(f, args, how, jax.devices("cpu")[0])
+    for g, w in zip(got, want):
+        np.testing.assert_array_equal(np.isnan(g), np.isnan(w))
+        m = ~np.isnan(w)
+        np.testing.assert_array_equal(g[m], w[m])
 
 
 # The fold's own path, read off the tape: METALJAX_DUMP_TAPE prints every
@@ -1601,31 +1626,33 @@ def _folded(frame):
 
 
 @pytest.mark.parametrize("form", ["scan", "scan_mesh", "outside_dividend"])
-def test_the_fold_is_taken_inside_a_loop_body(form):
-    # In a scan body: the region's tape holds the fold's `1 / y` select and
-    # no divide by the broadcast -- under a mesh too, where every value the
-    # fold walks is wrapped in sdy.sharding_constraint, and with a dividend
-    # broadcast made outside the body (0946b827 divided there).  With
-    # METALJAX_SUBNORMAL_DIV_FOLD=0 the body divides literally again (the
-    # A/B switch works).
+def test_no_broadcast_fold_inside_a_loop_body(form):
+    # Since the jax 0.12.1 pin a run-time dividend over `broadcast(select(p,
+    # C, y))` divides literally (XLA:CPU does too: the A / broadcast(B)
+    # rewrite needs fast math) -- in a scan body, under a mesh, and with the
+    # dividend made outside the body.  METALJAX_SUBNORMAL_DIV_BCAST_FOLD=1
+    # brings 0.12.0's fold back (the A/B switch works).
     on = [f for f in _frames(_tape(form)) if any(
         op == "stablehlo.divide" for op, _, _ in f)]
-    assert on and all(_folded(f) for f in on), on
+    assert on and not any(_folded(f) for f in on), on
     if form != "scan":
         return
-    off = [f for f in _frames(_tape("scan", METALJAX_SUBNORMAL_DIV_FOLD="0"))
+    old = [f for f in _frames(_tape("scan",
+                                    METALJAX_SUBNORMAL_DIV_BCAST_FOLD="1"))
            if any(op == "stablehlo.divide" for op, _, _ in f)]
-    assert off and not any(_folded(f) for f in off), off
+    assert old and all(_folded(f) for f in old), old
 
 
 def test_the_fold_keeps_a_counted_loop_off_the_msl_kernel():
     # A counted while of elementwise ops is msl_scan's: the kernel would
     # divide by Metal's flushed 2^-127, so the plan declines it and the
     # interpreted body -- folded -- runs instead.
+    # (The decline outlived the broadcast fold: it still keeps such a loop on
+    # the interpreted body, which no longer folds the select form -- a cost,
+    # not a value difference: both divide by the flushed constant now.)
     log = _tape("while_loop")
     assert "msl_scan: not eligible (an f32 divide by a subnormal constant)" \
         in log, log[-3000:]
-    assert any(_folded(f) for f in _frames(log))
     off = _tape("while_loop", METALJAX_SUBNORMAL_DIV_FOLD="0")
     assert "an f32 divide by a subnormal constant" not in off
 
@@ -1657,10 +1684,12 @@ def test_the_fold_keeps_a_kernel_input_divisor_off_the_msl_kernel():
     assert "subnormal constant input" not in off
 
 
-def test_the_kill_switch_turns_the_decline_off():
-    # METALJAX_SUBNORMAL_DIV_FOLD=0 is 0.11.9's lowering: the out-of-reach
-    # form runs (to the flushed constant's inf / NaN) instead of declining.
-    on = _tape("out_of_reach", rc=1)
-    assert _OUT_OF_REACH in on, on[-3000:]
-    off = _tape("out_of_reach", METALJAX_SUBNORMAL_DIV_FOLD="0")
-    assert _OUT_OF_REACH not in off and "[result]" in off, off[-3000:]
+def test_the_decline_is_off_and_its_switch_restores_it():
+    # Since the jax 0.12.1 pin the out-of-reach form runs (to XLA:CPU's own
+    # run-time inf / NaN) instead of declining; METALJAX_SUBNORMAL_DIV_DECLINE=1
+    # with METALJAX_SUBNORMAL_DIV_BCAST_FOLD=1 restores 0.12.0's decline.
+    on = _tape("out_of_reach")
+    assert _OUT_OF_REACH not in on and "[result]" in on, on[-3000:]
+    old = _tape("out_of_reach", rc=1, METALJAX_SUBNORMAL_DIV_DECLINE="1",
+                METALJAX_SUBNORMAL_DIV_BCAST_FOLD="1")
+    assert _OUT_OF_REACH in old, old[-3000:]

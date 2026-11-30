@@ -947,6 +947,8 @@ const absl::flat_hash_set<std::string>& RowLocalNames() {
       "stablehlo.shift_right_arithmetic", "stablehlo.shift_right_logical",
       "stablehlo.sign", "stablehlo.sine", "stablehlo.sqrt",
       "stablehlo.subtract", "stablehlo.tanh", "stablehlo.xor",
+      // StableHLO 1.23 / 1.24 (jax 0.12.1): elementwise like the rest.
+      "stablehlo.exp2", "stablehlo.log2", "stablehlo.fma",
       // ...and the seven whose leading axis survives under a condition
       // `RowSource::DemandOp` checks before it narrows anything.
       "stablehlo.reshape", "stablehlo.broadcast_in_dim", "stablehlo.slice",

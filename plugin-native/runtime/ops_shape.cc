@@ -459,7 +459,7 @@ bool Program::step_shape(const Entry& e,
       }
       auto raw_start = [&](int64_t axis) {
         return mx::reshape(
-            mx::astype(in(first + static_cast<size_t>(axis)), mx::int32),
+            index_as_int32(in(first + static_cast<size_t>(axis))),
             mx::Shape{});
       };
       std::vector<int> ax;
@@ -527,8 +527,7 @@ bool Program::step_shape(const Entry& e,
       const mx::array& sel = in(2);
       for (int64_t d = 0; d < nd; d++) {
         mx::array raw = mx::reshape(
-            mx::astype(in(3 + static_cast<size_t>(d)), mx::int32),
-            mx::Shape{});
+            index_as_int32(in(3 + static_cast<size_t>(d))), mx::Shape{});
         mx::array clipped = mx::clip(mx::broadcast_to(raw, bound.shape()),
                                      mx::array(0, mx::int32), bound);
         acc = mx::add(

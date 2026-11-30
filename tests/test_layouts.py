@@ -916,8 +916,27 @@ def test_memory_kinds_keep_layout():
             np.testing.assert_array_equal(np.asarray(c), x)
         return rec
 
-    cpu, metal = _both(run)
-    assert metal == cpu
+    # jaxlib 0.12.1's CPU refuses the pinned_host -> device copy of a laid-out
+    # array ("UNIMPLEMENTED: Unsupported layout used for PjRt CPU buffers:
+    # {0,1:S(5)}", first-contact cpu-layout-probe.txt) where 0.12.0.1's ran
+    # it; Metal keeps running it.  Not followed (refusing a copy that works
+    # is no parity worth having): Metal is held to CPU where CPU answers, and
+    # to the 0.12.0.1 CPU's answer -- the same layouts, the values -- where it
+    # no longer does.
+    cpu = []
+    with jax.default_device(_dev("cpu")):
+        try:
+            cpu = run("cpu")
+        except jax.errors.JaxRuntimeError as e:
+            assert "Unsupported layout used for PjRt CPU buffers" in str(e)
+    with jax.default_device(_dev("metal")):
+        metal = run("metal")
+    if cpu:
+        assert metal == cpu
+    else:
+        for a, c, can, kind, _ in metal:
+            assert a == c == can == (1, 0), metal
+        assert [r[3] for r in metal] == ["pinned_host", "device"]
 
 
 # --- the compiled text's entry layout ----------------------------------------
@@ -946,7 +965,14 @@ def test_compiled_text_reports_layouts():
         return _entry(c.as_text())
 
     cpu, metal = _both(run)
-    assert metal == cpu, (metal, cpu)
+    # The first result asked for {0,1}.  XLA:CPU 0.12.0.1 reported it; 0.12.1's
+    # reports {1,0} -- it no longer honours a requested non-default output
+    # layout (first-contact cpu-layout-probe.txt).  Not followed: Metal hands
+    # back the layout the program asked for, as 0.12.0.1's CPU did; every
+    # other field must equal CPU's.
+    want = "(f32[4,6]{0,1}, f32[4,6]{1,0})->(f32[6,4]{0,1}, f32[4,6]{1,0})"
+    assert metal == want, (metal, cpu)
+    assert cpu in (want, want.replace("f32[6,4]{0,1}", "f32[6,4]{1,0}")), cpu
 
 
 def test_compiled_text_with_shardy_and_host_memory():

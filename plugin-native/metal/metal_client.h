@@ -97,7 +97,7 @@ class MetalMemorySpace final : public xla::PjRtMemorySpace {
   absl::string_view kind_;
   int kind_id_;
   std::string debug_string_;
-  xla::PjRtMemorySpaceCApiDelegator capi_delegator_{this};
+  xla::PjRtMemorySpaceCApiDelegator capi_delegator_;
 };
 
 class MetalDevice final : public xla::PjRtDevice {

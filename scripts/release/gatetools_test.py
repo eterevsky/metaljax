@@ -2163,7 +2163,10 @@ def _wheel(path, ep=None, requires=None, tag=None):
         z.writestr(f"{di}/METADATA", "Metadata-Version: 2.4\nName: metaljax\n"
                    "Version: 0.12.0\n" + "".join(
                        f"Requires-Dist: {x}\n" for x in (requires or [
-                           "jax<0.12.1,>=0.12.0", "jaxlib<0.12.1,>=0.12.0",
+                           d for d in __import__("tomllib").loads((
+                               ROOT / "pyproject.toml").read_text())[
+                               "project"]["dependencies"]
+                           if d.startswith(("jax>", "jaxlib>"))] + [
                            "numpy", "ml-dtypes"])))
         z.writestr(f"{di}/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: false\n"
                    f"Tag: py3-none-{tag}\n")

@@ -12,7 +12,8 @@ load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 # the *calling* package's repository -- i.e. against this workspace, where
 # //xla/tsl/... does not exist.  This is the same list from
 # xla/xla.default.bzl, re-spelled with @xla// / @tsl// prefixes; diff it
-# against XLA's whenever the pin moves.  (Last diffed at d8679698: upstream
+# against XLA's whenever the pin moves.  (Last diffed at 97b8433b: identical
+# to d8679698's.  At d8679698: upstream
 # dropped memory_space_assignment_proto_cc_impl, now an empty placeholder
 # target, and so do we; the rest is identical.  Upstream spells env_impl
 # "@tsl//tsl/platform:env_impl", but that is a deps-only cc_library wrapping
