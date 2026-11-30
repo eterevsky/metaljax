@@ -560,8 +560,8 @@ executes on the Metal device through plain `jax.numpy`.
    geomean vs fp32; `notes/topconfs16k-sweep-2026-08-22.md`) and the
    16-bit scatter-add fix.
 24. ✅ **jax 0.12 move → metaljax 0.12.0, RELEASED (0.12.0 = rc2, chosen
-   by Oleg 2026-11-27; on PyPI since 2026-11-29 on his go-ahead; the tag
-   and the push are his).** Pin
+   by Oleg 2026-11-27; on PyPI since 2026-11-29 on his go-ahead; tagged
+   v0.12.0 and pushed 2026-11-30).** Pin
    jax/jaxlib 0.12.0.1 (XLA d8679698, PJRT C API 0.116, VHLO 1.22;
    `notes/jax-0.12-pin.md`); the gap to stock jax 0.12.0.1 measured and
    closed item by item (`notes/gap-vs-jax-0.12.0.1-2026-11-11.md`); the
@@ -602,9 +602,12 @@ executes on the Metal device through plain `jax.numpy`.
    publish 0.12.0 publicly."), one file both times, the wheel built at
    4e8a8fc from the rc2 bundle (sha256 1777e13f…f726); fresh installs
    from PyPI checked on Python 3.12 / 3.13 / 3.14 here and on the mini
-   (macOS 26.6.2). The tag belongs on 4e8a8fc.
-   Follow-ups: the fold fix first (0.12.0.1), the allocator flush, the
-   memory-governor overhaul.
+   (macOS 26.6.2). The tag v0.12.0 is on 4e8a8fc; the main agent made it
+   and pushed main with it on 2026-11-30, on Oleg's word for that one push
+   ("Feel free to do it yourself"). The ground rule above is unchanged:
+   every later push and tag is his unless he says so again.
+   Follow-ups, now aimed at 0.12.1 (jax 0.12.1 and MLX v0.32.5): the fold
+   fix, the allocator flush, the memory-governor overhaul.
 
 ## Environment note
 - venv is **Python 3.14.4** (texmo needs PEP-649 lazy annotations; jaxlib
