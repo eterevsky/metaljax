@@ -1,0 +1,9 @@
+# Test helper modules for the jax-v0.12.1 tree (scripts/run_jax_tests.py HELPERS;
+# scripts/pytest_plugin/mj_helpers.py).  Rows: <file rel to the tests tree> TAB
+# <module>[,<module>] TAB <reason>.  jax._src.hypothesis_test_util is in the jax-v0.12.1
+# source tree but not in the jax / jaxlib 0.12.1 wheels, so without this table both files
+# below are collection errors ("cannot import name 'hypothesis_test_util' from
+# 'jax._src'").  The only such module the tree's top-level and third_party/ test files
+# import (checked 2026-12-01 against the gate0121 interpreter).
+state_test.py	jax._src.hypothesis_test_util	imports htu (setup_hypothesis, hypothesis_is_thread_safe); source-tree-only helper, not in the jax 0.12.1 wheel
+hypothesis_test_util_test.py	jax._src.hypothesis_test_util	the helper's own test file; source-tree-only helper, not in the jax 0.12.1 wheel
