@@ -45,10 +45,11 @@ executes on the Metal device through plain `jax.numpy`.
 
 ## Ground rules
 - **Owned MLX build** (Oleg, 2026-08-17): metaljax vendors its own MLX,
-  built from OUR FORK at the latest tagged release (currently v0.32.4,
-  branch vendor/0.32.4, rebased from v0.32.0 for metaljax 0.12.0; the
-  series and its PR notes are `notes/patches/`). Fix branches in the
-  fork (fix-<version>/<name>, e.g. fix-0.32.4/compiled-constant-names), one per fix,
+  built from OUR FORK at the latest tagged release (currently v0.32.5,
+  branch vendor/0.32.5, 31 fix branches, rebased from v0.32.4 for
+  metaljax 0.12.1; the series and its PR notes are `notes/patches/`).
+  Fix branches in the fork (fix-<version>/<name>, e.g.
+  fix-0.32.5/compiled-constant-names), one per fix,
   sent upstream as patches/PRs, and incorporated into our build
   REGARDLESS of upstream acceptance. This unties: direct fixes for the
   MLX bug tally (command-buffer corruption, fusion #8, ...) instead of

@@ -1,4 +1,4 @@
-From b5a9f8f757f5718b6c29ba2c405d4a4db2b02078 Mon Sep 17 00:00:00 2001
+From 9e46f2b5757050dd43aa8b67692700803ccad1c8 Mon Sep 17 00:00:00 2001
 From: Oleg Eterevsky <oleg@eterevsky.com>
 Date: Mon, 17 Aug 2026 22:35:48 +0200
 Subject: [PATCH] metal: keep temporaries in the fence bookkeeping when a
@@ -35,10 +35,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 18 insertions(+), 7 deletions(-)
 
 diff --git a/mlx/backend/metal/device.cpp b/mlx/backend/metal/device.cpp
-index 493e8e315..109644a16 100644
+index 100b74ae..1fe475bd 100644
 --- a/mlx/backend/metal/device.cpp
 +++ b/mlx/backend/metal/device.cpp
-@@ -453,22 +453,33 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
+@@ -480,22 +480,33 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
    //   from the map to limit the growth of the map and avoid unnecessary waits
    // - Temporaries are a special case as they do not cross command encoder
    //   boundaries. These can be removed early from the encoders inputs and

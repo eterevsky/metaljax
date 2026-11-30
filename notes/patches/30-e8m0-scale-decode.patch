@@ -1,0 +1,250 @@
+From 0bfbf0510a0d4d8dda7a2bb6a0cd755b2146dea9 Mon Sep 17 00:00:00 2001
+From: Oleg Eterevsky <oleg@eterevsky.com>
+Date: Mon, 30 Nov 2026 16:36:35 +0100
+Subject: [PATCH] metal, cpu: branchless E8M0 scale decode (keeps 0xFF -> NaN)
+
+#4756 (7d2d94a5) made the E8M0 scale decode map 0xFF to NaN, as the OCP
+microscaling format specifies, with a second select:
+
+    bits == 0 ? 0x400000 : (bits == 0xFF ? 0x7FC00000 : bits << 23)
+
+The decode runs once per scale inside the mxfp4 / mxfp8 matvec loops
+(fp_qmv_impl and its gather / fast variants, qvm, the qmm loaders), and the
+extra select is measurable there: an mxfp4 `gather_qmv` at K = 2880 over 256
+rows (a mixture-of-experts prefill, 32 experts, top-4) runs about 5-10 %
+slower than before #4756.
+
+Build the result without branches instead: place the 8 bits in the
+exponent field and set the mantissa's top bit exactly for the two codes the
+exponent field cannot express on its own,
+
+    top = ((b + 1) >> 8) | ((b - 1) >> 31)     // 1 iff b == 0xFF or b == 0
+    float:    (b << 23) | (top << 22)          // 0 -> 2^-127, 0xFF -> NaN
+    bfloat16: (b << 7)  | (top << 6)
+
+which is bit-for-bit the same value for every code (0x00 -> 2^-127,
+0x01..0xFE -> 2^(b-127), 0xFF -> quiet NaN).  The CPU backend's decode
+(backend/cpu/quantized.cpp) gets the same construction so the two stay
+identical.  Every Metal path reads the scale through `fp8_e8m0`'s
+conversion operators, so this one change covers qmv, qmm, the gather
+variants, split-K, the NAX paths and mxfp8 as well as mxfp4.
+
+Measured on an M5 Max (indicative: a shared machine, 6 interleaved rounds,
+median [min, max] ms for 24 consecutive ops, bf16 activations, MLX_ENABLE_TF32=0):
+
+  mxfp4 gather_qmv, 256 rows, K 2880 -> 5760:
+    v0.32.4 91.7 [86.5, 114.0]  v0.32.5 100.5 [89.3, 124.7]
+    v0.32.5 with #4756's fp8.h hunk reverted 94.4 [86.8, 96.8]
+    this change 92.5 [87.7, 101.8]
+  K 2880 -> 2880:
+    v0.32.4 44.0 [40.1, 55.5]  v0.32.5 49.2 [41.7, 62.7]
+    reverted 45.8 [40.5, 54.1]  this change 44.6 [39.7, 55.3]
+
+Tests (python/tests/test_e8m0_scale.py): every finite code decodes to
+2^(s - 127) exactly through dequantize (mxfp4 and mxfp8, CPU and GPU) and
+through quantized_matmul with unit elements and a one-hot x, which runs
+each backend's own decode (the CPU's dequantize takes an ops-level
+fallback): codes 0..254, code 0 = 2^-127 exactly on the CPU, flushed to 0
+on the GPU (float32 subnormal; vanilla gives the same); a
+column of 0xFF scales gives NaN in exactly that output column through
+dequantize, quantized_matmul at 1 and 64 rows, and gather_qmm with
+unsorted and sorted indices, for mxfp4 and mxfp8 on the CPU and the GPU
+(the test FAILS on a build with #4756's decode reverted).  On random
+weights with ordinary scales every one of 84 outputs (dequantize, qmm at
+1/3/64 rows, gather unsorted/sorted, gather qmm at 64 rows; float32,
+bfloat16, float16 activations; CPU and GPU) is bitwise identical to
+v0.32.5, and test_quantized gives the same results as v0.32.5.
+---
+ mlx/backend/cpu/quantized.cpp   |   8 +-
+ mlx/backend/metal/kernels/fp8.h |  21 ++++--
+ python/tests/test_e8m0_scale.py | 125 ++++++++++++++++++++++++++++++++
+ 3 files changed, 145 insertions(+), 9 deletions(-)
+ create mode 100644 python/tests/test_e8m0_scale.py
+
+diff --git a/mlx/backend/cpu/quantized.cpp b/mlx/backend/cpu/quantized.cpp
+index b018dff6..9a5a4280 100644
+--- a/mlx/backend/cpu/quantized.cpp
++++ b/mlx/backend/cpu/quantized.cpp
+@@ -74,8 +74,12 @@ static inline T dequantize_scale(uint8_t s) {
+       uint16_t i;
+     };
+     FOrI out;
+-    out.i = (s == 0) ? 0x40
+-                     : (s == 0xFF ? 0x7FC0 : (static_cast<uint16_t>(s) << 7));
++    // 2^(s - 127): s in the exponent field; 0 (2^-127, subnormal) and 0xFF
++    // (NaN) through the mantissa's top bit, branchless as in the Metal
++    // decode (kernels/fp8.h fp8_e8m0).
++    const uint32_t b = s;
++    const uint32_t top = ((b + 1) >> 8) | ((b - 1) >> 31);
++    out.i = static_cast<uint16_t>((b << 7) | (top << 6));
+     return static_cast<T>(out.f);
+   }
+ }
+diff --git a/mlx/backend/metal/kernels/fp8.h b/mlx/backend/metal/kernels/fp8.h
+index 10974a89..5e03a0de 100644
+--- a/mlx/backend/metal/kernels/fp8.h
++++ b/mlx/backend/metal/kernels/fp8.h
+@@ -65,18 +65,25 @@ struct fp8_e8m0 {
+     bits = static_cast<uint8_t>(n + 127);
+   }
+ 
++  // 2^(bits - 127) by placing `bits` in the exponent field, with the two
++  // values that field cannot express set through the mantissa's top bit:
++  // bits == 0 is 2^-127 (a subnormal: exponent 0, mantissa 0x400000) and
++  // bits == 0xFF is NaN (exponent 0xFF, mantissa 0x400000).  Branchless --
++  // the scale decode sits in the quantized matvec's inner loop, where the
++  // two selects of a `?:` chain cost a few percent.
++  static inline uint32_t mantissa_top(uint32_t b) {
++    return ((b + 1) >> 8) | ((b - 1) >> 31);  // 1 for 0xFF and for 0
++  }
++
+   operator bfloat16_t() thread {
+-    uint16_t out = (bits == 0)
+-        ? 0x40
+-        : (bits == 0xFF ? 0x7FC0 : (static_cast<uint16_t>(bits) << 7));
++    const uint32_t b = bits;
++    const uint16_t out = static_cast<uint16_t>((b << 7) | (mantissa_top(b) << 6));
+     return as_type<bfloat16_t>(out);
+   }
+ 
+   operator float() thread {
+-    uint32_t out = (bits == 0)
+-        ? 0x400000
+-        : (bits == 0xFF ? 0x7FC00000 : (static_cast<uint16_t>(bits) << 23));
+-    return as_type<float>(out);
++    const uint32_t b = bits;
++    return as_type<float>((b << 23) | (mantissa_top(b) << 22));
+   }
+ 
+   uint8_t bits;
+diff --git a/python/tests/test_e8m0_scale.py b/python/tests/test_e8m0_scale.py
+new file mode 100644
+index 00000000..80bd4460
+--- /dev/null
++++ b/python/tests/test_e8m0_scale.py
+@@ -0,0 +1,125 @@
++# Copyright © 2026 Apple Inc.
++
++"""The E8M0 scale decode of mxfp4 / mxfp8: 2^(s - 127), and NaN for 0xFF
++(OCP microscaling), on every quantized path that reads it -- dequantize,
++quantized_matmul at one row (qmv) and many rows (qmm), gather_qmm with
++unsorted (gather_qmv) and sorted (gather_qmm_rhs) indices -- on the CPU and
++the GPU."""
++
++import unittest
++
++import mlx.core as mx
++import mlx_tests
++import numpy as np
++
++MODES = ("mxfp4", "mxfp8")
++
++
++def devices():
++    devs = [mx.cpu]
++    if mx.metal.is_available():
++        devs.append(mx.gpu)
++    return devs
++
++
++def quantized(n, k, mode, seed=0):
++    w = mx.random.normal((n, k), key=mx.random.key(seed))
++    wq, scales = mx.quantize(w, group_size=32, mode=mode)[:2]
++    return wq, scales
++
++
++class TestE8M0Scale(mlx_tests.MLXTestCase):
++    def test_decode_is_exact(self):
++        # every finite scale value decodes to 2^(s - 127) exactly
++        s = np.arange(1, 255, dtype=np.uint8)
++        for mode in MODES:
++            for device in devices():
++                with mx.stream(device):
++                    # all-ones elements: fp4 code 0b0010 = 1.0, fp8 e4m3 0x38 = 1.0
++                    code = 0x22 if mode == "mxfp4" else 0x38
++                    k = 32
++                    nwords = k * (4 if mode == "mxfp4" else 8) // 32
++                    byte = np.full((len(s), nwords * 4), code, np.uint8)
++                    wq = mx.array(byte.view(np.uint32))
++                    scales = mx.array(s[:, None])
++                    w = mx.dequantize(wq, scales, group_size=32, mode=mode)
++                    mx.eval(w)
++                want = np.ldexp(np.float32(1), s.astype(np.int32) - 127)
++                got = np.array(w.astype(mx.float32))[:, 0]
++                self.assertTrue(np.array_equal(got, want), f"{mode} {device}")
++
++    def test_matmul_decode_values(self):
++        # quantized_matmul runs the backends' own scale decode (dequantize
++        # on the CPU goes through an ops-level fallback instead): unit
++        # elements, one scale code per output row, a one-hot x picking the
++        # first element -> y[s] = 2^(s - 127) exactly.  Code 0 (2^-127, a
++        # float32 subnormal) is exact on the CPU; the GPU flushes float32
++        # subnormals, so there it is 0 (the same on vanilla v0.32.5).
++        s = np.arange(0, 255, dtype=np.uint8)
++        want = np.ldexp(np.float32(1), s.astype(np.int32) - 127)
++        for mode in MODES:
++            code = 0x22 if mode == "mxfp4" else 0x38
++            nwords = 32 * (4 if mode == "mxfp4" else 8) // 32
++            wq = mx.array(np.full((len(s), nwords * 4), code, np.uint8).view(np.uint32))
++            scales = mx.array(s[:, None])
++            x = mx.array(np.eye(1, 32, dtype=np.float32))
++            for device in devices():
++                with mx.stream(device):
++                    y = mx.quantized_matmul(
++                        x, wq, scales, transpose=True, group_size=32, mode=mode
++                    )
++                    mx.eval(y)
++                got = np.array(y)[0]
++                exp = want.copy()
++                if device == mx.gpu:
++                    exp[0] = 0.0
++                self.assertTrue(
++                    np.array_equal(got, exp),
++                    f"{mode} {device}: {[(int(i), got[i], exp[i]) for i in np.nonzero(got != exp)[0][:4]]}",
++                )
++
++    def test_nan_scale_reaches_every_path(self):
++        k, n = 256, 64
++        for mode in MODES:
++            wq, scales = quantized(n, k, mode)
++            s = np.array(scales)
++            s[5, :] = 0xFF  # every group of output column 5
++            scales = mx.array(s)
++            wqe = mx.stack([wq] * 4)  # 4 experts, the same weights
++            scalese = mx.stack([scales] * 4)
++            for device in devices():
++                with mx.stream(device):
++                    outs = {}
++                    outs["dequantize"] = mx.dequantize(
++                        wq, scales, group_size=32, mode=mode
++                    ).T
++                    for m in (1, 64):
++                        x = mx.random.normal((m, k), key=mx.random.key(1))
++                        outs[f"qmm m={m}"] = mx.quantized_matmul(
++                            x, wq, scales, transpose=True, group_size=32, mode=mode
++                        )
++                    xg = mx.random.normal((16, 1, k), key=mx.random.key(2))
++                    lhs = mx.repeat(mx.arange(16), 2).astype(mx.uint32)
++                    rhs = mx.array([3, 0, 1, 2] * 8, mx.uint32)
++                    outs["gather unsorted"] = mx.gather_qmm(
++                        xg, wqe, scalese, None, lhs_indices=lhs, rhs_indices=rhs,
++                        transpose=True, group_size=32, mode=mode,
++                    )
++                    xs = mx.random.normal((32, 1, k), key=mx.random.key(3))
++                    rs = mx.sort(rhs)
++                    outs["gather sorted"] = mx.gather_qmm(
++                        xs, wqe, scalese, None, rhs_indices=rs, transpose=True,
++                        group_size=32, mode=mode, sorted_indices=True,
++                    )
++                    mx.eval(outs)
++                for name, y in outs.items():
++                    y = np.array(y.astype(mx.float32)).reshape(-1, n)
++                    self.assertTrue(np.isnan(y[:, 5]).all(), f"{mode} {device} {name}")
++                    self.assertTrue(
++                        np.isfinite(np.delete(y, 5, axis=1)).all(),
++                        f"{mode} {device} {name}",
++                    )
++
++
++if __name__ == "__main__":
++    mlx_tests.MLXTestRunner()

@@ -1,0 +1,290 @@
+From b58629ec702307f6c2e63048135a147f2cae6146 Mon Sep 17 00:00:00 2001
+From: Oleg Eterevsky <oleg@eterevsky.com>
+Date: Sat, 7 Nov 2026 11:58:02 +0100
+Subject: [PATCH] Report a failure the eval cleanup meets; test throwing evals
+
+The cleanup that ml-explore/mlx#3675 and #4556 add to eval_impl commits and
+waits for whatever the failed eval had encoded, but it swallowed every
+error of its own ("Preserve the original exception").  One of those errors
+matters: a command buffer that the cleanup commits and that then fails on
+the device.  The arrays the eval marked evaluated in that buffer hold
+whatever their storage held, and a caller that recovers from the original
+exception and evaluates again reads them with no error at all.
+
+It happens with nothing exotic.  A primitive can encode work into a
+temporary before it throws: CustomKernel::eval_gpu copies a non-contiguous
+input before it builds its library.  The temporary dies in the unwinding,
+and with the cache full (or set_cache_limit(0)) its MTLBuffer is released
+on the spot.  The buffer the cleanup commits then fails with
+kIOGPUCommandBufferCallbackErrorInvalidResource.  So the first failure the
+cleanup meets is the one that propagates; the original exception
+propagates when the cleanup is clean.
+
+Tests (python/tests/test_eval.py). Only the last one fails on v0.32.4;
+the first four failed on v0.32.0 and pass since ml-explore/mlx#3675
+(v0.32.1), so they stay as regression tests for its cleanup:
+- an array evaluated before the throw is readable with no further eval
+  (v0.32.0 returns the buffer's previous contents);
+- the dropped output's buffer, handed to a new host array, is not
+  overwritten afterwards by the failed eval's kernel (v0.32.0: it is);
+- drop, clear_cache, evaluate again: the new values are right;
+- a failed async_eval leaves no array waiting forever (v0.32.0 hangs; run
+  in a subprocess);
+- the cleanup's own device failure is reported (v0.32.4: the original
+  exception propagates and the failure is lost).
+
+The case of a CPU stream that waits on a GPU result and then throws
+(#4556) is covered by upstream's own
+test_eval_exception_after_cross_stream_wait; this commit adds no test
+for it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ mlx/transforms.cpp        |  24 +++++-
+ python/tests/test_eval.py | 164 ++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 187 insertions(+), 1 deletion(-)
+
+diff --git a/mlx/transforms.cpp b/mlx/transforms.cpp
+index d5d1ef5f..7b1d1350 100644
+--- a/mlx/transforms.cpp
++++ b/mlx/transforms.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include <algorithm>
+ #include <deque>
++#include <exception>
+ #include <future>
+ #include <numeric>
+ #include <ranges>
+@@ -374,12 +375,29 @@ array eval_impl(std::vector<array> outputs, bool async) {
+     // later read of an affected array returns an unwritten buffer or blocks
+     // forever. Signal the events and flush the touched streams, then let the
+     // exception propagate.
++    //
++    // The flush can fail in its own right, and that failure must not be
++    // dropped: a command buffer it commits that then fails on the device
++    // (a temporary the throwing primitive had already written was freed in
++    // the unwinding; a device fault), or a failure an earlier command buffer
++    // of these streams left unreported, means that arrays marked evaluated
++    // hold garbage. Reporting only the original exception would invite the
++    // caller to recover and evaluate again -- reading them without a word.
++    // So the first failure the flush meets is the one that propagates; the
++    // original exception propagates when the flush is clean.
++    std::exception_ptr flush_error;
++    auto keep_first = [&flush_error]() {
++      if (!flush_error) {
++        flush_error = std::current_exception();
++      }
++    };
+     for (auto& [idx, e] : events) {
+       try {
+         auto es = e.stream();
+         e.signal(es);
+         open_streams.insert(es);
+       } catch (...) {
++        keep_first();
+       }
+     }
+     // Commit GPU streams before the wait.
+@@ -388,6 +406,7 @@ array eval_impl(std::vector<array> outputs, bool async) {
+         try {
+           gpu::finalize(s);
+         } catch (...) {
++          keep_first();
+         }
+       }
+     }
+@@ -395,9 +414,12 @@ array eval_impl(std::vector<array> outputs, bool async) {
+       try {
+         synchronize(s);
+       } catch (...) {
+-        // Preserve the original exception.
++        keep_first();
+       }
+     }
++    if (flush_error) {
++      std::rethrow_exception(flush_error);
++    }
+     throw;
+   }
+ 
+diff --git a/python/tests/test_eval.py b/python/tests/test_eval.py
+index 1ea63208..1b3dcb61 100644
+--- a/python/tests/test_eval.py
++++ b/python/tests/test_eval.py
+@@ -1,5 +1,9 @@
+ # Copyright © 2023 Apple Inc.
+ 
++import os
++import subprocess
++import sys
++import textwrap
+ import unittest
+ 
+ import mlx.core as mx
+@@ -361,5 +365,165 @@ class TestEval(mlx_tests.MLXTestCase):
+         self.assertTrue(mx.array_equal(out1, a))
+ 
+ 
++    # -- An eval that throws mid-walk (fork tests) ---------------------------
++    #
++    # Each graph below has an array whose only consumer is the op that
++    # throws: its kernel is encoded (and the array marked evaluated) before the
++    # throw, and nothing else keeps its buffer alive once the caller drops the
++    # graph.  The eval must leave no encoded work behind when the exception
++    # reaches the caller.
++
++    def _throwing_kernel(self, x):
++        kernel = mx.fast.metal_kernel(
++            name="test_eval_throwing_kernel",
++            input_names=["inp"],
++            output_names=["out"],
++            source="this is not metal code {",
++        )
++        (y,) = kernel(
++            inputs=[x],
++            output_shapes=[x.shape],
++            output_dtypes=[x.dtype],
++            grid=(1, 1, 1),
++            threadgroup=(1, 1, 1),
++        )
++        return y
++
++    def _count_not_equal(self, x, value):
++        # tolist() reads x as it is: it evaluates nothing new.
++        vals = x.tolist()
++        while vals and isinstance(vals[0], list):
++            vals = [v for row in vals for v in row]
++        return sum(v != value for v in vals)
++
++    def _run_isolated(self, code, timeout=120):
++        # A failure mode under test here is a wait that never returns: run
++        # such a case in its own process, bounded.
++        try:
++            out = subprocess.run(
++                [sys.executable, "-c", textwrap.dedent(code)],
++                capture_output=True,
++                text=True,
++                timeout=timeout,
++                env=os.environ.copy(),
++            )
++        except subprocess.TimeoutExpired:
++            self.fail("timed out: a wait never returned")
++        self.assertEqual(out.returncode, 0, out.stderr[-2000:])
++        self.assertIn("OK", out.stdout)
++
++    @unittest.skipIf(not mx.metal.is_available(), "Metal is not available")
++    def test_eval_exception_completes_evaluated_arrays(self):
++        # An array evaluated before the throw is readable as soon as the
++        # exception arrives, without another eval: its kernel has run.
++        mx.clear_cache()
++        n = 1 << 14
++        a = mx.full((n,), 3.0)
++        mx.eval(a)
++        old = mx.full((n,), -7.0)  # a buffer of b's size, filled with -7
++        mx.eval(old)
++        del old
++        b = a * 2.0
++        y = self._throwing_kernel(b)
++        with self.assertRaises(RuntimeError):
++            mx.eval(y)
++        self.assertEqual(self._count_not_equal(b, 6.0), 0)
++
++    @unittest.skipIf(not mx.metal.is_available(), "Metal is not available")
++    def test_eval_exception_dropped_output_not_rewritten(self):
++        # The caller drops the graph; the buffer of the array only the
++        # throwing op consumed goes back to the cache and is handed to a new
++        # host array.  No kernel of the failed eval may write it afterwards.
++        mx.clear_cache()
++        n = 1 << 14
++        a = mx.full((n,), 1.0)
++        mx.eval(a)
++        d = a * 3.0
++        y = self._throwing_kernel(d)
++        with self.assertRaises(RuntimeError):
++            mx.eval(y)
++        del d, y
++        h = mx.array([5.0] * n)
++        r = h + 0.0
++        self.assertEqual(self._count_not_equal(r, 5.0), 0)
++        self.assertEqual(self._count_not_equal(h, 5.0), 0)
++
++    @unittest.skipIf(not mx.metal.is_available(), "Metal is not available")
++    def test_eval_exception_then_clear_cache(self):
++        # The recovery a caller would make after running out of buffers:
++        # drop the graph, clear the cache, evaluate again.
++        mx.clear_cache()
++        n = 1 << 14
++        a = mx.full((n,), 1.0)
++        a2 = mx.full((n // 4,), 1.0)
++        mx.eval(a, a2)
++        d = a * 3.0
++        y = self._throwing_kernel(d)
++        with self.assertRaises(RuntimeError):
++            mx.eval(y)
++        del d, y
++        mx.clear_cache()
++        ws = [a2 + float(i) for i in range(64)]
++        mx.eval(ws)
++        for i, w in enumerate(ws):
++            self.assertEqual(self._count_not_equal(w, 1.0 + i), 0)
++
++    @unittest.skipIf(not mx.metal.is_available(), "Metal is not available")
++    def test_async_eval_exception_signals_events(self):
++        # After a failed async_eval, an array it evaluated must be readable;
++        # the event attached to it must have been signaled.
++        self._run_isolated(
++            """
++            import mlx.core as mx
++            a = mx.full((1024,), 3.0)
++            mx.eval(a)
++            b = a * 2.0
++            kernel = mx.fast.metal_kernel(
++                name="async_throwing_kernel",
++                input_names=["inp"],
++                output_names=["out"],
++                source="this is not metal code {",
++            )
++            (y,) = kernel(
++                inputs=[b],
++                output_shapes=[b.shape],
++                output_dtypes=[b.dtype],
++                grid=(1, 1, 1),
++                threadgroup=(1, 1, 1),
++            )
++            try:
++                mx.async_eval(b, y)
++                raise SystemExit("async_eval did not raise")
++            except RuntimeError:
++                pass
++            assert b.tolist() == [6.0] * 1024
++            print("OK")
++            """
++        )
++
++
++    @unittest.skipIf(not mx.metal.is_available(), "Metal is not available")
++    def test_eval_exception_cleanup_failure_is_reported(self):
++        # The throwing primitive had already encoded a copy of its
++        # non-contiguous input into a temporary; with no cache the
++        # temporary's buffer is released in the unwinding, so the command
++        # buffer the cleanup commits fails on the device.  b, evaluated into
++        # that buffer, is lost: the exception must say so instead of
++        # reporting only the original error.
++        old = mx.set_cache_limit(0)
++        try:
++            a = mx.full((64, 256), 3.0)
++            mx.eval(a)
++            b = a * 2.0
++            y = self._throwing_kernel(b.T)
++            with self.assertRaises(RuntimeError) as cm:
++                mx.eval(b, y)
++            if self._count_not_equal(b, 6.0):
++                self.assertIn("Command buffer execution failed", str(cm.exception))
++            self.assertEqual((a + 1.0).sum().item(), 4.0 * 64 * 256)
++        finally:
++            mx.set_cache_limit(old)
++
++
+ if __name__ == "__main__":
+     mlx_tests.MLXTestRunner()

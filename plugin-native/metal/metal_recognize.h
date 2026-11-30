@@ -395,8 +395,15 @@ struct StackedDotMatch {
   // a quantized pack (a different buffer repacks, `Tape`), and the emit
   // gathers from the pack in place: the per-layer 8.4 MB dynamic-slice copy
   // -- 218 MB/token on row 10 -- becomes one 218 MB copy per model load.
-  // Bit-exact: the same gather_mm over the same matrix, only its address
-  // changes.  DECODE-ONLY (M == 1): at M > 1 gather_mm and the slice chain's
+  // Numerics: the emit is a `gather_mm` (metal_stacked.cc), the arm it
+  // replaces -- the slice chain, also what METALJAX_STACKED_RELAYOUT=0 runs
+  // -- a plain matmul `gemv_t`; on MLX v0.32.5 + fork the two tile
+  // differently (#4850's few-simdgroup retiling and fork 02's occupancy
+  // floor exist in gemv_axbpy, not in gather_mv), so they agree to the f32
+  // reorder class, not bit for bit (execute_test `_p41_stacked_relayout`
+  // holds both to an f64 bound).  The relayout's own bits did not change
+  // with the rebase: gather_mv is v0.32.4's.  DECODE-ONLY (M == 1): at
+  // M > 1 gather_mm and the slice chain's
   // matmul take different steel paths, and on row 11's prefill (M = 64)
   // that measured slower than the copy it saves -- a multi-row read keeps
   // its slice chain.  Costs the stack's size in device memory for the
@@ -434,9 +441,15 @@ struct StackedDotMatch {
 //
 // Numerics.  The pack is the members' own [L, K, N] layout concatenated on
 // the free axis, so the packed dot is the same `gemv_t` over the same values;
-// only N changes, and a `gemv_t`'s per-output K order depends on (BM, SM, TM)
-// and not on N below K = 8192 (metal_proj.cc's `TileOf` note).  Bit-identical
-// there, and verified by stream identity on row 10.
+// only N changes.  Its kernel is `gemv_t_gather`, whose per-output K order
+// depends on (BM, SM, TM) (gemv.h), and under
+// `gemv_t_gather`'s own tile rule (matmul.cpp `gather_mv`, byte-identical in
+// v0.32.4 and v0.32.5: sm 8 / sn 4, sm 4 / sn 8 at K >= 8192 and N >= 2048,
+// bn 16 / 4 / 2, bm 1; no #4850 retiling and no fork-02 floor)
+// BM is always 1 and SM depends on N only across N = 2048 at K >= 8192.
+// Bit-identical below K = 8192, and verified by stream identity on row 10.
+// (The plain `gemv_t` the PROJ pack runs is different: #4850 makes its BM
+// depend on N -- metal_proj.cc Numerics.)
 //
 // DECODE-ONLY (M == 1), the relayout's rule for the relayout's reason.  A
 // RELAID member never joins a group: its own pack is materialized first and
@@ -658,9 +671,12 @@ struct RopeMatch {
 // [2880 -> 1024] gemv has no partner to overlap and runs in about one
 // member's time.  Row-major [K, n_total] is consumed in place by MLX's
 // `check_transpose`, so the pack runs the SAME `gemv_t` kernel the members
-// ran; at K < 8192 the per-output K reduction order depends only on
-// (BM, SM, TM), so the default layout is bit-identical to the literal dots
-// (design section 4).  DECODE-ONLY (M == 1, mirroring the relayout's rule):
+// ran; it is bit-identical to the literal dots only where the members' and
+// the pack's ORDER KEYS ((bm, sm) for gemv_t, (bn, sn) for gemv; metal_proj.cc
+// Numerics) match.  On v0.32.5 they do not at exactly this shape: #4850
+// makes each [2880 -> 512] member bm4 and the [2880 -> 1024] pack bm1, so
+// a member below N = 1024 packed to N >= 1024 at K >= 256 reorders K
+// (f32 5.07e-7 relative; tolerance-level, reported by execute_test).  DECODE-ONLY (M == 1, mirroring the relayout's rule):
 // at M > 1 the slices are strided and MLX's split-K partition count changes
 // with N.  `roots[0]` is the plan root (earliest in block order); `roots[1..]`
 // are ABSORBED but their results are BOUND by `Lowering::LowerProjPack`, the

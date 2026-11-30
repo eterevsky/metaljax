@@ -1439,3 +1439,83 @@ def test_alias_kept_leaves_are_not_narrated_as_a_leaf_fold():
     assert not _LEAVES.search(on), on[-3000:]
     assert _folds(on) and _folds(on) == _folds(off), (_folds(on), _folds(off))
     check(alias_leafless, _x(), POS, rtol=1e-4, atol=1e-4)
+
+
+# --- a size-1 -0.0 payload in a region frame (the merged literal rule) ------
+#
+# The 0.12.1 merge carried the vendored MLX's literal rule (`LiteralSafe`:
+# no -0.0 of any float width is baked into a fused kernel) into this fold's
+# size-1 guard.  A REGION frame computes a [1] payload whose value is -0.0
+# and reads it through an add and a divide, so the sign shows (1 / (x + p) at
+# x = -0.0 is -inf; a +0.0 would read +inf).  The payload comes from iotas
+# in the frame (folded with or without leaves) or from a constant XLA hoists
+# out of it (a leaf in a cond branch; a scan's constant arrives as a while
+# OPERAND instead, so that form does not fold in a scan body at all).  With
+# the hoisted fold on, a folded entry is DEMOTED (kept on the tape, "kept N
+# size-1 payload(s)"); under METALJAX_FOLD_HOISTED=0 the iota form gives the
+# frame's fold up ("not literal-safe; keeping the literal tape") and the
+# hoisted form does not fold.  Bits against XLA:CPU in every case.
+
+_NZ_DTYPES = {"f32": jnp.float32, "f16": jnp.float16, "bf16": jnp.bfloat16}
+
+
+def _nz_payload(src, dt):
+    if src == "iota":
+        # no constant anywhere (jnp.arange(1) would be one, and XLA hoists
+        # it): -(iota - iota), computed in the frame, folds without leaves
+        i = lax.broadcasted_iota(dt, (1,), 0)
+        return -(i - i)                                              # [1] -0.0
+    z = jnp.asarray(np.array([1.0, 2.0, 3.0], np.float32).astype(dt))
+    return -(z[1:2] * jnp.asarray(0, dt))                            # [1] -0.0
+
+
+def nz_program(region, src, dtname):
+    dt = _NZ_DTYPES[dtname]
+
+    def read(x):
+        return jnp.asarray(1, dt) / (x + _nz_payload(src, dt))
+
+    if region == "cond":
+        return lambda x: lax.cond(x[1] < 10, read, lambda v: v, x)
+    return lambda x: lax.scan(lambda c, _: (c, read(c)), x, None, length=3)[1]
+
+
+def nz_input(dtname):
+    return np.array([-0.0, -1.0, 2.0, -0.0, 0.5, -3.0, 0.0, -0.0],
+                    np.float32).astype(_NZ_DTYPES[dtname])
+
+
+_NZ_CHILD = """
+import sys, numpy as np, jax
+sys.path.insert(0, ".")
+import test_fold_hoisted as t
+region, src, dt = sys.argv[1:4]
+f = jax.jit(t.nz_program(region, src, dt))
+x = t.nz_input(dt)
+with jax.default_device(jax.devices("metal")[0]):
+    got = np.asarray(f(x))
+with jax.default_device(jax.devices("cpu")[0]):
+    want = np.asarray(f(x))
+bits = lambda a: a.view({2: np.uint16, 4: np.uint32}[a.dtype.itemsize])
+sys.stderr.write("NZ SAME %s\\n" % bool(np.array_equal(bits(got), bits(want))))
+"""
+
+_NOT_SAFE = "a size-1 payload is not literal-safe; keeping the literal tape"
+
+
+@pytest.mark.parametrize("hoisted", ["1", "0"])
+@pytest.mark.parametrize("src", ["iota", "hoisted"])
+@pytest.mark.parametrize("region", ["cond", "scan"])
+@pytest.mark.parametrize("dtname", sorted(_NZ_DTYPES))
+def test_negative_zero_size1_payload(dtname, region, src, hoisted):
+    out = tape_of(_NZ_CHILD, debug=True, argv=(region, src, dtname),
+                  env={"METALJAX_FOLD_HOISTED": hoisted})
+    assert "NZ SAME True" in out, out[-3000:]
+    folds = src == "iota" or region == "cond"
+    if hoisted == "1" and folds:
+        m = _KEPT.search(out)
+        assert m and int(m.group(1)) >= 1, out[-3000:]
+    elif hoisted == "0" and src == "iota":
+        assert _NOT_SAFE in out, out[-3000:]
+    else:
+        assert not _KEPT.search(out) and not _LEAVES.search(out), out[-3000:]

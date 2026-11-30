@@ -213,8 +213,10 @@ bool Program::step_shape(const Entry& e,
       //
       // attrs[0] is that rule's other half. MLX bakes a rank-0 constant
       // into generated Metal source as a `%.7g` literal, which costs an
-      // f32 its last ULP, so the lowering left the ones that lose it as a
-      // ONE-ELEMENT buffer for this reshape to hand out at rank 0. The
+      // f32 its last ULP, so the lowering left the ones that lose it (and
+      // every -0.0, whose literal lets the Metal compiler drop an x + -0.0;
+      // metal_lowering.cc `RoundTripsAsLiteral`) as a ONE-ELEMENT buffer
+      // for this reshape to hand out at rank 0. The
       // reshape belongs HERE and not at lowering because `eval` DETACHES
       // a reshape node into a leaf -- a rank-0 leaf is bakeable again, so
       // a payload reshaped once would go back to being a literal for

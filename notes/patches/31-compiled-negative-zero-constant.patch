@@ -1,0 +1,226 @@
+From 56e5333bd83f11e28f7fb734f5a4a48fb3e1ae1c Mon Sep 17 00:00:00 2001
+From: Oleg Eterevsky <oleg@eterevsky.com>
+Date: Mon, 30 Nov 2026 20:57:06 +0100
+Subject: [PATCH] compiled: bake negative zeros and complex parts exactly
+
+A size-1 constant of a compiled graph is printed into the generated kernel
+source (`print_constant`, mlx/backend/common/compiled.h).  Two cases lost
+the value:
+
+* A floating-point -0.0 streams as `-0`, an INTEGER literal; the kernel's
+  `static_cast<T>(-0)` (Metal) or `T tmp = -0;` (CPU) is +0.0.  So
+  `mx.compile(lambda x: x + mx.array(-0.0))` returned +0.0 for x = -0.0
+  (eager: -0.0), on the CPU and the GPU, for float32, float16 and bfloat16.
+* Complex constants (`print_complex_constant`) printed each part with
+  digits10 + 1 = 7 significant digits (the precision #4511 fixed for real
+  constants only), a -0 part as `-0`, and a NaN part as a bare `nan` token,
+  which fails to compile ("Unable to build metal library" on the GPU,
+  "Failed to compile function" on the CPU).
+
+One helper, `print_float_value`, now prints every floating-point literal:
+NaN / +-inf as the NAN / INFINITY macros (as before), a negative zero as
+`-0.0` (a floating literal, so its conversion to float, half, bfloat16 or a
+complex part keeps the sign on both toolchains), and everything else with
+max_digits10 digits of its own type.  `print_float_constant` and both parts
+of `print_complex_constant` use it.
+
+Tests (python/tests/test_compiled_constants.py, CPU and GPU):
+* a -0.0 constant in `x + c` (x = -0.0), `x * c` (x = 1) and a `where`
+  arm, float32 / float16 / bfloat16, checked by sign bit and through
+  1 / result = -inf -- fails on v0.32.5;
+* real constants that need 9 significant digits (1 + 2^-23, 1 - 2^-24,
+  FLT_MAX, 2^-126) bit for bit -- passes on v0.32.5 too (#4511), kept as a
+  regression guard;
+* complex64 constants (-0 - 0j), (1 + 2^-23) - (1 + 2^-22)j, inf - inf j
+  and a NaN real part -- on v0.32.5 the first two lose their sign / digits
+  and the NaN one does not compile; inf - inf j already worked.
+---
+ mlx/backend/common/compiled.h           |  47 ++++++-----
+ python/tests/test_compiled_constants.py | 101 ++++++++++++++++++++++++
+ 2 files changed, 129 insertions(+), 19 deletions(-)
+ create mode 100644 python/tests/test_compiled_constants.py
+
+diff --git a/mlx/backend/common/compiled.h b/mlx/backend/common/compiled.h
+index c5f91d57..209c5e8c 100644
+--- a/mlx/backend/common/compiled.h
++++ b/mlx/backend/common/compiled.h
+@@ -16,15 +16,15 @@ inline bool is_static_cast(const Primitive& p) {
+ 
+ std::string get_type_string(Dtype d);
+ 
+-template <typename T>
+-void print_float_constant(std::ostream& os, const array& x) {
+-  auto value = x.item<T>();
+-
+-  // Non-finite values stream as bare tokens like `nan`/`inf`, which are not
+-  // valid identifiers in the generated kernel source and fail to compile.
+-  // Emit the INFINITY/NAN macros instead, which are provided by both the
+-  // Metal (<metal_stdlib>) and CPU (<cmath>) kernel toolchains. Widen to
+-  // double first so the finite check is exact for every float type.
++// Print one floating-point value as a literal for a generated kernel, in
++// the form both the Metal and the CPU kernel toolchains read back exactly:
++// - non-finite values as the INFINITY / NAN macros (bare `nan` / `inf` are
++//   not valid tokens), provided by <metal_stdlib> and <cmath>;
++// - a negative zero as `-0.0`: `-0` is an INTEGER literal, so a cast or a
++//   conversion of it gives +0 and the sign is lost;
++// - everything else with max_digits10 significant digits, which round-trips.
++template <typename F>
++void print_float_value(std::ostream& os, F value) {
+   double dvalue = static_cast<double>(value);
+   if (std::isnan(dvalue)) {
+     os << "NAN";
+@@ -34,14 +34,24 @@ void print_float_constant(std::ostream& os, const array& x) {
+     os << (dvalue < 0 ? "-INFINITY" : "INFINITY");
+     return;
+   }
+-
++  if (dvalue == 0 && std::signbit(dvalue)) {
++    os << "-0.0";
++    return;
++  }
+   auto old_precision = os.precision();
++  os << std::setprecision(std::numeric_limits<F>::max_digits10) << value
++     << std::setprecision(old_precision);
++}
++
++template <typename T>
++void print_float_constant(std::ostream& os, const array& x) {
++  auto value = x.item<T>();
++  // Widen half types to float (exact); keep double as double.
+   if constexpr (std::is_same_v<T, double>) {
+-    os << std::setprecision(std::numeric_limits<double>::max_digits10);
++    print_float_value<double>(os, value);
+   } else {
+-    os << std::setprecision(std::numeric_limits<float>::max_digits10);
++    print_float_value<float>(os, static_cast<float>(value));
+   }
+-  os << value << std::setprecision(old_precision);
+ }
+ 
+ template <typename T>
+@@ -51,13 +61,12 @@ void print_int_constant(std::ostream& os, const array& x) {
+ 
+ template <typename T>
+ void print_complex_constant(std::ostream& os, const array& x) {
+-  auto old_precision = os.precision();
+   T constant = x.item<T>();
+-
+-  os << get_type_string(x.dtype()) << "("
+-     << std::setprecision(std::numeric_limits<float>::digits10 + 1)
+-     << constant.real() << ", " << constant.imag() << ")"
+-     << std::setprecision(old_precision);
++  os << get_type_string(x.dtype()) << "(";
++  print_float_value<float>(os, constant.real());
++  os << ", ";
++  print_float_value<float>(os, constant.imag());
++  os << ")";
+ }
+ 
+ void print_constant(std::ostream& os, const array& x);
+diff --git a/python/tests/test_compiled_constants.py b/python/tests/test_compiled_constants.py
+new file mode 100644
+index 00000000..2e257f81
+--- /dev/null
++++ b/python/tests/test_compiled_constants.py
+@@ -0,0 +1,101 @@
++# Copyright © 2026 Apple Inc.
++
++"""Scalar constants baked into compiled kernels keep their exact value:
++the sign of a zero, every digit, and complex parts."""
++
++import math
++import unittest
++
++import mlx.core as mx
++import mlx_tests
++import numpy as np
++
++
++def devices():
++    devs = [mx.cpu]
++    if mx.metal.is_available():
++        devs.append(mx.gpu)
++    return devs
++
++
++def fused(f):
++    # two exact negations around f keep the graph fused (one Compiled node)
++    # without touching the value, signed zeros included
++    return mx.compile(lambda x: mx.negative(mx.negative(f(x))))
++
++
++def as_f32(y):
++    return np.array(y.astype(mx.float32)).reshape(-1)
++
++
++class TestCompiledConstants(mlx_tests.MLXTestCase):
++    def test_negative_zero_constant(self):
++        for dt in (mx.float32, mx.float16, mx.bfloat16):
++            c = mx.array(-0.0, dtype=dt)
++            cases = [
++                ("x + c, x = -0", lambda x: x + c, -0.0),
++                ("x * c, x = 1", lambda x: x * c, 1.0),
++                ("where(x > 0, x, c), x = -1", lambda x: mx.where(x > 0, x, c), -1.0),
++            ]
++            for name, f, xv in cases:
++                for device in devices():
++                    with mx.stream(device):
++                        x = mx.array(xv, dtype=dt)
++                        y = fused(f)(x)
++                        mx.eval(y)
++                    v = as_f32(y)[0]
++                    self.assertTrue(
++                        v == 0 and np.signbit(v),
++                        f"{dt} {device} {name}: {v!r}, want -0.0",
++                    )
++                    with mx.stream(device):
++                        r = fused(lambda x: 1 / f(x))(x)
++                        mx.eval(r)
++                    self.assertEqual(as_f32(r)[0], -math.inf, f"{dt} {device} 1/({name})")
++
++    def test_constant_needs_nine_digits(self):
++        # 1 + 2^-23 and 1 - 2^-24 need 9 significant digits to round-trip
++        for value in (1 + 2.0**-23, 1 - 2.0**-24, 3.4028234663852886e38, 2.0**-126):
++            c = mx.array(np.float32(value))
++            for device in devices():
++                with mx.stream(device):
++                    y = fused(lambda x: x + c)(mx.array(0.0))
++                    mx.eval(y)
++                self.assertEqual(
++                    np.array(y).view(np.uint32),
++                    np.float32(value).view(np.uint32),
++                    f"{device} {value!r}",
++                )
++
++    def test_complex_constant_parts(self):
++        values = [
++            complex(-0.0, -0.0),
++            complex(1 + 2.0**-23, -(1 + 2.0**-22)),
++            complex(math.inf, -math.inf),
++        ]
++        for value in values:
++            c = mx.array(value, dtype=mx.complex64)
++            for device in devices():
++                with mx.stream(device):
++                    x = mx.array(complex(-0.0, -0.0), dtype=mx.complex64)
++                    y = fused(lambda x: x + c)(x)
++                    mx.eval(y)
++                got = np.array(y).reshape(-1)[0]
++                want = np.complex64(complex(-0.0, -0.0)) + np.complex64(value)
++                for g, w, part in ((got.real, want.real, "re"), (got.imag, want.imag, "im")):
++                    self.assertTrue(
++                        np.float32(g).view(np.uint32) == np.float32(w).view(np.uint32),
++                        f"{device} {value!r} {part}: {g!r} want {w!r}",
++                    )
++        # a NaN part compiles and stays NaN
++        c = mx.array(complex(math.nan, 1.0), dtype=mx.complex64)
++        for device in devices():
++            with mx.stream(device):
++                y = fused(lambda x: x + c)(mx.array(complex(0.0, 0.0), dtype=mx.complex64))
++                mx.eval(y)
++            got = np.array(y).reshape(-1)[0]
++            self.assertTrue(np.isnan(got.real) and got.imag == 1.0, f"{device} {got!r}")
++
++
++if __name__ == "__main__":
++    mlx_tests.MLXTestRunner()

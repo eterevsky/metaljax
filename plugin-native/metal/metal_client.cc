@@ -14,6 +14,9 @@ Licensed under the Apache License, Version 2.0.
 #include <functional>
 #include <limits>
 #include <memory>
+#include <unistd.h>
+
+#include <map>
 #include <optional>
 #include <string>
 #include <utility>
@@ -29,6 +32,7 @@ Licensed under the Apache License, Version 2.0.
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
+#include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/APFloat.h"
@@ -115,7 +119,8 @@ bool EnvFlag(const char* name) {
 // the GPU runs a committed buffer while the CPU encodes the next -- so the
 // cadence is what decides how much of an eval's CPU encode is hidden behind
 // its device work.  MLX's own defaults for this chip class are 50/50
-// (`mlx/backend/metal/device.cpp`, arch suffix 's'; unchanged in v0.32.4).
+// (`mlx/backend/metal/device.cpp`, arch suffix 's'; unchanged in v0.32.4 and
+// v0.32.5).
 //
 //  * `MLX_MAX_OPS_PER_BUFFER` = 800, RETAINED PENDING A DECISION.  It is a
 //    PERFORMANCE number now, not a correctness one (see HISTORY below), and
@@ -165,8 +170,10 @@ bool EnvFlag(const char* name) {
 //    quantized.cpp, scaled_dot_product_attention.cpp: `enable_tf32() ||
 //    dtype != float32`; re-read on v0.32.4, whose new NAX paths -- the
 //    affine qmm, the D=512 and VJP attention kernels -- carry the same
-//    gate; the ungated ones are f16/bf16-only, or gated_delta_update,
-//    which the plugin never calls).  With it off, f32 stays on the simdgroup kernels
+//    gate, and on v0.32.5, whose new ones -- the staged qmm_t with split-K,
+//    the head-dim 256/512 attention routes -- do too; the ungated ones are
+//    f16/bf16-only (affine qmv_nax, the D=72/80 attention padding), or
+//    gated_delta_update, which the plugin never calls).  With it off, f32 stays on the simdgroup kernels
 //    (the pinned arch's ~1e-6 class, measured over a shape sweep in
 //    `notes/env-flags.md`) while bf16/f16 GEMM, attention and quantized
 //    matmul keep the NAX kernels and the native arch's Max-class tile
@@ -187,10 +194,150 @@ bool EnvFlag(const char* name) {
 //    keeps a C++ embedder (`//metal:runtime_gil_free_test`, anything linking
 //    this dylib directly) from silently getting the fast, inaccurate path.
 //
-// MLX reads each one ONCE, from a function-local static, when it builds its
-// Metal device -- which happens at the first `mx::` call, inside this plugin
-// -- so a static initializer here lands early enough.  `overwrite = 0` is
-// Python's `os.environ.setdefault`: a value the user exported still wins.
+// WHEN MLX READS THEM (v0.32.5).  Since #4647 every variable set here but
+// MLX_METAL_GPU_ARCH goes through `mlx::core::config::get`, which reads the
+// environment once per name, at that name's FIRST lookup, and keeps the value
+// for the process: MLX_MAX_OPS_PER_BUFFER / MLX_MAX_MB_PER_BUFFER (and the
+// fork's MLX_MAX_MB_TRANSIENT_ONLY) at the first `CommandEncoder::
+// needs_commit`, after the first GPU primitive an eval encodes;
+// MLX_ENABLE_TF32 at the first matmul / quantized-matmul / attention routing
+// decision.  MLX_METAL_GPU_ARCH is still a function-local static, read when
+// MLX builds its Metal device.  All of those happen at an `mx::` call inside
+// this plugin, after this static initializer has run (dyld runs libmlx's
+// initializers before ours, and none of them reads a configuration), so it
+// lands early enough; a later setenv is ignored, as before.
+// `config::update` / `scoped_update` could now change them at run time;
+// nothing here does.  For a variable left UNSET, vanilla v0.32.5's
+// `config::get` keeps the first caller's default for every later caller
+// (it matters where the default depends on the call: MLX_SDPA_PAD_HEAD_DIM,
+// long unmasked attention); the vendored fork (series 27,
+// config-default-per-call) returns each call's own default.  None of the
+// variables set here has a call-dependent default.
+// For the command-buffer budgets `overwrite = 0` (Python's
+// `os.environ.setdefault`): a value the user exported still wins -- tests
+// and A/B probes set them on purpose.  The precision variables do NOT work
+// that way since 2026-11-30: `ApplyMatmulPrecision` below.
+// METALJAX_MATMUL_PRECISION is THE switch between exact f32 and the neural
+// accelerators' f32 path; MLX_ENABLE_TF32 / MLX_METAL_GPU_ARCH are details
+// of the current engine, not an interface (Oleg, 2026-11-30: "the fact that
+// we are using MLX is an implementation detail").  The same rule as the
+// loader's `_apply_matmul_precision` (src/jax_plugins/metal/__init__.py),
+// which normally runs first and leaves nothing for this to change:
+//   high (unset / unrecognised): MLX_ENABLE_TF32=0, overriding an export;
+//   highest: MLX_METAL_GPU_ARCH=applegpu_g16g and MLX_ENABLE_TF32=0, both
+//            overriding exports;
+//   default: MLX_ENABLE_TF32=1 unless exported (MLX's own behaviour).
+// METALJAX_PRECISION_APPLIED ("<pid>:K=V,...", the two precision variables)
+// records what METALJAX wrote (this process, plus an ancestor's entries still
+// unchanged), never a user's export: a value equal to the record was set by
+// metaljax, so overriding it is silent.  Nothing is ever erased: an
+// inherited value stricter than the mode asks for is kept, with one note.
+// The override is process-wide (any other MLX loaded into the process sees
+// it).
+// An exported value that DISAGREES with the mode is overridden with one
+// line on stderr -- here only when no loader handled it (a C++ embedder);
+// under the loader the user got its `logging` warning instead.
+void ApplyMatmulPrecision() {
+  const char* mode_env = std::getenv("METALJAX_MATMUL_PRECISION");
+  std::string mode = mode_env ? mode_env : "high";
+  if (mode != "highest" && mode != "default") mode = "high";
+  static constexpr const char* kVars[] = {"MLX_ENABLE_TF32",
+                                          "MLX_METAL_GPU_ARCH"};
+  // "<pid>:K=V,..." -- what METALJAX wrote (this process, or an ancestor's
+  // entries still unchanged).  A record without "<pid>:" is ignored; only
+  // the two precision variables are read; it decides only whether to warn
+  // or note: nothing is ever erased.
+  std::map<std::string, std::string> recorded;
+  bool own_record = false;
+  if (const char* rec = std::getenv("METALJAX_PRECISION_APPLIED")) {
+    absl::string_view r(rec);
+    const size_t colon = r.find(':');
+    if (colon != absl::string_view::npos) {
+      own_record = r.substr(0, colon) == absl::StrCat(::getpid());
+      r.remove_prefix(colon + 1);
+      for (absl::string_view kv : absl::StrSplit(r, ',')) {
+        const size_t eq = kv.find('=');
+        if (eq == absl::string_view::npos) continue;
+        const std::string k(kv.substr(0, eq));
+        if (k == kVars[0] || k == kVars[1])
+          recorded[k] = std::string(kv.substr(eq + 1));
+      }
+    }
+  }
+  auto from_metaljax = [&](const std::string& k) {
+    const char* v = std::getenv(k.c_str());
+    auto it = recorded.find(k);
+    return v != nullptr && it != recorded.end() && it->second == v;
+  };
+  std::map<std::string, std::string> applied;
+  if (mode == "default") {
+    if (std::getenv("MLX_ENABLE_TF32") == nullptr)
+      applied["MLX_ENABLE_TF32"] = "1";
+  } else {
+    applied["MLX_ENABLE_TF32"] = "0";
+    if (mode == "highest") applied["MLX_METAL_GPU_ARCH"] = "applegpu_g16g";
+  }
+  // Notes (a stricter value inherited from a metaljax ancestor, kept) are
+  // the loader's when it ran in this process (the record is then ours).
+  if (!own_record) {
+    if (mode == "default" && !applied.count("MLX_ENABLE_TF32") &&
+        from_metaljax("MLX_ENABLE_TF32") &&
+        std::atoi(std::getenv("MLX_ENABLE_TF32")) == 0) {
+      std::fprintf(stderr,
+                   "metaljax: note: keeping MLX_ENABLE_TF32=%s inherited from "
+                   "a metaljax parent process: under "
+                   "METALJAX_MATMUL_PRECISION=default f32 matmuls still stay "
+                   "off the neural accelerators (exact, slower). Unset "
+                   "MLX_ENABLE_TF32 in this process's environment for MLX's "
+                   "default.\n",
+                   std::getenv("MLX_ENABLE_TF32"));
+    }
+    if (mode != "highest" && from_metaljax("MLX_METAL_GPU_ARCH")) {
+      std::fprintf(stderr,
+                   "metaljax: note: keeping MLX_METAL_GPU_ARCH=%s inherited "
+                   "from a metaljax parent process "
+                   "(METALJAX_MATMUL_PRECISION=highest there): under =%s bf16 "
+                   "/ f16 / quantized matmuls also stay off the neural "
+                   "accelerators (slower). Unset MLX_METAL_GPU_ARCH in this "
+                   "process's environment for this mode's kernels.\n",
+                   std::getenv("MLX_METAL_GPU_ARCH"), mode.c_str());
+    }
+  }
+  for (const auto& [k, v] : applied) {
+    const char* user = std::getenv(k.c_str());
+    const bool same =
+        user == nullptr || from_metaljax(k) ||
+        (k == "MLX_ENABLE_TF32" ? std::atoi(user) == std::atoi(v.c_str())
+                                : v == user);
+    if (!same) {
+      std::fprintf(stderr,
+                   "metaljax: ignoring %s=%s: METALJAX_MATMUL_PRECISION=%s "
+                   "sets %s=%s (f32 matmuls %s), for this whole process -- "
+                   "any other MLX loaded into it too. MLX_* variables are not "
+                   "a metaljax interface; use METALJAX_MATMUL_PRECISION="
+                   "default for MLX's faster, less precise f32 path, or "
+                   "=highest for no accelerator kernels.\n",
+                   k.c_str(), user, mode.c_str(), k.c_str(), v.c_str(),
+                   mode == "highest" ? "with no accelerator kernels"
+                                     : "exact, off the neural accelerators");
+    }
+  }
+  std::map<std::string, std::string> record;
+  for (const auto& [k, v] : recorded)
+    if (!applied.count(k) && from_metaljax(k)) record[k] = v;
+  for (const auto& [k, v] : applied) {
+    ::setenv(k.c_str(), v.c_str(), /*overwrite=*/1);
+    record[k] = v;
+  }
+  std::string text = absl::StrCat(::getpid(), ":");
+  bool first = true;
+  for (const auto& [k, v] : record) {
+    absl::StrAppend(&text, first ? "" : ",", k, "=", v);
+    first = false;
+  }
+  ::setenv("METALJAX_PRECISION_APPLIED", text.c_str(), /*overwrite=*/1);
+}
+
 [[maybe_unused]] const bool kMlxEnvPinned = [] {
   // METALJAX_MLX_COMPILE_MODE=no_fuse|no_simplify|disabled: MLX's own compiler
   // mode, which has no environment variable of its own (`MLX_DISABLE_COMPILE`
@@ -244,18 +391,7 @@ bool EnvFlag(const char* name) {
       ::setenv("MLX_MAX_MB_TRANSIENT_ONLY", "1", /*overwrite=*/0);
     }
   }
-  // METALJAX_MATMUL_PRECISION: "high" (the default; anything unrecognised
-  // is treated as it), "highest" (the historical whole-arch pin), "default"
-  // (MLX's own default: TF32 on).  See the comment block above.
-  const char* precision_env = std::getenv("METALJAX_MATMUL_PRECISION");
-  const std::string precision = precision_env ? precision_env : "high";
-  if (precision == "highest") {
-    ::setenv("MLX_METAL_GPU_ARCH", "applegpu_g16g", /*overwrite=*/0);
-  } else if (precision == "default") {
-    ::setenv("MLX_ENABLE_TF32", "1", /*overwrite=*/0);
-  } else {
-    ::setenv("MLX_ENABLE_TF32", "0", /*overwrite=*/0);
-  }
+  ApplyMatmulPrecision();
   return true;
 }();
 
@@ -1060,10 +1196,12 @@ MetalClient::BufferFromHostBuffer(
     out = StageBlock();
   }
   // WHO OWNS THE STAGING BLOCK when MLX throws.  MLX's alien-buffer
-  // constructor (mlx/array.cpp, `array(void*, Shape, Dtype, deleter)`, in
-  // vendor/0.32.4) first tries to wrap the block as a no-copy Metal buffer
-  // (`allocator::make_buffer`, which does not check the live-buffer limit:
-  // on macOS 26.5 the wrap takes even a small, unaligned block, and is
+  // constructor (mlx/array.cpp, `array(void*, Shape, Dtype, deleter)`, the
+  // same in vendor/0.32.4 and vendor/0.32.5) first tries to wrap the block as
+  // a no-copy Metal buffer (`allocator::make_buffer`, which does not check the
+  // live-buffer limit -- and since #4883, v0.32.5, does not put the wrap in
+  // MLX's residency sets, which changes nothing here, where no wired limit
+  // is set: on macOS 26.5 the wrap takes even a small, unaligned block, and is
   // refused when the machine refuses buffers, as on 2026-11-07); refused,
   // it allocates a buffer of its own (`allocator::malloc`, which throws at
   // the limit and when newBuffer fails), copies, and only then calls the

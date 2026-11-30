@@ -1,3 +1,27 @@
+# Branch `fix-0.32.5/donate-through-stream-pins` -- RE-PORTED: 03->04 stack rebased, one union in end_encoding
+
+Old: `fix-0.32.4/donate-through-stream-pins` (patch 04, head 93adc0d8a). New head: b93579b46 on fix-0.32.5/dispatch-counter. Patch: `04-donate-through-stream-pins.patch`.
+
+## Port to v0.32.5
+
+Cherry-picked onto fix-0.32.5/dispatch-counter. One conflict, `CommandEncoder::end_encoding`: upstream's `#ifndef NDEBUG registered_data_ptrs_.clear()` (#4711) and our `generation_++` / `ended_pins_` block were adjacent additions; resolved as a union (both kept, upstream's first). The test commit applies clean. No library line of the patch changed.
+
+## Does it still do what it says? (read off the v0.32.5 code)
+
+Read on v0.32.5: `allocator::Data` is the same class as on v0.32.4 (the pin word sits where it did; #4711 added NDEBUG-only members to `Allocator`, not to `Data`). `gpu::eval` (metal/eval.cpp) is v0.32.4's plus an NDEBUG `verify_graph` after our pinning loop. `SliceUpdate::eval_gpu`: upstream added an `out.size() == 0` early return (777d7417) BEFORE our donation arm and the 64-bit `large = exceeds_int32(upd) || exceeds_int32(out)` (9d5b21d3) after it; neither touches the donation. The scheduler's count is now atomic and `eval_impl` calls `wait_for_capacity` (a3a610bb); our completion handler still releases the pins before `completion()` (= `notify_task_completion`), so the order the note promises holds. New buffer-lifetime neighbours (#4711): `AsStrided` donates its copy to `out` instead of holding it as a temporary, `reshape_in_eval` adds its output as a temporary, MaskedScatter drops `add_temporary(mask_flat)`; none of them is an operand of a slice update's donation by construction, but only the tests can say the in-flight semantics hold.
+
+## Planned check (written before the build)
+
+Build; `python/tests/test_memory.py` `test_slice_update_donates_past_an_in_flight_read` on the GPU at the default budget and at MLX_MAX_OPS_PER_BUFFER=1 (and its CPU leg); `mlxrebase/probes/donate_pins2.py MODE=async` (expect 0/16 wrong reads, ~+7 MiB peak) at both budgets; vanilla v0.32.5 must still copy (+71 MiB). Optional: re-build the negative control (`fuse8/nits/negctl-on-04.diff`) on the new 04 and check 16/16 wrong reads with the wait off. Plugin: execute_test.py donation / kv_race / threads cases; models.md decode rows.
+
+## Built and run (2026-11-30; branches.tsv column 10, README.txt)
+
+build ok; test_memory donation test ok on fork (default, ops=1, cpu leg), FAIL on vanilla v0.32.5 (copies, +142 MiB peak); MLX suite gpu/cpu: no new failure
+
+---
+
+## The fix-0.32.4 note (unchanged below this line)
+
 # Branch `fix-0.32.4/donate-through-stream-pins` — the fork's own change, re-ported to v0.32.4
 
 **Not a backport; upstream has nothing like it.** Old: `fix/donate-through-stream-pins`

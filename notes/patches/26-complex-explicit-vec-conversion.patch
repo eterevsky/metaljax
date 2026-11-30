@@ -1,0 +1,583 @@
+From 503f11d58adaf4238829fab71c95f7c0274c0a9f Mon Sep 17 00:00:00 2001
+From: Oleg Eterevsky <oleg@eterevsky.com>
+Date: Sun, 22 Nov 2026 14:09:27 +0100
+Subject: [PATCH] Make complex_t's conversion to a two-lane vector explicit
+
+ml-explore/mlx#3981 gave complex_t in kernels/complex.h four implicit
+constructors from vec<T, 2> and four implicit conversion operators to
+vec<T, 2> (one per address space), for the half-precision complex FFT
+kernels. complex.h is part of the preamble that every Metal source
+compiled at run time starts with: compiled (fused) kernels, custom
+kernels, the gather / scatter family, hadamard. With implicit operators
+to vec<T, 2> in complex_t, the Metal compiler considers them in every
+overload resolution that involves a complex value, and the unary and
+binary op structs of the preamble have many of those. Each runtime
+compile of such a source became about twice as slow (M5 Max, macOS
+26.6, every compile bypassing the OS cache of compiled sources):
+
+- the preamble with one trivial kernel, median of 7: 95.8 ms on v0.32.4,
+  29.8 ms on v0.32.0, 41.0 ms with this change;
+- seven fused kernels from a small model's first call: 115.6 ms each
+  on v0.32.4 against 47.8 ms on v0.32.0 (mean of 21 compiles).
+
+A process whose kernels are not in the OS cache pays this in its first
+calls (our builds of these tags carry a few unrelated patches): a
+vision transformer's first call took 3.31-3.35 s on v0.32.4
+and 1.96-2.19 s with the operators explicit and the scalar conversion
+restricted as below (2.14-2.15 s on v0.32.0); a small LoRA training
+step's first call 10.45-10.96 s against 6.33-6.63 s (5.97-6.04 s). Of
+the eight conversions only the four operators cost compile time; the
+constructors cost nothing measurable.
+
+Mark the four operator vec<T, 2>() conversions explicit. That alone
+would still let an implicit conversion such as `float2 v = c;` compile,
+with a different value: the templated scalar conversion operator U()
+accepts U = float2 (is_convertible_v<float, float2> holds in Metal,
+which broadcasts a scalar to a vector), so v would be (real, real)
+instead of (real, imag). Restrict U of the scalar conversion operators
+to scalar types (is_scalar_v, which also excludes complex types and so
+replaces !is_complex_v).
+
+With the vector conversion gone, an operator between a complex value
+and a vector, such as `c + float2(1, 2)`, `float2(1, 2) + c`, `v += c`,
+`c * float2(1, 2)` or `c == float2(3, 4)`, would resolve to Metal's
+built-in vector operator through the scalar conversion, and use the
+real part in every lane: (4, 5) instead of (4, 6) for 3+4i + (1, 2).
+On v0.32.4 they were ambiguous and did not compile (all 28 forms
+probed). Declare them deleted, so that they still do not compile: for
+every binary operator Metal defines on vectors (+ - * / % == != < <=
+> >= & | ^ << >> && ||), with the complex value on either
+side, and for the compound assignments of a thread, threadgroup or
+device vector from a complex value. They join overload resolution only
+when one operand is a complex value; the preamble compiles 0.9 ms
+slower with them (41.0 against 40.0 ms, median of 7).
+
+No kernel in MLX relied on any of this: on v0.32.4, every .metal file
+under kernels/ compiles to byte-identical AIR with v0.32.4's complex.h and
+with this one, at the build's target and at -std=metal3.1 and
+metal3.2 (50, 39 and 40 files; the others need a newer language
+version with either header), so the metallib's code is unchanged,
+including the half-precision complex FFT kernels. The constructors from
+vec<T, 2> stay implicit; conversions to and from scalars and between
+complex types are unchanged; complex_t<T> to vec<T, 2> explicitly gives
+(real, imag) as before.
+
+What stops compiling, in a source compiled at run time (for example a
+mx.fast.metal_kernel):
+- an implicit conversion of a complex value to a vector, including
+  passing it where a vector is expected (an argument of fma, max or
+  select with vector arguments, a return value, `v.xy = c`) and
+  complex_t<bfloat16_t> to vec<bfloat16_t, 2>. On v0.32.4 these gave
+  (real, imag); write vec<T, 2>(c) instead;
+- an explicit cast to a vector whose lane type or width differs from
+  the complex type's: float2(complex32_t), half2(complex64_t),
+  float3(c), float4(c). On v0.32.4 these compiled through the scalar
+  conversion and gave the real part in every lane;
+- complex32_t * half. On v0.32.4 it compiled and gave the right value
+  (complex64_t * float did not compile there). Write h * complex32_t(x).
+Operators between a complex value and a vector do not compile, as on
+v0.32.4. One form compiles that did not: a conditional expression with
+a complex value in one branch and vec<T, 2> in the other is now
+complex_t<T> (it was ambiguous).
+
+Tests:
+- test_custom_kernel_complex_vector_conversion (test_fast.py): in a
+  custom kernel, float2(c), static_cast<float2>(c) and vec<float, 2>(c)
+  give (real, imag); three implicit conversions, five operators between
+  complex64_t and float2, float2(complex32_t) and float4(c) fail to
+  compile; complex arithmetic and the conversion to a scalar are
+  unchanged. Several of the rejected forms compile on v0.32.4, so this
+  test fails there.
+- test_compile_complex_elementwise (test_compile.py): every unary and
+  binary op the GPU supports for complex64, plus mixed complex / real
+  expressions, where and astype, fused, against the unfused ops.
+- test_complex_gather_scatter (test_array.py): gather (front and
+  general), scatter-add, take_along_axis and its vjp (scatter-add along
+  an axis), masked scatter and slice update over complex64, against
+  numpy.
+- test_fft_algorithms_complex64 (test_fft.py): fft, ifft, rfft and
+  irfft at one size per GPU algorithm (Stockham, Rader, Bluestein, the
+  four-step power-of-two and Bluestein paths), against numpy in double
+  precision.
+The last three pass on v0.32.4 too: they show that the runtime-compiled
+sources and the FFT paths still compile and give the same values.
+
+On v0.32.5, which modifies 14 of those files, the metallib builds with
+this header with no warning; the AIR comparison was not repeated there.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ mlx/backend/metal/kernels/complex.h | 79 +++++++++++++++++++++---
+ python/tests/test_array.py          | 76 +++++++++++++++++++++++
+ python/tests/test_compile.py        | 77 +++++++++++++++++++++++
+ python/tests/test_fast.py           | 96 +++++++++++++++++++++++++++++
+ python/tests/test_fft.py            | 36 +++++++++++
+ 5 files changed, 354 insertions(+), 10 deletions(-)
+
+diff --git a/mlx/backend/metal/kernels/complex.h b/mlx/backend/metal/kernels/complex.h
+index 71a5fa43..c3ee560b 100644
+--- a/mlx/backend/metal/kernels/complex.h
++++ b/mlx/backend/metal/kernels/complex.h
+@@ -95,33 +95,41 @@ struct complex_t {
+   constexpr complex_t(complex_t<U> x) constant : real(static_cast<T>(x.real)),
+                                                  imag(static_cast<T>(x.imag)) {}
+ 
+-  // Conversions to and from two-lane vectors (the FFT lane representation)
++  // Conversions to and from two-lane vectors (the FFT lane representation).
++  // The conversion to a vector is explicit: every source compiled at run time
++  // (compiled kernels, custom kernels, gather / scatter) includes this header,
++  // and an implicit conversion operator here makes Metal consider it in every
++  // overload resolution that involves a complex value, which more than
++  // doubled the compile time of each such source. Write vec<T, 2>(c).
+   constexpr complex_t(vec<T, 2> v) thread : real(v.x), imag(v.y) {};
+   constexpr complex_t(vec<T, 2> v) threadgroup : real(v.x), imag(v.y) {};
+   constexpr complex_t(vec<T, 2> v) device : real(v.x), imag(v.y) {};
+   constexpr complex_t(vec<T, 2> v) constant : real(v.x), imag(v.y) {};
+ 
+-  constexpr operator vec<T, 2>() const thread {
++  explicit constexpr operator vec<T, 2>() const thread {
+     return vec<T, 2>(real, imag);
+   }
+ 
+-  constexpr operator vec<T, 2>() const threadgroup {
++  explicit constexpr operator vec<T, 2>() const threadgroup {
+     return vec<T, 2>(real, imag);
+   }
+ 
+-  constexpr operator vec<T, 2>() const device {
++  explicit constexpr operator vec<T, 2>() const device {
+     return vec<T, 2>(real, imag);
+   }
+ 
+-  constexpr operator vec<T, 2>() const constant {
++  explicit constexpr operator vec<T, 2>() const constant {
+     return vec<T, 2>(real, imag);
+   }
+ 
+-  // Conversions to scalar types
++  // Conversions to scalar types. U is restricted to scalars (which also
++  // excludes complex types): Metal broadcasts a scalar to a vector, so an
++  // unrestricted U would turn an implicit conversion to vec<T, 2> into
++  // (real, real) instead of failing to compile.
+   template <
+       typename U,
+       typename = typename enable_if<
+-          !is_complex_v<U> && is_lane_convertible_v<T, U>>::type>
++          is_scalar_v<U> && is_lane_convertible_v<T, U>>::type>
+   constexpr operator U() const thread {
+     return static_cast<U>(real);
+   }
+@@ -129,7 +137,7 @@ struct complex_t {
+   template <
+       typename U,
+       typename = typename enable_if<
+-          !is_complex_v<U> && is_lane_convertible_v<T, U>>::type>
++          is_scalar_v<U> && is_lane_convertible_v<T, U>>::type>
+   constexpr operator U() const threadgroup {
+     return static_cast<U>(real);
+   }
+@@ -137,7 +145,7 @@ struct complex_t {
+   template <
+       typename U,
+       typename = typename enable_if<
+-          !is_complex_v<U> && is_lane_convertible_v<T, U>>::type>
++          is_scalar_v<U> && is_lane_convertible_v<T, U>>::type>
+   constexpr operator U() const device {
+     return static_cast<U>(real);
+   }
+@@ -145,7 +153,7 @@ struct complex_t {
+   template <
+       typename U,
+       typename = typename enable_if<
+-          !is_complex_v<U> && is_lane_convertible_v<T, U>>::type>
++          is_scalar_v<U> && is_lane_convertible_v<T, U>>::type>
+   constexpr operator U() const constant {
+     return static_cast<U>(real);
+   }
+@@ -301,6 +309,57 @@ constexpr complex_t<T> operator%(complex_t<T> a, complex_t<T> b) {
+   return {real, imag};
+ }
+ 
++// Operators between a complex value and a vector are deleted. Without them an
++// expression such as `c + float2(1, 2)`, `v += c` or `c == float2(3, 4)`
++// would compile through the conversion to a scalar above and Metal's
++// promotion of a scalar operand to a vector, and would use the real part in
++// every lane. Convert explicitly instead: vec<T, 2>(c) or complex_t<T>(v).
++#define MLX_COMPLEX_VEC_DELETED(op)                   \
++  template <typename T, typename U, int N>            \
++  void operator op(complex_t<T>, vec<U, N>) = delete; \
++  template <typename T, typename U, int N>            \
++  void operator op(vec<U, N>, complex_t<T>) = delete;
++
++#define MLX_COMPLEX_VEC_ASSIGN_DELETED(op)                         \
++  template <typename T, typename U, int N>                         \
++  void operator op(thread vec<U, N>&, complex_t<T>) = delete;      \
++  template <typename T, typename U, int N>                         \
++  void operator op(threadgroup vec<U, N>&, complex_t<T>) = delete; \
++  template <typename T, typename U, int N>                         \
++  void operator op(device vec<U, N>&, complex_t<T>) = delete;
++
++MLX_COMPLEX_VEC_DELETED(+)
++MLX_COMPLEX_VEC_DELETED(-)
++MLX_COMPLEX_VEC_DELETED(*)
++MLX_COMPLEX_VEC_DELETED(/)
++MLX_COMPLEX_VEC_DELETED(%)
++MLX_COMPLEX_VEC_DELETED(==)
++MLX_COMPLEX_VEC_DELETED(!=)
++MLX_COMPLEX_VEC_DELETED(<)
++MLX_COMPLEX_VEC_DELETED(<=)
++MLX_COMPLEX_VEC_DELETED(>)
++MLX_COMPLEX_VEC_DELETED(>=)
++MLX_COMPLEX_VEC_DELETED(&)
++MLX_COMPLEX_VEC_DELETED(|)
++MLX_COMPLEX_VEC_DELETED(^)
++MLX_COMPLEX_VEC_DELETED(<<)
++MLX_COMPLEX_VEC_DELETED(>>)
++MLX_COMPLEX_VEC_DELETED(&&)
++MLX_COMPLEX_VEC_DELETED(||)
++MLX_COMPLEX_VEC_ASSIGN_DELETED(+=)
++MLX_COMPLEX_VEC_ASSIGN_DELETED(-=)
++MLX_COMPLEX_VEC_ASSIGN_DELETED(*=)
++MLX_COMPLEX_VEC_ASSIGN_DELETED(/=)
++MLX_COMPLEX_VEC_ASSIGN_DELETED(%=)
++MLX_COMPLEX_VEC_ASSIGN_DELETED(&=)
++MLX_COMPLEX_VEC_ASSIGN_DELETED(|=)
++MLX_COMPLEX_VEC_ASSIGN_DELETED(^=)
++MLX_COMPLEX_VEC_ASSIGN_DELETED(<<=)
++MLX_COMPLEX_VEC_ASSIGN_DELETED(>>=)
++
++#undef MLX_COMPLEX_VEC_DELETED
++#undef MLX_COMPLEX_VEC_ASSIGN_DELETED
++
+ static_assert(
+     (complex_t<half>{1.0h, 2.0h} * complex_t<half>{3.0h, 4.0h}).real == -5.0h);
+ static_assert(
+diff --git a/python/tests/test_array.py b/python/tests/test_array.py
+index e7ad090b..49ef8a66 100644
+--- a/python/tests/test_array.py
++++ b/python/tests/test_array.py
+@@ -3084,6 +3084,82 @@ class TestArray(mlx_tests.MLXTestCase):
+ 
+         self.assertEqual(Array([1, 2, 3]).total(), 6)
+ 
++    def test_complex_gather_scatter(self):
++        # The gather, scatter, gather/scatter-along-axis, masked-scatter and
++        # slice-update kernels are built at run time from MLX's preamble,
++        # once per dtype. Run each over complex64 and compare with numpy.
++        # (The GPU scatters only sum complex values; other scatter reductions
++        # of complex64 raise before any kernel is built.)
++        rng = np.random.default_rng(0)
++
++        def cplx(shape):
++            re = rng.standard_normal(shape)
++            im = rng.standard_normal(shape)
++            return (re + 1j * im).astype(np.complex64)
++
++        def check(out, expected):
++            out = np.array(out)
++            self.assertEqual(out.dtype, np.complex64)
++            np.testing.assert_allclose(out, expected, rtol=1e-6, atol=1e-6)
++
++        x_np = cplx((6, 5))
++        x = mx.array(x_np)
++        rows_np = np.array([4, 0, 2, 4], dtype=np.int32)
++        cols_np = np.array([1, 3, 0, 4], dtype=np.int32)
++        rows, cols = mx.array(rows_np), mx.array(cols_np)
++
++        with self.subTest(kernel="gather_front"):
++            check(x[rows], x_np[rows_np])
++        with self.subTest(kernel="gather"):
++            check(x[rows, cols], x_np[rows_np, cols_np])
++            check(x[rows, 1:4], x_np[rows_np, 1:4])
++
++        with self.subTest(kernel="scatter_add"):
++            u_np = cplx((3,))
++            dup_np = np.array([5, 1, 5], dtype=np.int32)
++            expected = x_np.copy()
++            np.add.at(expected, (dup_np, 2), u_np)
++            check(x.at[mx.array(dup_np), 2].add(mx.array(u_np)), expected)
++
++        along_np = rng.integers(0, 5, size=(6, 2)).astype(np.int32)
++        along = mx.array(along_np)
++        with self.subTest(kernel="gather_axis"):
++            out = mx.take_along_axis(x, along, axis=1)
++            check(out, np.take_along_axis(x_np, along_np, axis=1))
++        with self.subTest(kernel="scatter_axis_add"):
++            # The vjp of take_along_axis is a summing scatter along the axis.
++            cot_np = cplx((6, 2))
++            _, (grad,) = mx.vjp(
++                lambda t: mx.take_along_axis(t, along, axis=1),
++                [x],
++                [mx.array(cot_np)],
++            )
++            expected = np.zeros_like(x_np)
++            for i in range(6):
++                for j in range(2):
++                    expected[i, along_np[i, j]] += cot_np[i, j]
++            check(grad, expected)
++
++        with self.subTest(kernel="masked_scatter"):
++            mask_np = np.abs(x_np) > 1.0
++            vals_np = cplx((int(mask_np.sum()),))
++            y = mx.array(x)
++            y[mx.array(mask_np)] = mx.array(vals_np)
++            expected = x_np.copy()
++            expected[mask_np] = vals_np
++            check(y, expected)
++
++        with self.subTest(kernel="slice_update"):
++            w_np = cplx((2, 3))
++            y = mx.array(x)
++            y[1:5:2, 1:4] = mx.array(w_np)
++            expected = x_np.copy()
++            expected[1:5:2, 1:4] = w_np
++            check(y, expected)
++            expected = x_np.copy()
++            expected[1:3, 2:5] += w_np
++            check(x.at[1:3, 2:5].add(mx.array(w_np)), expected)
++
+ 
+ if __name__ == "__main__":
+     mlx_tests.MLXTestRunner()
+diff --git a/python/tests/test_compile.py b/python/tests/test_compile.py
+index 6209805f..98ea9ab4 100644
+--- a/python/tests/test_compile.py
++++ b/python/tests/test_compile.py
+@@ -62,6 +62,83 @@ class TestCompile(mlx_tests.MLXTestCase):
+             mx.eval(expected, fused)
+             self.assertTrue(mx.array_equal(fused, expected))
+ 
++    def test_compile_complex_elementwise(self):
++        # Compiled (fused) kernels are built at run time from MLX's preamble,
++        # which declares every unary, binary and ternary op for complex64_t.
++        # Fuse each op that the GPU supports for complex inputs, alone and
++        # mixed with real arrays, scalars and conversions, and compare with
++        # the unfused ops.
++        rng = np.random.default_rng(0)
++
++        def cplx(shape):
++            re = rng.standard_normal(shape)
++            im = rng.standard_normal(shape)
++            return mx.array((re + 1j * im).astype(np.complex64))
++
++        a = cplx((3, 37))
++        b = cplx((3, 37))
++        r = mx.array(rng.standard_normal((3, 37)).astype(np.float32))
++
++        unary = [
++            mx.abs,
++            mx.arccos,
++            mx.arcsin,
++            mx.arctan,
++            mx.conjugate,
++            mx.cos,
++            mx.cosh,
++            mx.exp,
++            mx.imag,
++            mx.log,
++            mx.log10,
++            mx.log1p,
++            mx.log2,
++            mx.negative,
++            mx.real,
++            mx.rsqrt,
++            mx.sign,
++            mx.sin,
++            mx.sinh,
++            mx.sqrt,
++            mx.square,
++            mx.tan,
++            mx.tanh,
++            mx.isnan,
++            mx.isinf,
++        ]
++        binary = [
++            mx.add,
++            mx.subtract,
++            mx.multiply,
++            mx.divide,
++            mx.power,
++            mx.maximum,
++            mx.minimum,
++            mx.equal,
++            mx.not_equal,
++            mx.greater,
++            mx.less_equal,
++        ]
++        cases = {}
++        for op in unary:
++            cases[op.__name__] = lambda x, y, z, op=op: op(x) * 1.5
++        for op in binary:
++            cases[op.__name__] = lambda x, y, z, op=op: op(x, y) * 1.5
++        cases["mixed"] = lambda x, y, z: (x * z + 2.0) / (y - 0.5j) - z
++        cases["where"] = lambda x, y, z: mx.where(z > 0, x * y, x - y)
++        cases["to_real"] = lambda x, y, z: (x * y).astype(mx.float32) + z
++        cases["from_real"] = lambda x, y, z: (z * 2).astype(mx.complex64) * x
++
++        for name, fun in cases.items():
++            with self.subTest(op=name):
++                expected = fun(a, b, r)
++                out = mx.compile(fun)(a, b, r)
++                mx.eval(expected, out)
++                self.assertEqual(out.dtype, expected.dtype)
++                self.assertTrue(
++                    mx.allclose(out, expected, rtol=1e-5, atol=1e-6, equal_nan=True)
++                )
++
+     def test_compile_nonfinite_constants(self):
+         # Regression test: a non-finite scalar constant (NaN / infinity) baked
+         # into a fused compiled kernel used to stream a bare token (e.g. `nan`)
+diff --git a/python/tests/test_fast.py b/python/tests/test_fast.py
+index b50c2d56..96be9e97 100644
+--- a/python/tests/test_fast.py
++++ b/python/tests/test_fast.py
+@@ -1208,6 +1208,102 @@ class TestFast(mlx_tests.MLXTestCase):
+         self.assertTrue(mx.array_equal(out_a, a * 2.0))
+         self.assertTrue(mx.array_equal(out_b, a + 100.0))
+ 
++    @unittest.skipIf(not mx.metal.is_available(), "Metal is not available")
++    def test_custom_kernel_complex_vector_conversion(self):
++        # A custom kernel's source is compiled after MLX's preamble, which
++        # includes complex.h. complex64_t converts to float2 only explicitly,
++        # giving (real, imag). An implicit conversion must not compile: with
++        # the conversion operator merely explicit it would still compile, as
++        # the scalar conversion broadcast to (real, real). The same holds for
++        # operators between a complex value and a vector, and for a cast to a
++        # vector whose lane type or width differs from the complex type's.
++        z = mx.array([3 + 4j, -1.5 + 0.25j, -2j, 7 + 0j], dtype=mx.complex64)
++
++        def call_kernel(name, source):
++            kernel = mx.fast.metal_kernel(
++                name=name,
++                input_names=["inp"],
++                output_names=["out"],
++                source=source,
++            )
++            return kernel(
++                inputs=[z],
++                grid=(z.size, 1, 1),
++                threadgroup=(z.size, 1, 1),
++                output_shapes=[(z.size, 2)],
++                output_dtypes=[mx.float32],
++                stream=mx.gpu,
++            )[0]
++
++        def source(conversion):
++            return (
++                "uint e = thread_position_in_grid.x;"
++                f"{conversion}"
++                "out[2 * e] = v.x; out[2 * e + 1] = v.y;"
++            )
++
++        expected = mx.stack([mx.real(z), mx.imag(z)], axis=-1)
++        explicit = {
++            "functional": "float2 v = float2(inp[e]);",
++            "static_cast": "float2 v = static_cast<float2>(inp[e]);",
++            "vec": "float2 v = vec<float, 2>(inp[e]);",
++            "local": "complex64_t c = inp[e]; float2 v = float2(c);",
++        }
++        for name, conversion in explicit.items():
++            with self.subTest(conversion=name):
++                out = call_kernel("complex_vec_" + name, source(conversion))
++                self.assertTrue(mx.array_equal(out, expected))
++
++        rejected = {
++            "copy_init": "float2 v = inp[e];",
++            "assign": "float2 v = 0.0f; v = inp[e];",
++            "local": "complex64_t c = inp[e]; float2 v = c;",
++            "complex_plus_vector": (
++                "complex64_t c = inp[e] + float2(1.0f, 2.0f); float2 v = float2(c);"
++            ),
++            "vector_plus_complex": "float2 v = float2(1.0f, 2.0f) + inp[e];",
++            "plus_assign": "float2 v = float2(1.0f, 2.0f); v += inp[e];",
++            "complex_times_vector": "float2 v = inp[e] * float2(1.0f, 2.0f);",
++            "equal_vector": (
++                "bool2 b = inp[e] == float2(3.0f, 4.0f);"
++                "float2 v = float2(b.x, b.y);"
++            ),
++            "half_complex_to_float2": (
++                "complex32_t h = complex32_t(inp[e]); float2 v = float2(h);"
++            ),
++            "to_float4": "float4 w = float4(inp[e]); float2 v = w.xy;",
++        }
++        for name, conversion in rejected.items():
++            with self.subTest(conversion=name):
++                with self.assertRaises(RuntimeError):
++                    out = call_kernel(
++                        "complex_vec_rejected_" + name, source(conversion)
++                    )
++                    mx.eval(out)
++
++        # Complex arithmetic and conversions to and from scalars in a custom
++        # kernel are unchanged.
++        out = mx.fast.metal_kernel(
++            name="complex_arith",
++            input_names=["inp"],
++            output_names=["out"],
++            source="""
++                uint e = thread_position_in_grid.x;
++                complex64_t c = inp[e];
++                float re = c;
++                out[e] = c * c + complex64_t(1.0f, -2.0f) + re;
++            """,
++        )(
++            inputs=[z],
++            grid=(z.size, 1, 1),
++            threadgroup=(z.size, 1, 1),
++            output_shapes=[z.shape],
++            output_dtypes=[mx.complex64],
++            stream=mx.gpu,
++        )[0]
++        expected = z * z + (1 - 2j) + mx.real(z)
++        self.assertTrue(mx.allclose(out, expected, rtol=1e-6, atol=1e-6))
++
+     @unittest.skipIf(not mx.cuda.is_available(), "CUDA is not available")
+     def test_cuda_kernel_same_name_different_source(self):
+         # The CUDA module cache was keyed on the kernel name alone, so the
+diff --git a/python/tests/test_fft.py b/python/tests/test_fft.py
+index d0cf2a20..08e0160c 100644
+--- a/python/tests/test_fft.py
++++ b/python/tests/test_fft.py
+@@ -698,6 +698,42 @@ class TestFFT(mlx_tests.MLXTestCase):
+         y = mx.fft.istft(z, hop_length=128, window=win_mx, norm="forward", length=16000)
+         np.testing.assert_allclose(np.array(y)[1000:-1000], x[1000:-1000], atol=1e-4)
+ 
++    def test_fft_algorithms_complex64(self):
++        # One size per GPU FFT algorithm (see plan_fft in fft.cpp), forward
++        # and inverse, complex-to-complex and real, against numpy in double
++        # precision. The error bound is relative to the largest output.
++        sizes = {
++            "stockham_pow2": 256,
++            "stockham_mixed": 3 * 5 * 7 * 13,
++            "rader": 17 * 4,
++            "rader_31": 31,
++            "bluestein": 47,
++            "bluestein_two_primes": 17 * 19,
++            "bluestein_four_step": 2 * 1031,
++            "four_step_pow2": 8192,
++            "four_step_bluestein": 4099,
++        }
++        rng = np.random.default_rng(0)
++
++        def check(out, expected, tol):
++            out = np.array(out).astype(np.complex128)
++            scale = np.abs(expected).max()
++            np.testing.assert_allclose(out, expected, rtol=0, atol=tol * scale)
++
++        for name, n in sizes.items():
++            x = rng.standard_normal((3, n)) + 1j * rng.standard_normal((3, n))
++            x = x.astype(np.complex64)
++            r = x.real.copy()
++            x_ref = x.astype(np.complex128)
++            r_ref = r.astype(np.float64)
++            with self.subTest(algorithm=name, n=n):
++                check(mx.fft.fft(mx.array(x)), np.fft.fft(x_ref), 1e-5)
++                check(mx.fft.ifft(mx.array(x)), np.fft.ifft(x_ref), 1e-5)
++                check(mx.fft.rfft(mx.array(r)), np.fft.rfft(r_ref), 1e-5)
++                h = np.fft.rfft(r_ref)
++                out = mx.fft.irfft(mx.array(h.astype(np.complex64)), n=n)
++                check(out, np.fft.irfft(h, n=n), 1e-5)
++
+ 
+ if __name__ == "__main__":
+     mlx_tests.MLXTestRunner()

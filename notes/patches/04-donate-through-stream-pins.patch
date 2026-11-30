@@ -1,4 +1,4 @@
-From d43dd0d87e06c84c87984b3e1c7f15aec8bb2be3 Mon Sep 17 00:00:00 2001
+From a912e42630dbf7db9c6d0d2ed78bd420582eb3d3 Mon Sep 17 00:00:00 2001
 From: Oleg Eterevsky <oleg@eterevsky.com>
 Date: Sun, 6 Sep 2026 10:29:33 +0200
 Subject: [PATCH 1/2] Donate a slice update's operand through the stream's own
@@ -64,7 +64,6 @@ buffer, untouched by the CUDA backend.  Data's move constructor leaves
 the new object unpinned: a Data is moved only on its way into the
 shared_ptr arrays hold, before anything can pin it.
 
-#4689 added `end_encoding(wait_in_flight)` (used by `Fence::wait`), which
 waits on the fences still mapped in `prev_ce_outputs_`.  It does not
 replace the in-flight list here: that map is keyed by OUTPUT buffer, so
 an encoder that read the donated buffer and whose outputs have all been
@@ -88,15 +87,15 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  mlx/array.cpp                  | 147 +++++++++++++++++++++++++++++++++
  mlx/array.h                    |  43 ++++++++++
  mlx/backend/gpu/primitives.cpp |  26 ++++--
- mlx/backend/metal/device.cpp   |  81 +++++++++++++++++-
+ mlx/backend/metal/device.cpp   |  82 +++++++++++++++++-
  mlx/backend/metal/device.h     |  35 ++++++++
  mlx/backend/metal/eval.cpp     |  53 ++++++++----
  mlx/backend/metal/indexing.cpp |  21 ++++-
  mlx/backend/metal/metal.h      |   4 +
- 9 files changed, 419 insertions(+), 25 deletions(-)
+ 9 files changed, 420 insertions(+), 25 deletions(-)
 
 diff --git a/mlx/allocator.h b/mlx/allocator.h
-index 6ef859945..e08515839 100644
+index 760bf208..0c0dda50 100644
 --- a/mlx/allocator.h
 +++ b/mlx/allocator.h
 @@ -2,6 +2,8 @@
@@ -108,7 +107,7 @@ index 6ef859945..e08515839 100644
  #include <cstdlib>
  #include <functional>
  #include <utility>
-@@ -70,6 +72,9 @@ class Data {
+@@ -96,6 +98,9 @@ class Data {
    Data(Buffer buffer, Deleter d) : buffer_(buffer), deleter_(std::move(d)) {}
    Data(const Data& other) = delete;
    Data& operator=(const Data& other) = delete;
@@ -118,7 +117,7 @@ index 6ef859945..e08515839 100644
    Data(Data&& other) noexcept
        : buffer_(std::exchange(other.buffer_, Buffer(nullptr))),
          deleter_(std::exchange(other.deleter_, nullptr)),
-@@ -91,10 +96,39 @@ class Data {
+@@ -117,10 +122,39 @@ class Data {
      return owned_;
    }
  
@@ -159,7 +158,7 @@ index 6ef859945..e08515839 100644
    explicit Data(Buffer buffer) : buffer_(buffer), owned_(true) {}
    friend Data malloc(size_t size);
 diff --git a/mlx/array.cpp b/mlx/array.cpp
-index cf49a0fe5..1cee580b1 100644
+index cf49a0fe..1cee580b 100644
 --- a/mlx/array.cpp
 +++ b/mlx/array.cpp
 @@ -1,4 +1,7 @@
@@ -322,7 +321,7 @@ index cf49a0fe5..1cee580b1 100644
      : array_desc_(std::make_shared<ArrayDesc>(Shape{}, dtype)) {
    auto cval = static_cast<complex64_t>(val);
 diff --git a/mlx/array.h b/mlx/array.h
-index fd71104bc..9237996aa 100644
+index 59ab9419..3888ea72 100644
 --- a/mlx/array.h
 +++ b/mlx/array.h
 @@ -2,6 +2,7 @@
@@ -331,9 +330,9 @@ index fd71104bc..9237996aa 100644
  #include <algorithm>
 +#include <atomic>
  #include <cstdint>
+ #include <cstring>
  #include <functional>
- #include <memory>
-@@ -19,6 +20,40 @@ namespace mlx::core {
+@@ -20,6 +21,40 @@ namespace mlx::core {
  // Forward declaration
  class Primitive;
  
@@ -374,7 +373,7 @@ index fd71104bc..9237996aa 100644
  using ShapeElem = int32_t;
  using Shape = SmallVector<ShapeElem>;
  using Strides = SmallVector<int64_t>;
-@@ -286,6 +321,14 @@ class MLX_API array {
+@@ -287,6 +322,14 @@ class MLX_API array {
          (array_desc_->data.use_count() == 1) && array_desc_->data->is_owned();
    }
  
@@ -390,10 +389,10 @@ index fd71104bc..9237996aa 100644
    const std::vector<array>& siblings() const {
      return array_desc_->siblings;
 diff --git a/mlx/backend/gpu/primitives.cpp b/mlx/backend/gpu/primitives.cpp
-index bf17029ff..530648656 100644
+index eba17193..e0d6a2e2 100644
 --- a/mlx/backend/gpu/primitives.cpp
 +++ b/mlx/backend/gpu/primitives.cpp
-@@ -125,12 +125,28 @@ void DynamicSliceUpdate::eval_gpu(
+@@ -135,12 +135,28 @@ void DynamicSliceUpdate::eval_gpu(
      return;
    }
  
@@ -428,10 +427,10 @@ index bf17029ff..530648656 100644
    auto out_offset =
        compute_dynamic_offset(start_indices, out.strides(), axes_, s);
 diff --git a/mlx/backend/metal/device.cpp b/mlx/backend/metal/device.cpp
-index 2178217b3..80db363f9 100644
+index c717e5f9..ee3596b8 100644
 --- a/mlx/backend/metal/device.cpp
 +++ b/mlx/backend/metal/device.cpp
-@@ -425,6 +425,11 @@ DispatchStats dispatch_stats() {
+@@ -448,6 +448,11 @@ DispatchStats dispatch_stats() {
    s.gpu_gap_ns = acct.gpu_gap_ns.load(std::memory_order_relaxed);
    s.queue_ns = acct.queue_ns.load(std::memory_order_relaxed);
    s.now_ns = dispatch_clock_ns();
@@ -443,7 +442,7 @@ index 2178217b3..80db363f9 100644
    return s;
  }
  
-@@ -432,7 +437,7 @@ CommandEncoder::CommandEncoder(
+@@ -455,7 +460,7 @@ CommandEncoder::CommandEncoder(
      Device& d,
      int index,
      ResidencySets& residency_sets)
@@ -452,7 +451,7 @@ index 2178217b3..80db363f9 100644
    auto pool = new_scoped_memory_pool();
    queue_ = NS::TransferPtr(device_.mtl_device()->newCommandQueue());
    if (!queue_) {
-@@ -501,6 +506,12 @@ void CommandEncoder::register_output_array(const array& a) {
+@@ -535,6 +540,12 @@ void CommandEncoder::register_output_array(const array& a) {
    }
  }
  
@@ -465,7 +464,7 @@ index 2178217b3..80db363f9 100644
  void CommandEncoder::add_temporary(array arr) {
    temporaries_.push_back(std::move(arr));
  }
-@@ -594,9 +605,29 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
+@@ -628,9 +639,29 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
          }
        }
      }
@@ -495,7 +494,7 @@ index 2178217b3..80db363f9 100644
    }
  
    encoder_->updateFence(fence_.get());
-@@ -619,6 +650,7 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
+@@ -653,6 +684,7 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
    encoder_->endEncoding();
    encoder_.reset();
    needs_barrier_ = false;
@@ -503,10 +502,11 @@ index 2178217b3..80db363f9 100644
    concurrent_ = false;
    prev_inputs_.clear();
    next_inputs_.clear();
-@@ -626,6 +658,14 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
-   next_outputs_.clear();
-   concurrent_outputs_.clear();
-   all_inputs_.clear();
+@@ -663,6 +695,15 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
+ #ifndef NDEBUG
+   registered_data_ptrs_.clear();
+ #endif
++
 +  // The pins this encoder took stay until the command buffer completes; a
 +  // later encoder in the same buffer starts a new generation, so its
 +  // donations treat them as in-flight reads (fenced above), never as its own.
@@ -518,7 +518,7 @@ index 2178217b3..80db363f9 100644
  }
  
  void CommandEncoder::signal_event(Event event, uint64_t value) {
-@@ -660,14 +700,51 @@ void CommandEncoder::commit(std::function<void()> completion) {
+@@ -699,14 +740,51 @@ void CommandEncoder::commit(std::function<void()> completion) {
    if (ops == 0) {
      acct.empty_command_buffers.fetch_add(1, std::memory_order_relaxed);
    }
@@ -572,7 +572,7 @@ index 2178217b3..80db363f9 100644
            completion();
          }
 diff --git a/mlx/backend/metal/device.h b/mlx/backend/metal/device.h
-index 305a35a77..9e020cbb9 100644
+index c0ff6a3c..1f5bc641 100644
 --- a/mlx/backend/metal/device.h
 +++ b/mlx/backend/metal/device.h
 @@ -8,6 +8,7 @@
@@ -582,10 +582,10 @@ index 305a35a77..9e020cbb9 100644
 +#include <vector>
  
  #include "mlx/array.h"
- #include "mlx/backend/common/metal_kernel.h"
-@@ -101,6 +102,25 @@ class MLX_API CommandEncoder {
-   void commit(std::function<void()> completion = nullptr);
-   void synchronize();
+ #include "mlx/backend/common/custom_kernel.h"
+@@ -108,6 +109,25 @@ class MLX_API CommandEncoder {
+       const std::vector<array>& outputs);
+ #endif
  
 +  // Keep `data` alive until the command buffer holding the current encoder
 +  // has completed (gpu::eval pins every input of every primitive it
@@ -609,7 +609,7 @@ index 305a35a77..9e020cbb9 100644
    MTL::CommandBuffer* get_command_buffer() const {
      return buffer_.get();
    }
-@@ -147,6 +167,21 @@ class MLX_API CommandEncoder {
+@@ -157,6 +177,21 @@ class MLX_API CommandEncoder {
    // A map of prior command encoder outputs to their corresponding fence.
    std::unordered_map<const void*, NS::SharedPtr<MTL::Fence>> prev_ce_outputs_;
    std::mutex outputs_mtx_;
@@ -632,10 +632,10 @@ index 305a35a77..9e020cbb9 100644
  
  class MLX_API Device {
 diff --git a/mlx/backend/metal/eval.cpp b/mlx/backend/metal/eval.cpp
-index 43a6fb993..1128822ac 100644
+index b53feaea..87b3842b 100644
 --- a/mlx/backend/metal/eval.cpp
 +++ b/mlx/backend/metal/eval.cpp
-@@ -41,30 +41,55 @@ void eval(array& arr) {
+@@ -41,19 +41,49 @@ void eval(array& arr) {
        inputs = arr.inputs();
      }
  
@@ -692,6 +692,8 @@ index 43a6fb993..1128822ac 100644
 +    }
    }
  
+ #ifndef NDEBUG
+@@ -63,12 +93,7 @@ void eval(array& arr) {
    if (encoder.needs_commit()) {
      encoder.end_encoding();
      scheduler::notify_new_task(s);
@@ -706,10 +708,10 @@ index 43a6fb993..1128822ac 100644
  }
  
 diff --git a/mlx/backend/metal/indexing.cpp b/mlx/backend/metal/indexing.cpp
-index 4ee309773..6439a191c 100644
+index 14c5be61..a35fa55f 100644
 --- a/mlx/backend/metal/indexing.cpp
 +++ b/mlx/backend/metal/indexing.cpp
-@@ -721,10 +721,23 @@ void SliceUpdate::eval_gpu(const std::vector<array>& inputs, array& out) {
+@@ -730,10 +730,23 @@ void SliceUpdate::eval_gpu(const std::vector<array>& inputs, array& out) {
      return;
    }
  
@@ -738,10 +740,10 @@ index 4ee309773..6439a191c 100644
        prepare_slice(out, start_indices_, strides_);
  
 diff --git a/mlx/backend/metal/metal.h b/mlx/backend/metal/metal.h
-index ed2f79d37..2021c0524 100644
+index 8b32ffcd..471cae01 100644
 --- a/mlx/backend/metal/metal.h
 +++ b/mlx/backend/metal/metal.h
-@@ -65,6 +65,10 @@ struct DispatchStats {
+@@ -68,6 +68,10 @@ struct DispatchStats {
    uint64_t gpu_gap_ns = 0; // idle between consecutive buffers on the GPU
    uint64_t queue_ns = 0; // sum of GPU start - host commit time
    uint64_t now_ns = 0; // host clock when the snapshot was taken
@@ -753,7 +755,7 @@ index ed2f79d37..2021c0524 100644
  MLX_API DispatchStats dispatch_stats();
  
 
-From 93adc0d8a253f8d8e78d41d75e356858b8e5aa36 Mon Sep 17 00:00:00 2001
+From b93579b4605817ca5e483dba7ed3d527393d184f Mon Sep 17 00:00:00 2001
 From: Oleg Eterevsky <oleg@eterevsky.com>
 Date: Thu, 12 Nov 2026 11:23:51 +0100
 Subject: [PATCH 2/2] Test that a donated slice update waits for an in-flight
@@ -789,7 +791,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 48 insertions(+)
 
 diff --git a/python/tests/test_memory.py b/python/tests/test_memory.py
-index 8436dab09..80c086acf 100644
+index 8436dab0..80c086ac 100644
 --- a/python/tests/test_memory.py
 +++ b/python/tests/test_memory.py
 @@ -98,6 +98,54 @@ class TestMemory(mlx_tests.MLXTestCase):

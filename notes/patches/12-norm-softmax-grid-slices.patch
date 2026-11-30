@@ -1,0 +1,133 @@
+From df6c9b78ab162cecfc9177c799e3bb6657eaea17 Mon Sep 17 00:00:00 2001
+From: Oleg Eterevsky <oleg@eterevsky.com>
+Date: Sat, 7 Nov 2026 12:00:00 +0100
+Subject: [PATCH] Test softmax, logsumexp and the fast norms past a 2^32-thread
+ grid
+
+Fork test for the #4717 backport, which came without one. A
+(2**27 + 64, 4) float32 array (2 GB) launches (2**27 + 64) * 32 threads,
+2**32 + 2048: before the fix only its first 64 rows were written. Check
+rows 0, 2**26 and the last one of fast::rms_norm, fast::layer_norm,
+softmax and logsumexp against references computed on those rows.
+
+The two VJPs launch one threadgroup per row as well (and RMSNormVJP's
+slicing is this backport's own adaptation), so the norm test also checks
+their input gradient at rows on both sides of the slice boundaries
+(0, 63, 64, 4095, 2**26, 2**27, last) against the VJP of those rows
+alone, and the weight/bias gradients, sums over every row, against plain
+ops (relative error below 1e-4; unfixed the input gradient is wrong from
+row 64 on and the weight gradient is off by ~1.0).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ python/tests/test_fast.py | 61 +++++++++++++++++++++++++++++++++++++++
+ python/tests/test_ops.py  | 24 +++++++++++++++
+ 2 files changed, 85 insertions(+)
+
+diff --git a/python/tests/test_fast.py b/python/tests/test_fast.py
+index b50c2d56..3852a708 100644
+--- a/python/tests/test_fast.py
++++ b/python/tests/test_fast.py
+@@ -884,6 +884,67 @@ class TestFast(mlx_tests.MLXTestCase):
+         self.assertLess(mx.abs(gw1 - gw2).max() / mx.abs(gw1).mean(), 1e-5)
+         self.assertLess(mx.abs(gb1 - gb2).max() / mx.abs(gb1).mean(), 1e-5)
+ 
++    @unittest.skipIf("CI" in os.environ, "Allocates too much memory for CI")
++    def test_norm_rows_past_32bit_grid(self):
++        # One 32-thread threadgroup per row of 4: past 2**27 rows the launch
++        # has more than 2**32 threads, a grid Metal truncates silently, so
++        # only the first rows were normalized.
++        rows, dims = 2**27 + 64, 4
++        x = (mx.arange(rows * dims, dtype=mx.uint32) % 29).astype(mx.float32)
++        x = (x / 5.0 - 2.0).reshape(rows, dims)
++        w = mx.array([0.5, 0.75, 1.0, 1.25])
++        b = mx.array([-0.1, 0.0, 0.1, 0.2])
++        picks = mx.array([0, 2**26, rows - 1])
++        xs = x[picks]
++        for name, fast, ref in (
++            ("rms_norm", mx.fast.rms_norm(x, w, 1e-5), rms_norm(xs, w, 1e-5)),
++            (
++                "layer_norm",
++                mx.fast.layer_norm(x, w, b, 1e-5),
++                layer_norm(xs, w, b, 1e-5),
++            ),
++        ):
++            with self.subTest(name=name):
++                self.assertTrue(mx.allclose(fast[picks], ref, atol=1e-5).item())
++        del fast, ref
++
++        # The VJPs launch one threadgroup per row too. Check the input
++        # gradient at rows on both sides of the slice boundaries against the
++        # VJP of those rows alone, and the weight/bias gradients (sums over
++        # every row) against plain ops.
++        g = (mx.arange(rows * dims, dtype=mx.uint32) % 31).astype(mx.float32)
++        g = (g / 7.0 - 1.0).reshape(rows, dims)
++        picks = mx.array([0, 63, 64, 4095, 2**26, 2**27, rows - 1])
++        xs, gs = x[picks], g[picks]
++
++        def rms(x, w):
++            return mx.fast.rms_norm(x, w, 1e-5)
++
++        def ln(x, w, b):
++            return mx.fast.layer_norm(x, w, b, 1e-5)
++
++        for name in ("rms_norm", "layer_norm"):
++            with self.subTest(name=name + " vjp"):
++                if name == "rms_norm":
++                    _, grads = mx.vjp(rms, [x, w], [g])
++                    _, small = mx.vjp(rms, [xs, w], [gs])
++                    n = x * mx.rsqrt(mx.mean(x * x, axis=-1, keepdims=True) + 1e-5)
++                    refs = [mx.sum(g * n, axis=0)]
++                else:
++                    _, grads = mx.vjp(ln, [x, w, b], [g])
++                    _, small = mx.vjp(ln, [xs, w, b], [gs])
++                    mu = mx.mean(x, axis=-1, keepdims=True)
++                    var = mx.var(x, axis=-1, keepdims=True)
++                    n = (x - mu) * mx.rsqrt(var + 1e-5)
++                    refs = [mx.sum(g * n, axis=0), mx.sum(g, axis=0)]
++                self.assertTrue(
++                    mx.allclose(grads[0][picks], small[0], atol=1e-5).item()
++                )
++                for got, ref in zip(grads[1:], refs):
++                    err = mx.max(mx.abs(got - ref)) / mx.max(mx.abs(ref))
++                    self.assertLess(err.item(), 1e-4)
++                del grads, small, refs, n
++
+     def test_fast_transforms(self):
+         x = mx.random.uniform(shape=(2, 2, 8))
+ 
+diff --git a/python/tests/test_ops.py b/python/tests/test_ops.py
+index 447c9dab..84ef2719 100644
+--- a/python/tests/test_ops.py
++++ b/python/tests/test_ops.py
+@@ -2477,6 +2477,30 @@ class TestOps(mlx_tests.MLXTestCase):
+         with self.assertRaises(ValueError):
+             mx.softmax(mx.array(1.0), axis=-1)
+ 
++    @unittest.skipIf("CI" in os.environ, "Allocates too much memory for CI")
++    def test_softmax_logsumexp_rows_past_32bit_grid(self):
++        # One 32-thread threadgroup per row of 4: past 2**27 rows the launch
++        # has more than 2**32 threads, a grid Metal truncates silently, so
++        # only the first rows were reduced.
++        rows, dims = 2**27 + 64, 4
++        x = (mx.arange(rows * dims, dtype=mx.uint32) % 29).astype(mx.float32)
++        x = (x / 5.0 - 2.0).reshape(rows, dims)
++        picks = mx.array([0, 2**26, rows - 1])
++        xs = np.array(x[picks])
++        e = np.exp(xs - xs.max(axis=-1, keepdims=True))
++        expected = {
++            "softmax": e / e.sum(axis=-1, keepdims=True),
++            "logsumexp": np.log(np.exp(xs).sum(axis=-1)),
++        }
++        for name, y in (
++            ("softmax", mx.softmax(x, axis=-1)),
++            ("logsumexp", mx.logsumexp(x, axis=-1)),
++        ):
++            with self.subTest(name=name):
++                self.assertTrue(
++                    np.allclose(np.array(y[picks]), expected[name], atol=1e-5)
++                )
++
+     def test_concatenate(self):
+         a_npy = np.random.randn(32, 32, 32)
+         b_npy = np.random.randn(32, 32, 32)

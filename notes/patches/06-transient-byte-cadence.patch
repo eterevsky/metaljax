@@ -1,4 +1,4 @@
-From c848cfe569f827cdbe1eb4458a150605e13ff232 Mon Sep 17 00:00:00 2001
+From f1b262603eb097cc59c930ad117369d9e75aa49c Mon Sep 17 00:00:00 2001
 From: Oleg Eterevsky <oleg@eterevsky.com>
 Date: Wed, 9 Sep 2026 23:57:49 +0200
 Subject: [PATCH] Charge the command-buffer size budget for what a buffer
@@ -11,7 +11,7 @@ for READING a buffer, not for holding one.
 
 On a program whose weights are resident and large this splits command
 buffers at every weight read.  Measured on a DeepSeek-V2-Lite decode step
-(bf16, one token, 26 MoE layers): the routed-expert slab is
+(bf16, one token, 26 MoE layers; MLX v0.32.0, 2026-09): the routed-expert slab is
 [26, 64, 2048, 1408] bf16, and every routed `gather_mm` that touches it
 trips the budget on its own.  52 of the 149 command buffers per token are
 these splits -- two of them per layer holding a single dot and nothing
@@ -35,6 +35,11 @@ Off by default -- a caller who sized `MLX_MAX_MB_PER_BUFFER` against the
 old meaning should opt in rather than have the bound they chose loosened
 underneath them.
 
+The switch is read once, through `config::get` (#4647), into a
+function-local static: `needs_commit` runs on every GPU primitive, and a
+lookup per primitive is a cost the switch does not need.  It is documented
+next to MLX_MAX_MB_PER_BUFFER.
+
 Not changed here, but worth knowing before tuning either mode:
 `data_size()` is in ELEMENTS, so `(buffer_sizes_ >> 20) > max_mb` compares
 mega-ELEMENTS against a number named MB.  The effective byte budget is
@@ -42,16 +47,36 @@ mega-ELEMENTS against a number named MB.  The effective byte budget is
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- mlx/backend/metal/device.cpp | 44 +++++++++++++++++++++++++++++++++++-
- mlx/backend/metal/device.h   |  6 +++++
- mlx/utils.h                  | 10 ++++++++
- 3 files changed, 59 insertions(+), 1 deletion(-)
+ docs/src/usage/environment_variables.rst |  8 +++++
+ mlx/backend/metal/device.cpp             | 44 +++++++++++++++++++++++-
+ mlx/backend/metal/device.h               |  6 ++++
+ mlx/utils.h                              | 13 +++++++
+ 4 files changed, 70 insertions(+), 1 deletion(-)
 
+diff --git a/docs/src/usage/environment_variables.rst b/docs/src/usage/environment_variables.rst
+index b7256b07..26a05501 100644
+--- a/docs/src/usage/environment_variables.rst
++++ b/docs/src/usage/environment_variables.rst
+@@ -150,6 +150,14 @@ users. Their behavior may change as the implementation evolves.
+    Override the approximate memory limit, in megabytes, for one Metal command
+    buffer or CUDA graph. The default depends on the device.
+ 
++.. envvar:: MLX_MAX_MB_TRANSIENT_ONLY
++
++   On Metal, charge the :envvar:`MLX_MAX_MB_PER_BUFFER` limit for the arrays a
++   command buffer writes instead of every array it reads, so large resident
++   inputs (weights) do not end a command buffer on their own. The default is
++   ``0`` (the limit counts inputs). It is read once, at the first command
++   buffer size check.
++
+ .. envvar:: MLX_METAL_GPU_ARCH
+ 
+    Override the Metal GPU architecture string reported to MLX. This affects
 diff --git a/mlx/backend/metal/device.cpp b/mlx/backend/metal/device.cpp
-index 493e8e315..6525175f5 100644
+index 100b74ae..c50857ba 100644
 --- a/mlx/backend/metal/device.cpp
 +++ b/mlx/backend/metal/device.cpp
-@@ -384,6 +384,16 @@ void CommandEncoder::set_output_array(
+@@ -406,6 +406,16 @@ void CommandEncoder::set_output_array(
  
  void CommandEncoder::register_output_array(const array& a) {
    all_outputs_.insert(a.buffer().ptr());
@@ -65,13 +90,13 @@ index 493e8e315..6525175f5 100644
 +  if (buffer_out_bufs_.insert(a.buffer().ptr()).second) {
 +    buffer_out_sizes_ += a.data_size();
 +  }
- 
-   auto buf = static_cast<MTL::Resource*>(const_cast<void*>(a.buffer().ptr()));
-   if (concurrent_) {
-@@ -536,7 +546,37 @@ void CommandEncoder::wait_event(Event event, uint64_t value) {
- 
- bool CommandEncoder::needs_commit() const {
-   auto [max_ops, max_mb] = device_.get_max_ops_mb_per_buffer();
+ #ifndef NDEBUG
+   if (a.data_shared_ptr()->is_owned()) {
+     registered_data_ptrs_.push_back(a.buffer().raw_ptr());
+@@ -568,7 +578,37 @@ bool CommandEncoder::needs_commit() const {
+   auto [max_ops, max_mb] = device_.get_default_max_ops_mb_per_buffer();
+   max_ops = env::max_ops_per_buffer(max_ops);
+   max_mb = env::max_mb_per_buffer(max_mb);
 -  return (buffer_ops_ > max_ops) || ((buffer_sizes_ >> 20) > max_mb);
 +  // WHICH BYTES THE SIZE BUDGET COUNTS.
 +  //
@@ -107,7 +132,7 @@ index 493e8e315..6525175f5 100644
  }
  
  void CommandEncoder::commit(std::function<void()> completion) {
-@@ -585,6 +625,8 @@ void CommandEncoder::commit(std::function<void()> completion) {
+@@ -617,6 +657,8 @@ void CommandEncoder::commit(std::function<void()> completion) {
    buffer_ = NS::RetainPtr(queue_->commandBufferWithUnretainedReferences());
    buffer_ops_ = 0;
    buffer_sizes_ = 0;
@@ -117,10 +142,10 @@ index 493e8e315..6525175f5 100644
  
  void CommandEncoder::synchronize() {
 diff --git a/mlx/backend/metal/device.h b/mlx/backend/metal/device.h
-index 305a35a77..8b9b4c4dc 100644
+index c0ff6a3c..c52da3a0 100644
 --- a/mlx/backend/metal/device.h
 +++ b/mlx/backend/metal/device.h
-@@ -116,6 +116,12 @@ class MLX_API CommandEncoder {
+@@ -123,6 +123,12 @@ class MLX_API CommandEncoder {
    NS::SharedPtr<MTL::CommandBuffer> buffer_;
    int buffer_ops_{0};
    size_t buffer_sizes_{0};
@@ -134,23 +159,26 @@ index 305a35a77..8b9b4c4dc 100644
    // The residency set and how many of its sets this queue has attached.
    ResidencySets& residency_sets_;
 diff --git a/mlx/utils.h b/mlx/utils.h
-index 4b7e6d12d..90191b132 100644
+index bcbc5d16..daaedd1b 100644
 --- a/mlx/utils.h
 +++ b/mlx/utils.h
-@@ -217,6 +217,16 @@ inline bool residency_debug() {
-   return residency_debug_;
+@@ -197,6 +197,19 @@ inline bool enable_tf32() {
+   return config::get("MLX_ENABLE_TF32", 1);
  }
  
 +// MLX_MAX_MB_TRANSIENT_ONLY: charge the per-command-buffer size budget for
 +// what the buffer ALLOCATES (the arrays it writes) instead of everything it
 +// reads.  See `CommandEncoder::needs_commit`.  Off by default: the budget
-+// keeps its historical meaning until a user opts in.
++// keeps its historical meaning until a user opts in.  Read once, at the first
++// lookup: `needs_commit` asks on every GPU primitive, and a `config::get`
++// there (a string key, a shared lock and a hash lookup) would be paid per
++// primitive.
 +inline bool max_mb_transient_only() {
-+  static bool max_mb_transient_only_ =
-+      get_var("MLX_MAX_MB_TRANSIENT_ONLY", 0) != 0;
-+  return max_mb_transient_only_;
++  static const bool transient_only =
++      config::get("MLX_MAX_MB_TRANSIENT_ONLY", 0) != 0;
++  return transient_only;
 +}
 +
- inline bool metal_fast_synch() {
-   static bool metal_fast_synch = get_var("MLX_METAL_FAST_SYNCH", 0);
-   return metal_fast_synch;
+ } // namespace env
+ 
+ } // namespace mlx::core

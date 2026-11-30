@@ -157,8 +157,10 @@ bool IsIndexArray(const mx::array& a) {
 // the host never waits inside an iteration): 14 iterations queued per
 // submission, 0.3 GB each, MLX's active memory 0.4 -> 4.8 GB in 20 ms, a
 // 5.5 GB process for a 0.3 GB working set -- and RESOURCE_EXHAUSTED on a
-// crowded 32 GB machine.  MLX's own back-pressure (transforms.cpp
-// MAX_ACTIVE_TASKS, 10 command buffers) never fires there: one 357-kernel
+// crowded 32 GB machine.  MLX's own back-pressure (MAX_ACTIVE_TASKS,
+// 10 command buffers: transforms.cpp eval_impl through v0.32.4,
+// scheduler.cpp `Scheduler::wait_for_capacity` from v0.32.5, same
+// threshold) never fires there: one 357-kernel
 // iteration is less than one 800-op command buffer.
 //
 // So a loop whose op-count window could queue more than the budget runs
@@ -442,7 +444,8 @@ std::vector<mx::array> run_chunked(Program* body,
   // kChunkAccMb).
   // How far the host may run ahead of the device, in submitted chunks
   // (`g_cfg.chunk_inflight`, METALJAX_CHUNK_INFLIGHT).  MLX's own
-  // back-pressure (transforms.cpp MAX_ACTIVE_TASKS) counts only the command
+  // back-pressure (MAX_ACTIVE_TASKS; scheduler.cpp wait_for_capacity since
+  // v0.32.5, eval_impl before) counts only the command
   // buffers its 800-op / 512 MB rule commits in the MIDDLE of an eval, never
   // the one `async_eval` commits at its end -- so a chunk that fits one
   // command buffer is never counted, and a loop of such chunks lets the

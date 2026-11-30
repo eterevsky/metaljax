@@ -1,0 +1,56 @@
+From a29dc6d4b2cbb6e5f5c418058ece86b710495476 Mon Sep 17 00:00:00 2001
+From: Oleg Eterevsky <oleg@eterevsky.com>
+Date: Sat, 7 Nov 2026 12:00:00 +0100
+Subject: [PATCH] Test view contiguity flags against the kernels that trust
+ them
+
+Fork test on top of the #4588 backport. test_view_contiguity pairs the
+uint8 view of a uint32 vector with a transposed array through add (binary
+VectorVector), where (ternary VectorVectorVector) and a compiled two-op
+kernel, and the uint8 view of a transpose with a reversed 3-D transpose.
+All four fail on v0.32.0 on both devices and pass with the fix.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ python/tests/test_ops.py | 28 ++++++++++++++++++++++++++++
+ 1 file changed, 28 insertions(+)
+
+diff --git a/python/tests/test_ops.py b/python/tests/test_ops.py
+index 447c9dab..335864df 100644
+--- a/python/tests/test_ops.py
++++ b/python/tests/test_ops.py
+@@ -4399,6 +4399,34 @@ class TestOps(mlx_tests.MLXTestCase):
+         expected = expected + np.arange(8, dtype=np.int16).reshape(2, 4).T
+         self.assertTrue(np.array_equal(a + b, expected))
+ 
++    def test_view_contiguity(self):
++        # Viewing as a smaller type grows the last axis, so the view of a
++        # vector (row and col contiguous) or of a transpose (col contiguous)
++        # is not col contiguous. Binary, ternary and compiled kernels must not
++        # pair it element by element with a col contiguous array.
++        x_np = (np.arange(16, dtype=np.uint64) * 2654435761 % 2**32).astype(
++            np.uint32
++        )
++        y_np = (np.arange(64) * 7 % 251).astype(np.uint8).reshape(4, 16)
++        x, y = mx.array(x_np), mx.array(y_np)
++        v = mx.expand_dims(x, -1).view(mx.uint8)
++        v_np = x_np.reshape(16, 1).view(np.uint8)
++        self.assertTrue(np.array_equal(v + y.T, v_np + y_np.T))
++        self.assertTrue(
++            np.array_equal(
++                mx.where(y.T > 100, v, y.T), np.where(y_np.T > 100, v_np, y_np.T)
++            )
++        )
++        fun = mx.compile(lambda a, b: (a + b) + (a ^ b))
++        expected = (v_np + y_np.T) + (v_np ^ y_np.T)
++        self.assertTrue(np.array_equal(fun(v, y.T), expected))
++
++        z_np = (np.arange(64) * 5 % 251).astype(np.uint8).reshape(4, 4, 4)
++        v = mx.expand_dims(x.reshape(4, 4).T, -1).view(mx.uint8)
++        v_np = x_np.reshape(4, 4).T.copy().reshape(4, 4, 1).view(np.uint8)
++        z = mx.array(z_np).transpose(2, 1, 0)
++        self.assertTrue(np.array_equal(v + z, v_np + z_np.transpose(2, 1, 0)))
++
+     def _hadamard(self, N):
+         # Matches scipy.linalg.hadamard
+         H = np.array([[1]], dtype=np.int64)

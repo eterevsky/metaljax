@@ -1,3 +1,27 @@
+# Branch `fix-0.32.5/scan-nan-propagation` -- RE-RESOLVED: CPU half against upstream #4912 (5598dfa0)
+
+Old: `fix-0.32.4/scan-nan-propagation` (patch 07, head 1a3067038). New head: 12ff8ad0d on v0.32.5 (cfc675e9). Patch: `07-scan-nan-propagation.patch`.
+
+## Port to v0.32.5
+
+#4912 changed the same CPU Min/Max lambdas (cpu/scan.cpp) from `numeric_limits<U>::quiet_NaN()` to `static_cast<U>(numeric_limits<float>::quiet_NaN())`, fixing the float16/bfloat16 NaN->0 bullet of this note. Resolved by taking this patch's lambdas (they replace that code and subsume the fix: first NaN wins, bit for bit, complex included); no other v0.32.5 change touches cpu/scan.cpp. The Metal half (kernels/scan.h) and the test apply unchanged; upstream's extended test_cummax_cummin_nan (f16/bf16 cases) stays. Message: the first bullet now credits #4912, the remaining two cases are stated for v0.32.5, and the vanilla-failure claim is marked to be re-run.
+
+## Does it still do what it says? (read off the v0.32.5 code)
+
+Read: cpu/scan.cpp on the branch = the fork-0.32.4 file exactly (diff empty); Metal scan.h's only upstream change since v0.32.4 is #4430 (c5afbf39), which the 0.32.4 fork already carried, so the Metal half is the shipped code.
+
+## Planned check (written before the build)
+
+Build; `test_scans_nan` and `test_cummax_cummin_nan` on vendor/0.32.5 (gpu, cpu) and on vanilla v0.32.5 (expected: test_scans_nan still FAILS on vanilla on both devices -- payload and complex NaN -- and passes on the fork); the plugin's tests/test_cumulative_nan.py.
+
+## Built and run (2026-11-30; branches.tsv column 10, README.txt)
+
+build ok; test_scans_nan FAIL on vanilla gpu+cpu (payload/canonical NaN), ok on fork; test_cummax_cummin_nan ok both
+
+---
+
+## The fix-0.32.4 note (unchanged below this line)
+
 # Branch `fix-0.32.4/scan-nan-propagation` — shrunk to the delta over upstream #4047
 
 Old: `fix/scan-nan-propagation` (9773153b7, the cumnan item). Upstream #4047

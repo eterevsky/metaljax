@@ -20,7 +20,7 @@ macOS/MLX updates), **debug-bisect** (diagnosis only).
 | `METALJAX_FOLD` | `1` | debug-bisect | plugin-native only: =0 turns off the P30 constant fold (`FoldConstants`: a REGION frame's argument-independent subgraphs evaluated once at lowering and stored as payloads) |
 | `METALJAX_FOLD_MAX_MB` | `96` | user knob | plugin-native only: the largest single fold PAYLOAD entry; a bigger one is kept on the tape and its const inputs fold instead |
 | `METALJAX_FOLD_TOTAL_MB` | `256` | user knob | plugin-native only: cap on the payloads one fold keeps, per region FRAME (a body, a cond, a branch), not per executable: every frame that folds holds its own |
-| `METALJAX_FOLD_HOISTED` | `1` | debug-bisect | plugin-native only (0.12.1): =0 restores the 0.12.0 fold -- no hoisted constant capture is read as a fold leaf (jax 0.12 inlines scan bodies and XLA's parse hoists their constants into @main, row 10's regression), a size-1 payload the %.7g rule rejects gives the frame's whole fold up instead of being kept on the tape with its size-1 cone, and payloads are stored as computed (no uniform-view rewrite) |
+| `METALJAX_FOLD_HOISTED` | `1` | debug-bisect | plugin-native only (0.12.1): =0 restores the 0.12.0 fold -- no hoisted constant capture is read as a fold leaf (jax 0.12 inlines scan bodies and XLA's parse hoists their constants into @main, row 10's regression), a size-1 payload the literal rule (`LiteralSafe`) rejects gives the frame's whole fold up instead of being kept on the tape with its size-1 cone, and payloads are stored as computed (no uniform-view rewrite). Not exactly the 0.12.0 fold since 0.12.1: the literal rule also refuses a -0.0 of any float width (the vendored MLX's rule), so a size-1 payload of rank >= 1 holding -0.0 gives up the frame's fold there too, and a rank-0 one rides in a one-element buffer |
 | `METALJAX_FOLD_EVAL_MB` | `256` | user knob | plugin-native only (0.12.1): bound on the estimated peak of live intermediates a fold through hoisted leaves may evaluate at lowering (a branch that never runs is evaluated too); over it, that frame folds without the leaves (row 10's YaRN table: 130 MB). The `read N hoisted ... (evaluation peak X MB)` line under METALJAX_DEBUG gives the estimate |
 | `METALJAX_FLUSH_CLEAR_MB` | `32768` | user knob | CAP on the pool an eager flush may leave cached; -1 disables the trim (P25 shipped this at 2048 as a fixed watermark; P27 made it a cap) |
 | `METALJAX_FLUSH_FLOOR_MB` | `2048` | user knob | plugin-native only: watermark a flush falls back to when neither rule below grants more — P25's shipped value, i.e. the no-regression floor |
@@ -84,9 +84,35 @@ macOS/MLX updates), **debug-bisect** (diagnosis only).
 | `METALJAX_VERIFY_COMPILE` | `None` | debug-bisect | plugin-native only: =1 runs every executable a second time op by op and reports outputs that differ from the compiled path; =dump also prints the arguments and both answers |
 | `MJDBG_VERIFY_MSL` | `None` | debug-bisect | verify every msl plan against the raw loop; dumps mismatches |
 
-metaljax also sets `MLX_ENABLE_TF32=0` (or, under
-`METALJAX_MATMUL_PRECISION=highest`, the historical `MLX_METAL_GPU_ARCH=applegpu_g16g`
-arch pin -- see METALJAX_MATMUL_PRECISION), `MLX_MAX_OPS_PER_BUFFER` and
-`MLX_MAX_MB_PER_BUFFER` before MLX builds its Metal device (`setenv` with
-overwrite=0 in `plugin-native/metal/metal_client.cc`, `os.environ.setdefault`
-in the loader `src/jax_plugins/metal/__init__.py`): an exported value wins.
+METALJAX_MATMUL_PRECISION is the switch between exact f32 and the neural
+accelerators' f32 path; `MLX_*` variables are implementation details of the
+current engine, not a supported interface (Oleg, 2026-11-30).  The precision
+pair is set from the mode before MLX builds its Metal device -- by the loader
+(`src/jax_plugins/metal/__init__.py` `_apply_matmul_precision`) and again by
+the plugin's static initializer (`plugin-native/metal/metal_client.cc`
+`ApplyMatmulPrecision`, for C++ embedders):
+`high` (default, and any unrecognised value) sets `MLX_ENABLE_TF32=0`
+OVERRIDING an exported value; `highest` sets `MLX_METAL_GPU_ARCH=applegpu_g16g`
+and `MLX_ENABLE_TF32=0`, both overriding; `default` sets `MLX_ENABLE_TF32=1`
+only if nothing was exported (MLX's own behaviour honours the export).  An
+exported value that disagrees with the mode is reported once per process
+(Python `logging` WARNING from the loader; stderr from the plugin when no
+loader ran), naming the variable, the mode and the remedy.
+The override is process-wide: any other MLX loaded into the same process
+(a pip `mlx` imported later) sees the same values.
+`METALJAX_PRECISION_APPLIED` (internal, "<pid>:K=V,...", the two precision
+variables only) records what METALJAX wrote -- in this process, plus an
+ancestor's entries whose value is unchanged -- never a user's export, so
+metaljax never warns about a value it set itself.  Nothing is erased: an
+inherited value counts as the process's own.  When that keeps a child
+STRICTER than its own mode -- a `default` child of a `high` / `highest`
+parent keeps MLX_ENABLE_TF32=0 (f32 stays off the accelerators, slower than
+MLX's default), or a `high` / `default` child of a `highest` parent keeps
+MLX_METAL_GPU_ARCH=applegpu_g16g (bf16 / f16 / quantized matmuls also off
+the accelerators) -- metaljax says so once (a WARNING-level note naming the
+variable, where it came from, the cost and the remedy: unset that variable
+in the child's environment).
+The command-buffer budgets `MLX_MAX_OPS_PER_BUFFER` / `MLX_MAX_MB_PER_BUFFER`
+(and the fork's `MLX_MAX_MB_TRANSIENT_ONLY`) are still set only as defaults
+(`setenv` overwrite=0 / `os.environ.setdefault`): an exported value wins, as
+tests and A/B probes rely on.

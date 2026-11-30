@@ -4536,13 +4536,21 @@ def _stacked_relayout_forms():
     slices in @main; the scanned form is the helper-call spelling inside a
     while loop, the way maxtext's decode body reads it.
 
-    Both are M = 1 -- one decoded token, the row-10 geometry -- because that
-    is where the bit contract lives: at M = 1 the pack is read by the same
-    gemv `gather_mm` dispatches for every other stacked read.  (At M > 1
-    `gather_mm` and the slice chain's `matmul` pick different steel kernels
-    and accumulate K in different orders -- measured 9.6e-7 relative on
-    K = 512 -- which is the stacked recognizer's own, pre-B3 class; the
-    M = 3 differential case above covers it at DOT tolerance.)  The dots are
+    All are M = 1 -- one decoded token, the row-10 geometry, where the form
+    applies.  The relayout reads its pack with `gather_mm` (metal_stacked.cc)
+    -- the same gemv `gather_mm` dispatch as every other stacked read -- and
+    the arm it replaces (the slice chain, which is also what
+    METALJAX_STACKED_RELAYOUT=0 runs) with the plain matmul's `gemv_t`.  The
+    two do NOT share a tiling: on MLX v0.32.5 #4850 re-tiles `gemv_t` for
+    K >= 256 with few simdgroups (bm = 4 at N < 1024) and fork 02's occupancy
+    floor narrows it in its band (K >= 8192, 4065 <= N <= 15872), neither of
+    which `gather_mv` has -- so the two arms accumulate K in different orders
+    (f32 reorder class, measured 3.97e-7 relative at K = 512; at K >= 8192
+    already on 0.12.0's MLX through fork 02).  `_p41_stacked_relayout`
+    therefore holds each arm to an f64 reference bound, not to each other's
+    bits.  (At M > 1 the two pick different steel kernels too -- the M = 3
+    differential case above covers it at DOT tolerance.)  The third form is
+    K = 8192 -> N = 4096, inside fork 02's band.  The dots are
     spelled with `dot_general` directly (`jnp.einsum` folds the head axes
     through a reshape the matcher does not read through), and the inline
     slice with `lax.dynamic_slice` (`dynamic_index_in_dim`'s helper carries
@@ -4561,6 +4569,8 @@ def _stacked_relayout_forms():
     W = _rand((8, 4, 64, 64), 91) * 0.1
     Ws = _rand((8, 4, 64, 512), 92) * 0.05
     h0 = _rand((m, 8, 64), 93) * 0.1
+    xb = _rand((m, 16, 512), 94) * 0.1
+    Wb = _rand((16, 2, 512, 4096), 95) * 0.02
 
     def inline(x, W, i):
         w = jax.lax.dynamic_slice(jnp.transpose(W, (1, 0, 2, 3)),
@@ -4568,14 +4578,80 @@ def _stacked_relayout_forms():
         return jax.lax.dot_general(x, w.reshape(8, 64, 64), dn)
 
     def scanned(h, W):
+        # The per-layer states come back too (`ys`), so the check can bound
+        # each layer from the device's OWN previous state.
         def body(h, w):
-            return jax.lax.dot_general(h, w, dn).reshape(m, 8, 64), None
-        return jax.lax.scan(body, h, jnp.transpose(W, (1, 0, 2, 3)))[0]
+            h2 = jax.lax.dot_general(h, w, dn).reshape(m, 8, 64)
+            return h2, h2
+        return jax.lax.scan(body, h, jnp.transpose(W, (1, 0, 2, 3)))
+
+    def inline_wide(x, W, i):
+        w = jax.lax.dynamic_slice(jnp.transpose(W, (1, 0, 2, 3)),
+                                  (i, 0, 0, 0), (1, 16, 512, 4096))
+        return jax.lax.dot_general(x, w.reshape(16, 512, 4096), dn)
 
     return [
         ("o-proj inline", inline, [x, W, np.array(3, np.int32)]),
         ("o-proj scanned", scanned, [h0, Ws]),
+        ("o-proj K8192 N4096 inline", inline_wide,
+         [xb, Wb, np.array(1, np.int32)]),
     ]
+
+
+def _stacked_relayout_reference(label, args, ans):
+    """f64 reference, per-output error margin and wrong-layer sentinels for
+    one `_stacked_relayout_forms` form, given the device's answer `ans`
+    (the form's outputs flattened and concatenated, as the child prints).
+
+    The margin is EMPIRICAL, not a proof: 2 * eps * sum_k |x_k| |w_kn| per
+    output, an f32-reorder margin (the rigorous first-order worst case for an
+    arbitrary summation order is about (K - 1) * u * sum|x||w|, u = eps / 2).
+    Measured headroom on MLX v0.32.5: the worst output reaches 0.27 x the
+    margin at K = 8192 and 0.11 x at K = 512 (both arms).
+
+    Inline forms: one dot, the reference is x @ W[i] in f64; the sentinels
+    are the answers of layers i - 1 and i + 1.  Scanned form: each layer is
+    bounded from the DEVICE's own previous state -- the scan returns its
+    carry and its per-layer states ys[l], and layer l's reference is
+    f64(ys[l-1]) @ W[l] (ys[-1] = h0) with the margin 2 eps |ys[l-1]| |W[l]|,
+    so the margin stays f32-class at every depth (carrying the previous
+    layer's error through |W| grew it ~20x per layer, to a median 3.5 % of
+    |ref|); the sentinels are the same step through layer l + 1 (l - 1 for
+    the last).  The carry must equal ys[L-1] exactly.  Returns (ref, margin,
+    [sentinels], extra failure text or None), all flat over `ans`."""
+    eps = float(np.finfo(np.float32).eps)
+    ans = np.asarray(ans, np.float64).ravel()
+
+    def layer(W, i):  # [heads, L, hd, N] -> [heads * hd, N] of layer i
+        w = np.asarray(W, np.float64)[:, i]
+        return w.reshape(-1, w.shape[-1])
+
+    if "scanned" in label:
+        h0, W = args
+        L = W.shape[1]
+        m = h0.shape[0]
+        width = int(np.prod(h0.shape[1:]))
+        carry = ans[:m * width].reshape(m, width)
+        ys = ans[m * width:].reshape(L, m, width)
+        extra = None
+        if not np.array_equal(carry, ys[-1]):
+            extra = "the carry differs from the last layer's state"
+        prev = [np.asarray(h0, np.float64).reshape(m, width)] + list(ys[:-1])
+        ref = np.stack([prev[l] @ layer(W, l) for l in range(L)])
+        margin = np.stack([2 * eps * (np.abs(prev[l]) @ np.abs(layer(W, l)))
+                           for l in range(L)])
+        wrong = np.stack([prev[l] @ layer(W, l + 1 if l + 1 < L else l - 1)
+                          for l in range(L)])
+        cat = lambda a, b: np.concatenate([a.ravel(), b.ravel()])
+        return (cat(ref[-1], ref), cat(margin[-1], margin), [cat(wrong[-1], wrong)],
+                extra)
+    x, W, i = args
+    i = int(i)
+    xx = np.asarray(x, np.float64).reshape(x.shape[0], -1)
+    ref = xx @ layer(W, i)
+    margin = 2 * eps * (np.abs(xx) @ np.abs(layer(W, i)))
+    wrong = [xx @ layer(W, j) for j in (i - 1, i + 1) if 0 <= j < W.shape[1]]
+    return ref.ravel(), margin.ravel(), [w.ravel() for w in wrong], None
 
 
 def _stacked_pack_forms():
@@ -5161,7 +5237,9 @@ def _proj_pack_forms():
           rotate-half rope on q and k, the K/V cache updates -- inside a
           counted while whose bound is an ARGUMENT (so the body is a region,
           never unrolled) with the weights as carries, the way the real
-          decode program reads them.  Policy `kv` packs K+V and leaves q.
+          decode program reads them.  Policy `kv` packs K+V and leaves q;
+          `auto` packs NOTHING here on MLX v0.32.5 (#4850's bm4 k/v stay
+          out of a bm1 pack: row 7 measured fastest unpacked).
       F2  row 11's shape at the top level, no bias, q/k norms over the head
           dim: x[1,1,1024] . W[1024,16,128] / [1024,8,128] / [1024,8,128].
           Called FOUR times with fresh weights (the repack contract: two
@@ -5176,16 +5254,28 @@ def _proj_pack_forms():
       F8  DONATED weights, returned updated in place: declines (a pack would
           repack every call), called three times with fresh weights.
       F9  K = 8192 with the packed N crossing 2048: a different gemv_t
-          summation tree, tolerance-level.
-      F10 weights stored [N, K] (`x @ W.T`, an Equinox/PyTorch port) in
-          f32: the members run MLX's non-T `gemv`, so the pack is laid out
-          [n_total, K] BY STORAGE and stays bit-identical (f32 exposes a
-          reorder bf16 rounding would hide).
+          PSO (members bn4, pack #4850's bn8) with the SAME order key
+          (bm1, sm8), so bit-identical (measured; `_gemv_order`).
+      F10 weights stored [N, K] and contracted on dim 1 (`einsum
+          bqm,hm->bqh`, an Equinox/PyTorch-port spelling; jnp `x @ W.T`
+          is not this class: it emits a stablehlo.transpose of the weight,
+          which the matcher declines) in f32: the members run MLX's non-T
+          `gemv`, so the pack is laid out [n_total, K] BY STORAGE and stays
+          bit-identical (f32 exposes a reorder bf16 rounding would hide).
       F11 the weights behind ONE tuple `optimization_barrier` (jax's usual
           way to pin a pytree), one of them returned as is: looked
           through, packed, the pass-through is not an update.
       F12 weights the program UPDATES (`w - lr * g`, not donated: texmo's
           training-step shape): declines at analysis, no repack storm.
+      F13 F1's K/V shape in f32 ([2880,512] + [2880,512]) and F14 the same
+          at K = 1024: on MLX v0.32.5 each N = 512 member takes #4850's
+          few-simdgroup tile (bm4/bn2) and the packed N = 1024 does not
+          (bm1/bn4), so the pack reorders K -- band-crossing, a few f32
+          ULP, reported (on v0.32.4 they were one band, bit-identical).
+      F15 q beside a K/V pair that stays in ONE tile when packed, bf16:
+          K = 2048, q [2048,4096], k/v [2048,256]: the members and their
+          512 pack are all #4850's bm4/bn2, so `auto` LEAVES q alone (the
+          only form that exercises that branch) and packs K+V, bit-identical.
     `calls` is how many times the child runs the form (each with fresh
     inputs); a label with a call suffix is one answer.
     """
@@ -5293,6 +5383,35 @@ def _proj_pack_forms():
                 rnd((2048, 32), seed + 1, 0.02, np.float32),
                 rnd((2048, 32), seed + 2, 0.02, np.float32)]
 
+    # --- F13 / F14 ----------------------------------------------------
+    # f32 K/V-shaped pairs whose members and pack sit in different gemv_t
+    # tiles on MLX v0.32.5 (#4850: each N = 512 member is bm4/bn2, the
+    # packed N = 1024 is bm1/bn4 -- a different K order): band-crossing,
+    # and f32 shows the reorder bf16 rounding hides in F1.
+    def proj_f13(x, w1, w2):
+        return x @ w1, x @ w2
+
+    def f13_args(seed):
+        return [rnd((1, 2880), seed, 1.0, np.float32),
+                rnd((2880, 512), seed + 1, 0.02, np.float32),
+                rnd((2880, 512), seed + 2, 0.02, np.float32)]
+
+    def proj_f14(x, w1, w2):
+        return x @ w1, x @ w2
+
+    def proj_f15(x, wq, wk, wv):
+        return x @ wq, x @ wk, x @ wv
+
+    def f15_args(seed):
+        return [rnd((1, 2048), seed), rnd((2048, 4096), seed + 1, 0.02),
+                rnd((2048, 256), seed + 2, 0.02),
+                rnd((2048, 256), seed + 3, 0.02)]
+
+    def f14_args(seed):
+        return [rnd((1, 1024), seed, 1.0, np.float32),
+                rnd((1024, 512), seed + 1, 0.02, np.float32),
+                rnd((1024, 512), seed + 2, 0.02, np.float32)]
+
     # --- F6 -----------------------------------------------------------
     c1 = rnd((256, 128), 601, 0.05, np.float32)
     c2 = rnd((256, 128), 602, 0.05, np.float32)
@@ -5393,54 +5512,93 @@ def _proj_pack_forms():
         ("F10 NK-stored f32 pair", jax.jit(proj_f10), f10_args, 1),
         ("F11 tuple barrier pair", jax.jit(proj_f11), f11_args, 1),
         ("F12 updated pair", jax.jit(proj_f12), f12_args, 1),
+        ("F13 K2880 f32 pair", jax.jit(proj_f13), f13_args, 1),
+        ("F14 K1024 f32 pair", jax.jit(proj_f14), f14_args, 1),
+        ("F15 q beside a one-tile K/V", jax.jit(proj_f15), f15_args, 1),
     ]
 
 
 def _gemv_band(K, N, nk):
-    """The tile MLX's M = 1 dispatch picks for a [K -> N] dot, reduced to
-    what fixes the per-output K summation order (mlx-src/mlx/backend/metal/
-    matmul.cpp 1085-1153, gemv.h): `gemv_t` for a [K, N] weight orders by
-    (BM, SM, TM) with the fork's occupancy floor on (sm, sn); the non-T
-    `gemv` for an [N, K] weight by (BN, SN, TN).  Two dots with equal bands
-    run the same instruction sequence per output; a different band is a
-    different PSO (expected identical, compiler-dependent) or, past the
-    floor, a different tree."""
+    """The tile MLX's M = 1 dispatch picks for a [K -> N] dot at batch 1
+    (metal_proj.cc `TileOf`, the policy's speed key): (kernel, bm, bn, sm,
+    sn).  Mirrors the vendored MLX v0.32.5 + fork mlx/backend/metal/
+    matmul.cpp `gemv_axbpy`: the transposed branch ~1240-1305 (#4850's
+    few-simdgroup retiling -- n_simdgroups = ceil(N / ((large_mat ? 8 : 4)
+    * tn)), bm = 4 / bn = 2 below N = 1024, bn = 8 for a large matrix --
+    then fork 02's occupancy floor on (sm, sn)); the non-T branch
+    ~1306-1320, unchanged since v0.32.4 (sn 32, bm 8 from N = 4096 else 4;
+    K <= 64: bm 1, sm 8, sn 4; K >= 16 N: bm 1, bn 8)."""
     if not nk:
-        sm, sn = (4, 8) if (K >= 8192 and N >= 2048) else (8, 4)
-        bn = 16 if N >= 2048 else 4 if N >= 512 else 2
         tn = 1 if N < 4 else 4
+        large = K >= 8192 and N >= 2048
+        nsg = -(-N // ((8 if large else 4) * tn))
+        few = tn == 4 and K >= 256 and nsg < 128
+        sm, sn = (4, 8) if (large and not few) else (8, 4)
+        bm = 1
+        if few and N < 1024:
+            bm, bn = 4, 2
+        elif few and large:
+            bn = 8
+        else:
+            bn = 16 if N >= 2048 else 4 if N >= 512 else 2
         while sn > 4 and (N + bn * sn * tn - 1) // (bn * sn * tn) < 32:
             sn //= 2
             sm *= 2
-        return ("gemv_t", 1, sm, 4, bn, sn, tn)
+        return ("gemv_t", bm, bn, sm, sn)
     bn, sm, sn = 1, 1, 32
+    bm = 8 if N >= 4096 else 4
     if K <= 64:
-        sm, sn = 8, 4
+        bm, sm, sn = 1, 8, 4
     elif K >= 16 * N:
-        bn = 8
-    tn = 4
-    return ("gemv", bn, sn, tn, sm)
+        bm, bn = 1, 8
+    return ("gemv", bm, bn, sm, sn)
 
 
-# Per form: K, the members' n_i under the `kv` policy, the storage class;
-# `all` adds the q member the policy leaves alone.  From these the contract
-# decides which forms must be BIT-identical to the literal dots (every
-# member in the pack's band) and which report their bits and hold a ULP.
+def _gemv_order(K, N, nk):
+    """What fixes each output's K reduction order (metal_proj.cc
+    `Tile::OrderKey`; gemv.h): `gemv_t` (GEMVTKernel) loops K by
+    BM * SM * TM and reduces over SM then BM (TM is 4), BN / SN only place
+    outputs -> (bm, sm); `gemv` (GEMVKernel) reduces over BN, SN, TN (TN 4)
+    -> (bn, sn).  Equal keys: bit-identical per output (measured, round-3
+    sweep, every such cell in f32 / bf16 / f16, both layouts)."""
+    kern, bm, bn, sm, sn = _gemv_band(K, N, nk)
+    return (kern, bn, sn) if nk else (kern, bm, sm)
+
+
+# Per form: K, the members' n_i of the pack the form can build (under
+# `auto` on MLX v0.32.5, F1, F4, F13 and F14 build none: their bm4 members
+# stay out), the storage class; `_PROJ_FORM_BANDS_ALL` is `all`'s.  From these
+# the contract decides which forms must be BIT-identical to the literal dots
+# (every member's order key equals the pack's, `_gemv_order`) and which
+# report their bits and hold a ULP.
 _PROJ_FORM_BANDS = {
-    "F1": (2880, [512, 512], False), "F2": (1024, [2048, 1024, 1024], False),
+    "F1": (2880, [4096, 512, 512], False),
+    "F2": (1024, [2048, 1024, 1024], False),
     "F4": (2048, [2048, 512], False), "F5": (2048, [32, 32], False),
     "F6": (256, [128, 128], False), "F9": (8192, [1536, 1024], False),
     "F10": (2560, [384, 384], True), "F11": (640, [192, 192], False),
+    "F13": (2880, [512, 512], False), "F14": (1024, [512, 512], False),
+    "F15": (2048, [256, 256], False),
 }
+# What `auto` builds on MLX v0.32.5: F1, F4, F13 and F14 pack nothing (one
+# "member" each: the literal dots must be bit-identical to themselves), F15
+# packs K+V (256 + 256, one bm4 tile).
+_PROJ_FORM_BANDS_AUTO = dict(_PROJ_FORM_BANDS)
+for _f, _k in (("F1", 2880), ("F4", 2048), ("F13", 2880), ("F14", 1024)):
+    _PROJ_FORM_BANDS_AUTO[_f] = (_k, [1], False)
 _PROJ_FORM_BANDS_ALL = dict(_PROJ_FORM_BANDS)
 _PROJ_FORM_BANDS_ALL["F1"] = (2880, [4096, 512, 512], False)
 _PROJ_FORM_BANDS_ALL["F2"] = (1024, [2048, 1024, 1024], False)
+_PROJ_FORM_BANDS_ALL["F15"] = (2048, [4096, 256, 256], False)
 
 
 def _proj_same_band(form, bands=_PROJ_FORM_BANDS):
+    """Whether the form's pack must be BIT-identical to its literal dots:
+    every member's ORDER KEY equals the pack's (a bn- or sn-only change is
+    a different PSO with the same order)."""
     K, ns, nk = bands[form]
-    pack = _gemv_band(K, sum(ns), nk)
-    return all(_gemv_band(K, n, nk) == pack for n in ns)
+    pack = _gemv_order(K, sum(ns), nk)
+    return all(_gemv_order(K, n, nk) == pack for n in ns)
 
 
 def _start_plan_forms():
@@ -7597,6 +7755,12 @@ def _gqa_forms():
         ("keras bf16 H=4 Hkv=2 D=64 Tk=4096",
          _keras_gqa_module("bf16", 4, 2, 64, 4096), None, "bf16",
          "Tk >= 4096 would route MLX to its 2-pass vector kernel"),
+        # Max-class GPUs run every Tk >= 1024 decode on the 2-pass kernel,
+        # with more blocks once Tq * G > 4: the row-20 heads at Tk = 2048
+        # would split the keys 64 ways repeated and 128 ways absorbed.
+        ("keras bf16 H=64 Hkv=4 D=128 Tk=2048 (row 20, 2-pass blocks)",
+         _keras_gqa_module("bf16", 64, 4, 128, 2048), None, "bf16",
+         "Tk > 1024 would change MLX's 2-pass block count"),
     ]
 
 
@@ -7611,23 +7775,24 @@ def _gqa_jit_forms():
     import jax
     import jax.numpy as jnp
 
-    def prefill(q, kk, vv, mask, groups, scale):
+    def prefill(q, kk, vv, mask, groups, scale, masked=True):
         k = jnp.repeat(kk, groups, axis=2)
         v = jnp.repeat(vv, groups, axis=2)
         logits = jnp.einsum("bquh,bkuh->buqk", q, k) * scale
-        logits = jnp.where(mask[None, None, :, :], logits,
-                           jnp.asarray(-1e4, logits.dtype))
+        if masked:
+            logits = jnp.where(mask[None, None, :, :], logits,
+                               jnp.asarray(-1e4, logits.dtype))
         return jnp.einsum("buqk,bkuh->bquh",
                           jax.nn.softmax(logits, -1).astype(v.dtype), v)
 
-    def case(label, dt, Tq, H, Hkv, D, T, seed, absorbed, why):
+    def case(label, dt, Tq, H, Hkv, D, T, seed, absorbed, why, masked=True):
         pm = np.tril(np.ones((Tq, T), bool), k=T - Tq)
         args = [_rand((1, Tq, H, D), seed).astype(dt) * 0.5,
                 _rand((1, T, Hkv, D), seed + 1).astype(dt) * 0.5,
                 _rand((1, T, Hkv, D), seed + 2).astype(dt) * 0.5,
                 jnp.asarray(pm)]
-        fn = (lambda q, k, v, m, g=H // Hkv, s=D ** -0.5:
-              prefill(q, k, v, m, g, s))
+        fn = (lambda q, k, v, m, g=H // Hkv, s=D ** -0.5, mk=masked:
+              prefill(q, k, v, m, g, s, mk))
         return (label, fn, args, absorbed,
                 "f32" if dt == "float32" else "bf16", why)
 
@@ -7640,6 +7805,13 @@ def _gqa_jit_forms():
              16, 8, 2, 64, 32, 320, (8, 2), None),
         case("prefill Tq=16 H=8 Hkv=2 D=16 bf16 (composite)", "bfloat16",
              16, 8, 2, 16, 32, 330, (8, 2), None),
+        # No mask, a head dim the vector kernel lacks, Tq * G = 64: MLX
+        # v0.32.5 runs the absorbed call on its fused sdpa_split kernel and
+        # the repeated one on the unfused fallback.
+        case("decode Tq=8 H=16 Hkv=2 D=72 bf16 no mask (sdpa_split)",
+             "bfloat16", 8, 16, 2, 72, 256, 340, None,
+             "Tq*G = 64 > 32 would route MLX to its sdpa_split kernel",
+             masked=False),
     ]
 
 
@@ -10761,13 +10933,18 @@ def _p41_stacked_relayout(subprocess, pathlib, re):
     quantized pack, and the emit gathers from it in place.
 
     Pinned: the match FIRES with `relayout planned` and the pack wave
-    narrates `relaid` for both spellings; METALJAX_STACKED_RELAYOUT=0 keeps
-    the decline (the slice chain runs, no pack); and the answers against the
-    kill switch and against METALJAX_STACKED_DOT=0 -- the relayout is the
-    same gather_mm over the same matrix at another address, so against its
-    own kill switch it is bit-exact; against the slice chain the detail line
-    says whether the bits held (a different MLX matmul kernel may accumulate
-    K in another order at M > 1).
+    narrates `relaid` for every form; METALJAX_STACKED_RELAYOUT=0 keeps the
+    decline (the slice chain runs, no pack); BOTH arms -- the relayout's
+    gather_mm and the switch-off slice chain's plain gemv -- are within an
+    EMPIRICAL f32-reorder margin of an f64 reference (2 eps sum|x||w| per
+    output; measured headroom 0.27 x at K = 8192, 0.11 x at K = 512; the
+    scanned form bounded per layer from the device's own previous state)
+    and far from the answer of a wrong layer (so a wrong layer, transpose
+    or K order cannot hide inside the margin); and the
+    relayout against METALJAX_STACKED_DOT=0 and jax-CPU, with the detail
+    line saying whether the bits held.  The two arms are NOT bit-exact to
+    each other on MLX v0.32.5 (different gemv tilings, see
+    `_stacked_relayout_forms`).
     """
     here = str(pathlib.Path(__file__).resolve())
 
@@ -10830,17 +11007,37 @@ def _p41_stacked_relayout(subprocess, pathlib, re):
             return False, f"{len(matched)} matches at M=3"
         return True, "M=3 forms decline (decode-only form)"
 
-    def bit_exact_against_the_switch():
+    def both_arms_within_the_f64_bound():
         on, planned, _r, _m = arm({})
         off, p2, _r2, _m2 = arm({"METALJAX_STACKED_RELAYOUT": "0"})
         if not planned or p2:
             return False, "the arms did not split on the relayout"
-        bad = [k for k in on if on[k].shape != off[k].shape
-               or not np.array_equal(on[k], off[k])]
+        forms = {label: args for label, _fn, args in _stacked_relayout_forms()}
+        bad, rep, same = [], [], 0
+        for k in sorted(on):
+            tiny = 1e-30
+            for arm_name, ans in (("relayout", on[k]), ("switch off", off[k])):
+                ref, bound, wrong, extra = _stacked_relayout_reference(
+                    k, forms[k], ans)
+                if extra:
+                    bad.append(f"{k} {arm_name}: {extra}")
+                err = np.abs(np.asarray(ans, np.float64) - ref)
+                ratio = float(np.max(err / np.maximum(bound, tiny)))
+                if ratio > 1.0:
+                    bad.append(f"{k} {arm_name}: {ratio:.2f} x the bound")
+                for w in wrong:
+                    # a wrong layer / order is an order-1 error: far outside
+                    sep = float(np.max(np.abs(w - ref) / np.maximum(bound, tiny)))
+                    if sep < 100.0:
+                        bad.append(f"{k}: a wrong layer is only {sep:.1f} x the bound away")
+                rep.append(f"{k[7:]} {arm_name} {ratio:.2f}")
+            if np.array_equal(on[k], off[k]):
+                same += 1
         if bad:
-            e = max(worst(on[k], off[k]) for k in bad)
-            return False, f"{len(bad)} form(s) differ, worst {e:.2e}: {bad}"
-        return True, f"{len(on)} forms bit-identical with the relayout off"
+            return False, "; ".join(bad)
+        return True, (f"both arms within the f64 bound (max err / bound: "
+                      f"{', '.join(rep)}); bit-identical to each other on "
+                      f"{same} of {len(on)}")
 
     def against_the_slice_chain_and_cpu():
         on, planned, _r, _m = arm({})
@@ -10866,7 +11063,7 @@ def _p41_stacked_relayout(subprocess, pathlib, re):
     return [("stacked relayout fires", the_relayout_fires),
             ("stacked relayout kill switch", the_kill_switch_declines),
             ("stacked relayout is decode-only", multi_row_reads_stay_sliced),
-            ("stacked relayout is bit-exact", bit_exact_against_the_switch),
+            ("stacked relayout within the f64 bound", both_arms_within_the_f64_bound),
             ("stacked relayout vs chain/CPU", against_the_slice_chain_and_cpu)]
 
 
@@ -12001,10 +12198,11 @@ def _p43_proj_pack(subprocess, pathlib, re):
     Pinned, on the forms of `_proj_pack_forms`: the match FIRES and PACKS
     (narration and the executable's count); both kill switches restore the
     literal tape; fewer dispatches; every answer whose members share the
-    pack's gemv band (`_gemv_band`) is BIT-identical with
-    METALJAX_PROJ_PACK=0 -- the same kernel, the same K order -- and a
-    band-crossing one (F2, F4, F9) holds a ULP with its bits REPORTED, not
-    failed (design section 4: a PSO change is compiler-dependent); prefill
+    pack's ORDER KEY (`_gemv_order`: (bm, sm) for gemv_t, (bn, sn) for
+    gemv) is BIT-identical with METALJAX_PROJ_PACK=0 -- the same K order,
+    including the bn-only PSO changes F2 and F9 -- and an order-crossing
+    one (F1, F4, F13, F14: #4850's bm4 members in a bm1 pack) holds a ULP
+    with its bits REPORTED, not failed; prefill
     declines; the consumers (bias, rope, kv_update, norms) match jax-CPU;
     the `kv`/`all` policies; the qmm recognizer keeps its dots; the byte
     cap and a donated weight decline; the pack's layout follows the
@@ -12041,6 +12239,11 @@ def _p43_proj_pack(subprocess, pathlib, re):
         text = proc.stdout + proc.stderr
         memo[key] = (answers, text)
         return memo[key]
+
+    # The pack's MECHANICS are checked under `all`, which packs every form
+    # (on MLX v0.32.5 `auto` leaves #4850's few-simdgroup members -- F1, F4,
+    # F13, F14 -- unpacked); `the_policy` checks what `auto` decides.
+    ALL = {"METALJAX_PROJ_PACK": "all"}
 
     def proj_lines(text):
         return [ln for ln in text.splitlines() if "[metaljax-native] proj:" in ln]
@@ -12083,9 +12286,10 @@ def _p43_proj_pack(subprocess, pathlib, re):
     def form_of(label):
         return label.split()[0]
 
-    # A band-crossing pack accumulates in f32 and rounds once: at most one
-    # ULP of the output dtype (bf16 forms), or an f32 reorder's few ULP.
-    F32_FORMS = {"F5", "F6", "F10"}
+    # A pack whose order key differs accumulates in f32 and rounds once: at
+    # most one ULP of the output dtype (bf16 forms), or an f32 reorder's
+    # few ULP.
+    F32_FORMS = {"F5", "F6", "F10", "F13", "F14"}
 
     def ulp_band(form):
         return 1e-5 if form in F32_FORMS else 2 ** -7
@@ -12112,15 +12316,16 @@ def _p43_proj_pack(subprocess, pathlib, re):
                 e_max = max(e_max, e)
         return bad, exact, reported, e_max
 
-    # The pack each form builds under the DEFAULT policy (`auto`: F1 K+V,
-    # F2 Q+K+V by the tile rule).
-    KV_NAMES = {"F1": "m1k2880n512+512", "F2": "m1k1024n2048+1024+1024",
+    # The pack each form builds under `all` (every eligible member).
+    KV_NAMES = {"F1": "m1k2880n4096+512+512", "F2": "m1k1024n2048+1024+1024",
                 "F4": "m1k2048n2048+512", "F5": "m1k2048n32+32",
                 "F6": "m1k256n128+128", "F9": "m1k8192n1536+1024",
-                "F10": "m1k2560n384+384", "F11": "m1k640n192+192"}
+                "F10": "m1k2560n384+384", "F11": "m1k640n192+192",
+                "F13": "m1k2880n512+512", "F14": "m1k1024n512+512",
+                "F15": "m1k2048n4096+256+256"}
 
     def the_pack_fires():
-        _a, text = arm({})
+        _a, text = arm(ALL)
         names = {n for n, _d, _mb in matched(text)}
         built = {n for n, _mb, _w in packed(text)}
         missing = [f"{f} {n}" for f, n in KV_NAMES.items()
@@ -12130,7 +12335,8 @@ def _p43_proj_pack(subprocess, pathlib, re):
         exe = exe_packs(text)
         want = {"jit_proj_f1": 1, "jit_proj_f2": 1, "jit_proj_f4": 1,
                 "jit_proj_f5": 1, "jit_proj_f6": 1, "jit_proj_f9": 1,
-                "jit_proj_f10": 1, "jit_proj_f11": 1}
+                "jit_proj_f10": 1, "jit_proj_f11": 1, "jit_proj_f13": 1,
+                "jit_proj_f14": 1, "jit_proj_f15": 1}
         bad = {k: exe.get(k) for k in want if exe.get(k) != want[k]}
         if bad:
             return False, f"executable pack counts {bad} (want 1 each); have {exe}"
@@ -12147,7 +12353,7 @@ def _p43_proj_pack(subprocess, pathlib, re):
         return True, "PROJ_PACK=0 and PROJ_PACK_MB=0 narrate nothing, count zero"
 
     def the_pack_removes_dispatches():
-        _a, on = arm({})
+        _a, on = arm(ALL)
         _b, off = arm({"METALJAX_PROJ_PACK": "0"})
         d_on, d_off = dispatches(on), dispatches(off)
         progs = ["jit_proj_f1", "jit_proj_f2", "jit_proj_f4", "jit_proj_f5",
@@ -12160,20 +12366,25 @@ def _p43_proj_pack(subprocess, pathlib, re):
         return True, ", ".join(f"{p[9:]} {d_off[p]}->{d_on[p]}" for p in progs)
 
     def the_pack_cannot_move_an_answer():
-        on, _t = arm({})
+        on, _t = arm(ALL)
         off, _u = arm({"METALJAX_PROJ_PACK": "0"})
         if set(on) != set(off):
             return False, f"labels differ: {sorted(set(on) ^ set(off))}"
-        strict = sorted(f for f in _PROJ_FORM_BANDS if _proj_same_band(f))
-        crossing = sorted(f for f in _PROJ_FORM_BANDS if not _proj_same_band(f))
+        B = _PROJ_FORM_BANDS_ALL
+        strict = sorted(f for f in B if _proj_same_band(f, B))
+        crossing = sorted(f for f in B if not _proj_same_band(f, B))
         # The forms the contract was designed around must fall where the
-        # design says: K/V-shaped packs in one band, F2/F4 (bn4 -> bn16)
-        # and F9 (K = 8192, N crossing 2048) across one.
-        if not {"F1", "F5", "F6", "F10", "F11"} <= set(strict):
+        # ORDER KEYS of MLX v0.32.5 put them (`_gemv_order`): the small
+        # pairs (F5, F6, F11), the [N, K] storage (F10), the bn-only
+        # changes F2 (bn4 -> bn16) and F9 (bn4 -> #4850's bn8 at K = 8192)
+        # and F15's one-tile K/V bit-exact; since #4850 the members below
+        # N = 1024 packed to N >= 1024 (F1, F4 bf16, F13/F14 f32: bm4
+        # members, a bm1 pack) reorder K.
+        if not {"F2", "F5", "F6", "F9", "F10", "F11"} <= set(strict):
             return False, f"band table: strict={strict}"
-        if not {"F2", "F4", "F9"} <= set(crossing):
+        if not {"F1", "F4", "F13", "F14", "F15"} <= set(crossing):
             return False, f"band table: crossing={crossing}"
-        bad, exact, reported, e = compare_arms(on, off)
+        bad, exact, reported, e = compare_arms(on, off, B)
         if bad:
             return False, "differs under the knob: " + "; ".join(bad)
         held = [k for k in exact if form_of(k) in crossing]
@@ -12220,31 +12431,52 @@ def _p43_proj_pack(subprocess, pathlib, re):
         return True, "vs jax-CPU worst: " + ", ".join(report)
 
     def the_policy():
-        # `auto` (the default): F1's K+V (512 + 512 = 1024) stays in the
-        # members' gemv_t bn4 tile, so q is left alone; F2's K+V (1024 +
-        # 1024 = 2048) would cross into bn16 for nothing, so q is packed too
-        # (Q+K+V = 4096 shares q's own tile).  `kv` leaves q alone on both,
-        # `all` packs everything.
+        # `auto` (the default) on MLX v0.32.5.  F1 (row 7's gpt-oss shape,
+        # q 4096 + k/v 512 at K = 2880): the widest rule packs q too (the
+        # K+V pack would leave their bm4 tile), then the few-simdgroup rule
+        # leaves k and v out (#4850's bm4 is faster than the pack's bm1:
+        # row 7 measured 12.6 ms/token unpacked vs 13.1 K+V vs 13.2 Q+K+V),
+        # so F1 packs NOTHING.  The same rule leaves F4's 512, F13's and
+        # F14's 512 + 512.  F2 (1024 + 1024, no bm4 member) still packs
+        # Q+K+V (= 4096 shares q's tile), as on v0.32.4.  F15's K+V
+        # (256 + 256 = 512) keep their bm4 tile packed: auto LEAVES q alone
+        # there, exactly once, and packs K+V.  `kv` leaves q alone on F1,
+        # F2, F15; `all` packs everything.
         _a, au = arm({})
         _b, kv = arm({"METALJAX_PROJ_PACK": "kv"})
         _c, al = arm({"METALJAX_PROJ_PACK": "all"})
         au_left = [ln for ln in proj_lines(au) if "policy auto leaves the widest" in ln]
         au_took = [ln for ln in proj_lines(au) if "policy auto packs the widest" in ln]
-        if len(au_left) < 1 or len(au_took) < 1:
+        au_few = [ln for ln in proj_lines(au)
+                  if "policy auto leaves #4850's few-simdgroup" in ln]
+        if len(au_left) != 1 or len(au_took) < 2:
             return False, (f"auto narrated leave x{len(au_left)}, pack x"
-                           f"{len(au_took)} (want F1 left, F2 packed)")
+                           f"{len(au_took)} (want F15 left once, F1 and F2 "
+                           f"taking q)")
+        if "n=4096 >= 2 x 256" not in au_left[0] or "n=512" not in au_left[0]:
+            return False, f"auto left the wrong group: {au_left[0]}"
+        if len(au_few) != 4:
+            return False, (f"auto's few-simdgroup rule narrated {len(au_few)} "
+                           f"times (want F1, F4, F13, F14): {au_few}")
         kv_left = [ln for ln in proj_lines(kv) if "policy kv leaves the widest" in ln]
-        if len(kv_left) < 2:
-            return False, f"kv policy narrated {len(kv_left)} times (want F1, F2)"
+        if len(kv_left) < 3:
+            return False, f"kv policy narrated {len(kv_left)} times (want F1, F2, F15)"
         au_names = {n for n, _mb, _w in packed(au)}
         kv_names = {n for n, _mb, _w in packed(kv)}
         al_names = {n for n, _mb, _w in packed(al)}
-        want_au = {"m1k2880n512+512", "m1k1024n2048+1024+1024", "m1k2048n32+32"}
-        want_kv = {"m1k2880n512+512", "m1k1024n1024+1024", "m1k2048n32+32"}
+        want_au = {"m1k1024n2048+1024+1024", "m1k2048n32+32", "m1k2048n256+256",
+                   "m1k640n192+192", "m1k256n128+128", "m1k8192n1536+1024",
+                   "m1k2560n384+384"}
+        not_au = [n for n in au_names if n.startswith("m1k2880n")
+                  or n in ("m1k2048n2048+512", "m1k1024n512+512",
+                           "m1k2048n4096+256+256")]
+        want_kv = {"m1k2880n512+512", "m1k1024n1024+1024", "m1k2048n32+32",
+                   "m1k2048n256+256"}
         want_all = {"m1k2880n4096+512+512", "m1k1024n2048+1024+1024",
-                    "m1k2048n32+32"}
-        if not want_au <= au_names:
-            return False, f"auto packed {sorted(au_names)}"
+                    "m1k2048n32+32", "m1k2048n4096+256+256",
+                    "m1k2048n2048+512", "m1k2880n512+512", "m1k1024n512+512"}
+        if not want_au <= au_names or not_au:
+            return False, f"auto packed {sorted(au_names)} (must not: {not_au})"
         if not want_kv <= kv_names:
             return False, f"kv packed {sorted(kv_names)}"
         if not want_all <= al_names:
@@ -12253,17 +12485,45 @@ def _p43_proj_pack(subprocess, pathlib, re):
             return False, "the all policy still narrates a policy"
         on, _t = arm({"METALJAX_PROJ_PACK": "all"})
         off, _u = arm({"METALJAX_PROJ_PACK": "0"})
-        # Under `all` k/v cross into q's bn16 band (F1, F2): reported.
         bad, exact, reported, e = compare_arms(on, off, _PROJ_FORM_BANDS_ALL)
         if bad:
             return False, "all differs from the literal dots: " + "; ".join(bad)
-        return True, (f"auto packs K+V on F1 and Q+K+V on F2 (the tile rule), "
-                      f"kv packs K+V on both, all packs Q+K+V; F5 under all "
-                      f"three; all vs off: bits held on {len(exact)} of "
-                      f"{len(on)}, worst {e:.1e}")
+        au_on, _v = arm({})
+        bad2, exact2, _r2, e2 = compare_arms(au_on, off, _PROJ_FORM_BANDS_AUTO)
+        if bad2:
+            return False, "auto differs from the literal dots: " + "; ".join(bad2)
+        # Every form auto governs is asserted bit-identical (strict in the
+        # auto table): F1, F4, F13, F14 unpacked, F15's K+V one tile.
+        for f in ("F1", "F4", "F13", "F14", "F15", "F2"):
+            if not _proj_same_band(f, _PROJ_FORM_BANDS_AUTO):
+                return False, f"auto band table: {f} not strict"
+        d_au, d_all = dispatches(au), dispatches(al)
+        d_off = dispatches(arm({"METALJAX_PROJ_PACK": "0"})[1])
+        try:
+            ok = (d_au["jit_proj_f2"] == d_all["jit_proj_f2"] < d_off["jit_proj_f2"]
+                  and d_all["jit_proj_f15"] < d_au["jit_proj_f15"] < d_off["jit_proj_f15"]
+                  and d_au["jit_proj_f1"] == d_off["jit_proj_f1"])
+        except KeyError as k:
+            return False, f"dispatch narration missing {k}"
+        if not ok:
+            return False, (f"dispatches auto/all/off: F2 {d_au.get('jit_proj_f2')}/"
+                           f"{d_all.get('jit_proj_f2')}/{d_off.get('jit_proj_f2')}, F15 "
+                           f"{d_au.get('jit_proj_f15')}/{d_all.get('jit_proj_f15')}/"
+                           f"{d_off.get('jit_proj_f15')}, F1 {d_au.get('jit_proj_f1')}/"
+                           f"{d_off.get('jit_proj_f1')}")
+        return True, (f"auto: F1 (gpt-oss) packs nothing (few-simdgroup rule "
+                      f"x{len(au_few)}: F1 F4 F13 F14), F2 Q+K+V, F15 leaves "
+                      f"q and packs K+V; kv packs K+V on F1/F2/F15, all packs "
+                      f"Q+K+V; all vs off: bits held on {len(exact)} of "
+                      f"{len(on)}, worst {e:.1e}; auto vs off: {len(exact2)} of "
+                      f"{len(au_on)} (F1/F4/F13/F14/F15/F2 asserted), worst {e2:.1e}; "
+                      f"dispatches auto/all/off F2 {d_au['jit_proj_f2']}/"
+                      f"{d_all['jit_proj_f2']}/{d_off['jit_proj_f2']}, F15 "
+                      f"{d_au['jit_proj_f15']}/{d_all['jit_proj_f15']}/"
+                      f"{d_off['jit_proj_f15']}")
 
     def quantized_dots_stay_qmm():
-        _a, text = arm({})
+        _a, text = arm(ALL)
         q = re.findall(r"qmm: packed (\S+)", text)
         if len(q) < 2:
             return False, f"qmm packed {q}"
@@ -12274,12 +12534,12 @@ def _p43_proj_pack(subprocess, pathlib, re):
         return True, f"{len(q)} qmm packs, no proj line on their dots"
 
     def the_byte_cap_declines():
-        cap, text = arm({"METALJAX_PROJ_PACK_MB": "1"})
+        cap, text = arm({"METALJAX_PROJ_PACK_MB": "1", **ALL})
         decl = [ln for ln in proj_lines(text)
-                if "declined over budget" in ln and "m1k2880n512+512" in ln]
+                if "declined over budget" in ln and KV_NAMES["F1"] in ln]
         if not decl:
             return False, f"no over-budget decline: {proj_lines(text)[-6:]}"
-        if "m1k2880n512+512" in {n for n, _mb, _w in packed(text)}:
+        if KV_NAMES["F1"] in {n for n, _mb, _w in packed(text)}:
             return False, "F1 packed over the cap"
         off, _u = arm({"METALJAX_PROJ_PACK": "0"})
         k = "F1 keras decode loop"
@@ -12290,7 +12550,7 @@ def _p43_proj_pack(subprocess, pathlib, re):
                       f"(bit-identical); under the cap: {sorted(small)}")
 
     def a_donated_weight_declines():
-        on, text = arm({})
+        on, text = arm(ALL)
         decl = [ln for ln in proj_lines(text) if "the weight is donated" in ln]
         if not decl:
             return False, f"no donation decline: {proj_lines(text)[:6]}"
@@ -12311,7 +12571,7 @@ def _p43_proj_pack(subprocess, pathlib, re):
         # fourth fused narration counts 0 packs but exists (its head norms
         # keep the fused tape), where the old rule would have retired every
         # recognizer after eight misses or re-lowered forever.
-        on, text = arm({})
+        on, text = arm(ALL)
         n = sum(1 for nm, _mb, _w in packed(text)
                 if nm == "m1k1024n2048+1024+1024")
         if n != 3:
@@ -12339,7 +12599,7 @@ def _p43_proj_pack(subprocess, pathlib, re):
                       f"{len(exact)} of 4 (band-crossing form), worst {e:.1e}")
 
     def the_layout_follows_storage():
-        on, text = arm({})
+        on, text = arm(ALL)
         by = re.findall(r"proj: matched a projection pack \((\S+), \d+ dots, [\d.]+ MB, layout (\w+) by storage\)", text)
         lay = dict(by)
         if lay.get("m1k2560n384+384") != "nk" or lay.get("m1k2880n512+512") != "kn":
@@ -12366,7 +12626,7 @@ def _p43_proj_pack(subprocess, pathlib, re):
                       f"{'held' if held else 'not held'}, the A/B arm)")
 
     def a_tuple_barrier_is_looked_through():
-        on, text = arm({})
+        on, text = arm(ALL)
         if "m1k640n192+192" not in {n for n, _mb, _w in packed(text)}:
             return False, f"F11 not packed: {[ln for ln in proj_lines(text) if 'barrier' in ln or '640' in ln][:4]}"
         if "computed by stablehlo.optimization_barrier" in text:
@@ -12380,7 +12640,7 @@ def _p43_proj_pack(subprocess, pathlib, re):
         return True, "F11 packed through the tuple barrier (w1 returned as is: a pass-through, not an update), bit-identical"
 
     def an_updated_weight_declines():
-        on, text = arm({})
+        on, text = arm(ALL)
         decl = [ln for ln in proj_lines(text) if "the weight is updated by the program" in ln]
         if len(decl) < 2:
             return False, f"updated-weight declines: {decl}; lines: {[ln for ln in proj_lines(text) if '512' in ln][:4]}"
@@ -12397,7 +12657,7 @@ def _p43_proj_pack(subprocess, pathlib, re):
         return True, f"declined ({len(decl)} narrations: a result of the weight's type derives from it), F1/F2/F11 unaffected, answer literal"
 
     def the_pack_is_read_inside_the_loop():
-        _a, text = arm({})
+        _a, text = arm(ALL)
         if "has no pack in scope" in text:
             return False, "the emit fell back: the pack was not in scope"
         if exe_packs(text).get("jit_proj_f1") != 1:
@@ -12971,8 +13231,9 @@ def _p45_cbuf_cadence(subprocess, pathlib, re):
     MLX commits a command buffer in the middle of an eval whenever the op or
     byte cadence trips (`CommandEncoder::needs_commit`), and that commit
     increments the scheduler's active-task count.  `eval_impl`'s very next
-    statement is the back-pressure check `n_active_tasks() > MAX_ACTIVE_TASKS
-    (10)`, whose remedy is "commit any open streams" -- `gpu::finalize` on a
+    statement is the back-pressure check (`n_active_tasks() > MAX_ACTIVE_TASKS
+    (10)`; from v0.32.5 the call `scheduler::wait_for_capacity`, scheduler.cpp,
+    same threshold), whose remedy is "commit any open streams" -- `gpu::finalize` on a
     command buffer created microseconds ago and never touched.  Stock MLX
     commits it anyway: one EMPTY command buffer per cadence commit, for as
     long as ten buffers stay in flight.  They are not free.  Metal schedules

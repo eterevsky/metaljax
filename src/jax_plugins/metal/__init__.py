@@ -42,6 +42,128 @@ def _library_path() -> Path | None:
     return p if p.exists() else None
 
 
+# METALJAX_MATMUL_PRECISION is THE switch between exact f32 and the neural
+# accelerators' faster, less precise f32 path; MLX's own variables are an
+# implementation detail of the current engine, not an interface (Oleg,
+# 2026-11-30).  The same rule lives in the plugin's static initializer
+# (plugin-native/metal/metal_client.cc `ApplyMatmulPrecision`), which runs
+# when jax dlopens the dylib below; applying it here first, through
+# `logging`, gives a Python user exactly one message.
+#   "high" (unset, or any unrecognised value): f32 GEMM / attention /
+#       quantized matmul stay OFF the accelerators -- MLX_ENABLE_TF32=0,
+#       overriding an exported value (bf16/f16 keep them);
+#   "highest": the historical whole-arch pin -- MLX_METAL_GPU_ARCH=
+#       applegpu_g16g (no accelerator kernels for any dtype) and
+#       MLX_ENABLE_TF32=0, both overriding exported values;
+#   "default": MLX's own behaviour -- MLX_ENABLE_TF32=1 unless exported
+#       (accelerator f32 at ~4e-3 relative error).
+# METALJAX_PRECISION_APPLIED ("<pid>:K=V,...", the two precision variables
+# only) records what METALJAX wrote -- in this process, plus an ancestor's
+# entries whose value is still unchanged -- never a user's export, so neither
+# the plugin's copy of this rule nor a child process warns about values
+# metaljax itself set; a child that inherits a STRICTER value than its mode
+# asks for keeps it (nothing is erased) and is told once.  The override is process-wide: any other MLX loaded into
+# the process (a pip `mlx` imported later) sees the same values.  The
+# command-buffer budgets (MLX_MAX_OPS_PER_BUFFER, MLX_MAX_MB_PER_BUFFER,
+# MLX_MAX_MB_TRANSIENT_ONLY) are not touched here: exported values win.
+_PRECISION_MARKER = "METALJAX_PRECISION_APPLIED"
+
+
+_PRECISION_VARS = ("MLX_ENABLE_TF32", "MLX_METAL_GPU_ARCH")
+
+
+def _parse_precision_record(text):
+    """("<pid>", {var: value}) from METALJAX_PRECISION_APPLIED; a record
+    without the "<pid>:" prefix is ignored, and only the two precision
+    variables are ever read from it."""
+    pid, colon, body = text.partition(":")
+    if not colon:
+        return None, {}
+    recorded = {}
+    for kv in body.split(","):
+        k, eq, v = kv.partition("=")
+        if eq and k in _PRECISION_VARS:
+            recorded[k] = v
+    return pid, recorded
+
+
+def _apply_matmul_precision(environ=None, log=None, pid=None):
+    env = os.environ if environ is None else environ
+    log = logger if log is None else log
+    pid = os.getpid() if pid is None else pid
+    mode = env.get("METALJAX_MATMUL_PRECISION", "high")
+    if mode not in ("high", "highest", "default"):
+        mode = "high"
+    # The record a metaljax loader / plugin left (this process's or an
+    # ancestor's): what METALJAX itself wrote.  It decides only whether to
+    # warn or note; nothing is ever erased -- an inherited value is honoured
+    # like an export (0.12.0's behaviour, and the exact side).
+    _rec_pid, recorded = _parse_precision_record(
+        env.get(_PRECISION_MARKER, ""))
+
+    def from_metaljax(k):
+        return k in env and recorded.get(k) == env[k]
+
+    applied = {}
+    if mode == "default":
+        if "MLX_ENABLE_TF32" not in env:
+            applied["MLX_ENABLE_TF32"] = "1"
+    else:
+        applied["MLX_ENABLE_TF32"] = "0"
+        if mode == "highest":
+            applied["MLX_METAL_GPU_ARCH"] = "applegpu_g16g"
+    # A value this mode would not set, inherited from a metaljax ancestor
+    # and STRICTER than the mode asks for: kept, but said once.
+    if (mode == "default" and "MLX_ENABLE_TF32" not in applied
+            and from_metaljax("MLX_ENABLE_TF32")
+            and _same_setting("MLX_ENABLE_TF32", env["MLX_ENABLE_TF32"], "0")):
+        log.warning(
+            "metaljax: note: keeping MLX_ENABLE_TF32=%s inherited from a "
+            "metaljax parent process: under METALJAX_MATMUL_PRECISION=default "
+            "f32 matmuls still stay off the neural accelerators (exact, "
+            "slower). Unset MLX_ENABLE_TF32 in this process's environment "
+            "for MLX's default.", env["MLX_ENABLE_TF32"])
+    if (mode != "highest" and from_metaljax("MLX_METAL_GPU_ARCH")):
+        log.warning(
+            "metaljax: note: keeping MLX_METAL_GPU_ARCH=%s inherited from a "
+            "metaljax parent process (METALJAX_MATMUL_PRECISION=highest "
+            "there): under =%s bf16 / f16 / quantized matmuls also stay off "
+            "the neural accelerators (slower). Unset MLX_METAL_GPU_ARCH in "
+            "this process's environment for this mode's kernels.",
+            env["MLX_METAL_GPU_ARCH"], mode)
+    for k, v in applied.items():
+        user = env.get(k)
+        if (user is not None and not from_metaljax(k)
+                and not _same_setting(k, user, v)):
+            log.warning(
+                "metaljax: ignoring %s=%s: METALJAX_MATMUL_PRECISION=%s sets "
+                "%s=%s (f32 matmuls %s), for this whole process -- any other "
+                "MLX loaded into it too. MLX_* variables are not a metaljax "
+                "interface; use METALJAX_MATMUL_PRECISION=default for MLX's "
+                "faster, less precise f32 path, or =highest for no "
+                "accelerator kernels.", k, user, mode, k, v,
+                "with no accelerator kernels" if mode == "highest"
+                else "exact, off the neural accelerators")
+    record = {k: v for k, v in recorded.items()
+              if env.get(k) == v and k not in applied}
+    for k, v in applied.items():
+        env[k] = v
+        record[k] = v
+    env[_PRECISION_MARKER] = f"{pid}:" + ",".join(
+        f"{k}={v}" for k, v in sorted(record.items()))
+
+
+def _same_setting(k, a, b):
+    if k == "MLX_ENABLE_TF32":  # MLX reads it with atoi
+        import re
+
+        def num(x):  # C's atoi: leading integer, else 0
+            m = re.match(r"\s*([+-]?\d+)", x)
+            return int(m.group(1)) if m else 0
+        return num(a) == num(b)
+    return a == b
+
+
 def initialize():
     path = _library_path()
     if path is None:
@@ -50,24 +172,7 @@ def initialize():
             "build it (cd plugin-native && bazel build "
             "//metal:libmetal_pjrt_native.dylib)")
         return
-    # The MLX precision default, repeated from the plugin's own static
-    # initializer (plugin-native/metal/metal_client.cc, which owns the
-    # numbers and the rationale): MLX reads these when it initializes its
-    # Metal device, and setting them before jax dlopens the dylib below
-    # keeps the ordering obvious from the Python side too.  The rule:
-    #   METALJAX_MATMUL_PRECISION unset / "high"  -> native arch, f32 GEMM
-    #       kept OFF the neural accelerators (MLX_ENABLE_TF32=0; bf16/f16
-    #       and quantized matmuls use them);
-    #   "highest" -> the historical whole-arch pin (applegpu_g16g: no
-    #       accelerator kernels for any dtype, small-device GEMM tiles);
-    #   "default" -> MLX's own default (accelerator f32 GEMM, ~4e-3).
-    precision = os.environ.get("METALJAX_MATMUL_PRECISION", "high")
-    if precision == "highest":
-        os.environ.setdefault("MLX_METAL_GPU_ARCH", "applegpu_g16g")
-    elif precision == "default":
-        os.environ.setdefault("MLX_ENABLE_TF32", "1")
-    else:
-        os.environ.setdefault("MLX_ENABLE_TF32", "0")
+    _apply_matmul_precision()
     import jax._src.xla_bridge as xb
 
     # Keep CPU (priority 0) as the default backend; select metal explicitly

@@ -212,8 +212,8 @@ bool Program::step_emit(const Entry& e,
         sinks = s;
       }
       mx::array out = mx::fast::scaled_dot_product_attention(
-          q, k, v, static_cast<float>(e.fattrs[0]), /*mask_mode=*/"",
-          mask, sinks);
+          q, k, v, static_cast<float>(e.fattrs[0]), /*window_size=*/-1,
+          /*mask_mode=*/"", mask, sinks);
       if (has_pre) out = mx::reshape(out, pre);
       if (has_perm) out = mx::transpose(out, perm);
       if (has_post) out = mx::reshape(out, post);

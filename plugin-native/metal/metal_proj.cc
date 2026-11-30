@@ -28,33 +28,54 @@ declared result is [.., H, h], a `reshape`; at M == 1 both are views
 runtime changes.
 
 Numerics.  The pack's LAYOUT follows the weights' storage, per group, so
-the packed dot runs the SAME kernel the member dots ran.  A weight stored
-[K, N] (keras' W[D, H, h], `x @ W`) is a `gemv_t` in MLX -- row-major
-[K, n_total] is consumed in place by `check_transpose` -- and that kernel's
-per-output K order depends only on (BM, SM, TM), which for K < 8192 does
-not change with N (matmul.cpp 1091-1106, gemv.h 263-420): bit-identical
-to the literal dots there.  A weight stored [N, K] (`x @ W.T`, an
-Equinox/PyTorch-port `bqm,hm->bqh`) is the non-T `gemv`, whose order
-depends on (BN, SN, TN) and changes with N only across `K >= 16 N`
-(matmul.cpp 1136-1153, gemv.h 39-247): such a group packs as a row-major
-[n_total, K] contracted on its dim 1, which MLX reads as transposed --
-again the members' own kernel, bit-identical below that band.  The two
-storage classes never share a pack (the storage is part of the group key);
-a group whose members straddle a kernel band (k inside a q+k+v pack, bn4
--> bn16) changes only the PSO and the kernels are built `-fno-fast-math`,
-so it is expected identical but compiler-dependent; K >= 8192 with the
-packed N crossing 2048 changes the summation tree (tolerance-level, f32-
-accumulated, one bf16 rounding).  METALJAX_PROJ_PACK_LAYOUT=kn|nk forces
-one layout on every group -- the A/B arm for the other kernel (a [K, N]
-weight under `nk` runs the non-T gemv: 22 serial K steps instead of 90,
-no in-loop barrier), not bit-identical to the literal dots.
+the packed dot runs the same KERNEL the member dots ran; whether it runs the
+same K ORDER depends on the tile's ORDER KEY (`Tile::OrderKey`).  A weight
+stored [K, N] (keras' W[D, H, h], `x @ W`) is a `gemv_t` in MLX --
+row-major [K, n_total] is consumed in place by `check_transpose` -- and
+that kernel's per-output K order is fixed by (BM, SM) (TM is 4; gemv.h,
+GEMVTKernel); BN and SN only place outputs.  On the vendored MLX v0.32.5 +
+fork (matmul.cpp `gemv_axbpy`, transposed branch ~1240-1305) BM is no
+longer 1 everywhere: #4850 (b835fb31) gives a dispatch with few simdgroups
+(K >= 256, ceil(N / (4 * tn)) < 128 below K = 8192) bm = 4 / bn = 2 when
+N < 1024, so a member below N = 1024 packed to N >= 1024 at K >= 256
+(bm4 -> bm1) REORDERS K (measured through the plugin: f32 [2880,512] +
+[2880,512] 5.07e-7 relative, 480 / 459 of 512 outputs differ; on v0.32.4
+bit-identical) -- tolerance-level (f32-accumulated, one bf16 rounding),
+reported by execute_test, not declined.  So does an unfloored sm4 (K >=
+8192 with the packed N past the fork-02 floor's band, ~15,900).  Changes of
+BN or SN alone (bn4 -> bn16 for k inside a q+k+v pack, #4850's bn8 at K >=
+8192) are a different PSO with the same order: measured bit-identical; the
+fork-02 floor turns sm4 back into sm8, the members' order.  A weight stored
+[N, K] and contracted on its dim 1 (einsum / dot_general, e.g. an
+Equinox/PyTorch-port `bqm,hm->bqh`; jnp `x @ W.T` is NOT this class -- it
+emits a stablehlo.transpose of the weight, which the matcher declines) is
+the non-T `gemv`, whose order is fixed by (BN, SN) and changes with N only
+across `K >= 16 N` (bn 8; matmul.cpp ~1306-1320, gemv.h GEMVKernel,
+unchanged since v0.32.4): such a group packs as a row-major [n_total, K]
+contracted on its dim 1, which MLX reads as transposed -- the members' own
+kernel, bit-identical where the order keys match.  The two storage classes
+never share a pack (the storage is part of the group key).  The kernels are
+built `-fno-fast-math`.  METALJAX_PROJ_PACK_LAYOUT=kn|nk forces one layout
+on every group -- the A/B arm for the other kernel (a [K, N] weight under
+`nk` runs the non-T gemv: 22 serial K steps instead of 90, no in-loop
+barrier), not bit-identical to the literal dots.
 
 Policy.  `METALJAX_PROJ_PACK` unset/1 = `auto`: in a group of >= 3 members
 with one at least twice as wide as the next (q beside k and v), the wide
-one is left alone when the rest, packed, stay in their own gemv tile
-(gpt-oss: 512 + 512 = 1024 keeps `bn4`, K+V -7 %) and packed too when they
-would cross into a wider tile for nothing (Qwen3-0.6B: 1024 + 1024 = 2048
-is `bn16`, flat; Q+K+V at 4096 shares q's tile, -9 %).  `kv` always leaves
+one is left alone when the rest, packed, stay in their own gemv tile, and
+packed too when they would cross into another tile (Qwen3-0.6B: 1024 + 1024
+= 2048 is `bn16`, flat; Q+K+V at 4096 shares q's tile, -9 %; measured on
+v0.32.4).  On v0.32.5 #4850 gives a gemv_t member below N = 1024 (at
+K >= 256) a few-simdgroup bm4 tile that is FASTER than the bm1 tile a pack
+from N = 1024 lifts it into, so `auto` also leaves such a member out of a
+pack that would not keep its tile (until stable) -- for members at least
+256 wide; a narrower member is launch-bound and keeps the previous rule.  Row 7 (gpt-oss-20b
+decode, q 4096 + k 512 + v 512 at K = 2880, bf16; 2026-11-30, the gate's
+cell, 2 runs per setting): no pack 12.6 ms/token, K+V pack (`kv`, and
+0.12.0's auto) 13.1, Q+K+V (round-3 auto) 13.2 holding 540 MB more -- so
+auto now packs NOTHING there.  Qwen3-0.6B's 1024 + 1024 and Q+K+V at 4096
+are unchanged (no bm4 member); rows 4 (512 + 512 at K = 1536) and 8
+(512 + 512 [+ 256] at K = 2048) change with this rule too, unmeasured.  `kv` always leaves
 the wide member alone, `all` packs every eligible member, `0` declines
 everything.  A member over
 `kMaxMemberBytes` (64 MiB, an MLP matrix) is dropped from its group.
@@ -79,6 +100,7 @@ Licensed under the Apache License, Version 2.0.
 
 #include "metal/metal_recognize.h"
 
+#include <utility>
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -210,52 +232,86 @@ const char* PolicyName(Policy p) {
   return "?";
 }
 
-// The M = 1 gemv TILE MLX picks for a [K -> N] dot (mlx-src/mlx/backend/
-// metal/matmul.cpp 1085-1153), reduced to what sets its speed: for `gemv_t`
-// (a [K, N] weight) the (sm, sn) split and `bn`, which steps at N >= 512 and
-// N >= 2048 -- past 2048 a threadgroup is 512 threads and every one of its
-// ~K/32 loop-carried iterations moves 4x the bytes; for the non-T `gemv`
-// (an [N, K] weight) `bm`, the rows per threadgroup, which steps at 4096.
+// The M = 1 gemv TILE MLX picks for a [K -> N] dot at batch 1.  Mirrors the
+// vendored MLX v0.32.5 + fork mlx/backend/metal/matmul.cpp `gemv_axbpy`:
+// for `gemv_t` (a [K, N] weight, the transposed branch ~1240-1305) #4850's
+// few-simdgroup retiling -- n_simdgroups = ceil(N / ((large ? 8 : 4) * tn))
+// with large = K >= 8192 && N >= 2048; under 128 (and K >= 256, tn = 4) it
+// keeps sm 8 / sn 4 and takes bm 4 / bn 2 below N = 1024, bn 8 for a large
+// matrix -- then the usual bn steps at N >= 512 and N >= 2048 (past 2048 a
+// threadgroup is 512 threads and each of its ~K/32 loop-carried iterations
+// moves 4x the bytes), then fork 02's occupancy floor on (sm, sn); `bm` is
+// the threadgroup's K split, so it is part of the tile.  For the non-T
+// `gemv` (an [N, K] weight, ~1306-1320, unchanged since v0.32.4): sn 32,
+// bm 8 from N = 4096 (else 4) -- except K <= 64 (bm 1, sm 8, sn 4) and
+// K >= 16 N (bm 1, bn 8).
 // Two dots in the same tile cost the same per output; a pack that lifts
 // its members into a wider tile can cost MORE than the members did (row
 // 11's K+V, 1024 + 1024 -> 2048: flat), while a pack that shares a wide
-// member's tile costs about that member alone (Q+K+V there: -9 %).
+// member's tile costs about that member alone (Q+K+V there: -9 %).  The
+// whole tile is the POLICY's (speed) key.  The BITS depend on less: the
+// order key below.
 struct Tile {
-  int a = 0, b = 0, c = 0;
+  int sm = 0, sn = 0, bn = 0, bm = 1;
+  bool nk = false;
   bool operator==(const Tile& o) const {
-    return a == o.a && b == o.b && c == o.c;
+    return sm == o.sm && sn == o.sn && bn == o.bn && bm == o.bm && nk == o.nk;
   }
   bool operator!=(const Tile& o) const { return !(*this == o); }
+  // What fixes each output's K reduction order.  gemv_t (GEMVTKernel): the
+  // K loop strides BM * SM * TM, the simdgroup reduction runs over SM and
+  // the threadgroup reduction over BM; TM is 4 on this path; BN and SN only
+  // place outputs.  gemv (GEMVKernel): the reduction runs over BN, SN and
+  // TN (TN is 4 here); BM, SM only place outputs.  Two dots whose order
+  // keys match are bit-identical per output (measured: every such cell of
+  // the round-3 sweep, f32/bf16/f16, both layouts).
+  std::pair<int, int> OrderKey() const {
+    return nk ? std::make_pair(bn, sn) : std::make_pair(bm, sm);
+  }
 };
 
 Tile TileOf(int64_t K, int64_t N, bool nk) {
   if (!nk) {
-    int sm = 8, sn = 4;
-    if (K >= 8192 && N >= 2048) {
+    const int tn = N < 4 ? 1 : 4;
+    const bool large = K >= 8192 && N >= 2048;
+    const int64_t per = (large ? 8 : 4) * tn;
+    const int64_t n_simdgroups = (N + per - 1) / per;
+    const bool few = tn == 4 && K >= 256 && n_simdgroups < 128;
+    int sm = 8, sn = 4, bm = 1, bn;
+    if (large && !few) {
       sm = 4;
       sn = 8;
     }
-    const int bn = N >= 2048 ? 16 : N >= 512 ? 4 : 2;
-    const int tn = N < 4 ? 1 : 4;
+    if (few && N < 1024) {
+      bm = 4;
+      bn = 2;
+    } else if (few && large) {
+      bn = 8;
+    } else {
+      bn = N >= 2048 ? 16 : N >= 512 ? 4 : 2;
+    }
     while (sn > 4 && (N + bn * sn * tn - 1) / (bn * sn * tn) < 32) {
       sn /= 2;
       sm *= 2;
     }
-    return Tile{sm, sn, bn};
+    return Tile{sm, sn, bn, bm, false};
   }
   int bn = 1, sm = 1, sn = 32;
+  int bm = N >= 4096 ? 8 : 4;
   if (K <= 64) {
+    bm = 1;
     sm = 8;
     sn = 4;
   } else if (K >= 16 * N) {
+    bm = 1;
     bn = 8;
   }
-  const int bm = N >= 4096 ? 8 : 4;
-  return Tile{bn * 100 + sm, sn, bm};
+  return Tile{sm, sn, bn, bm, true};
 }
 
 std::string TileName(const Tile& t, bool nk) {
-  return nk ? absl::StrCat("gemv bm", t.c) : absl::StrCat("gemv_t bn", t.c);
+  return absl::StrCat(nk ? "gemv" : "gemv_t", " bm", t.bm, " bn", t.bn,
+                      " sm", t.sm, " sn", t.sn);
 }
 
 // METALJAX_PROJ_PACK_MB: total pack bytes one executable may hold (default
@@ -274,7 +330,10 @@ int64_t BudgetBytes() {
 }
 
 // METALJAX_PROJ_PACK_LAYOUT: unset = each group packs in its weights' own
-// storage order (the members' kernel, bit-identical); `kn` / `nk` force the
+// storage order (the members' KERNEL; bit-identical to the literal dots
+// only where the members' and the pack's order keys match -- see Numerics:
+// a gemv_t member below N = 1024 at K >= 256 is bm4 and its pack from
+// N = 1024 bm1, which reorders); `kn` / `nk` force the
 // row-major [K, n_total] / [n_total, K] pack on every group (design 7.3, the
 // A/B arm for the other kernel).
 enum class Layout { kByStorage, kKn, kNk };
@@ -861,9 +920,12 @@ void AnalyzeProjPack(mlir::func::FuncOp fn,
       // The policy, for a group of >= 3 with one member at least twice as
       // wide as the next (q beside k and v): `kv` leaves that member alone;
       // `auto` does so only when the rest, packed, stay in their own gemv
-      // tile (row 7: 512 + 512 = 1024 keeps bn4) and otherwise packs it too
-      // (row 11: 1024 + 1024 would cross into bn16 for nothing, Q+K+V at
-      // 4096 shares q's tile); `all` packs everything.
+      // tile and otherwise packs it too (row 11: 1024 + 1024 would cross
+      // into bn16, measured flat on v0.32.4; Q+K+V at 4096 shares q's tile,
+      // -9 %).  On v0.32.5 this rule alone would pack row 7's q (its
+      // 512 + 512 members are #4850's bm4/bn2, their pack bm1/bn4); the
+      // few-simdgroup rule below then leaves k and v out, and the group
+      // packs nothing -- the measured best.  `all` packs everything.
       if ((policy == Policy::kKv || policy == Policy::kAuto) &&
           g.members.size() >= 3) {
         size_t widest = 0;
@@ -895,12 +957,55 @@ void AnalyzeProjPack(mlir::func::FuncOp fn,
                             static_cast<std::ptrdiff_t>(widest));
           } else {
             Debug(absl::StrCat("policy auto packs the widest member too (n=",
-                               g.members[widest].n, "; the rest alone, n=",
-                               rest, ", would cross into ",
+                               g.members[widest].n, "; the rest, packed as n=",
+                               rest, ", would not keep their own tile: ",
                                TileName(packed, g.key.nk),
-                               " for nothing; METALJAX_PROJ_PACK=kv leaves it)"));
+                               "; METALJAX_PROJ_PACK=kv leaves it)"));
           }
         }
+      }
+      // `auto` on MLX v0.32.5: #4850's few-simdgroup tile (gemv_t bm4 -- a
+      // member below N = 1024 at K >= 256) is faster than the bm1 tile a
+      // pack from N = 1024 lifts it into: row 7 (gpt-oss decode, q 4096 +
+      // k 512 + v 512 at K = 2880) measured 12.6 ms/token with no pack,
+      // 13.1 with the K+V pack, 13.2 with Q+K+V (2026-11-30).  So a member
+      // in that tile, at least 256 wide, stays out of a pack that would not
+      // keep it; repeated until stable (leaving members shrinks the pack).
+      // Measured on row 7 only; rows 4 and 8 change with it (their 512-wide
+      // K/V groups), unmeasured.  `kv` and `all`
+      // still force what they force.
+      if (policy == Policy::kAuto && !g.key.nk) {
+        bool changed = true;
+        while (changed && g.members.size() >= 2) {
+          changed = false;
+          int64_t total = 0;
+          for (const Member& m : g.members) total += m.n;
+          const Tile packed = TileOf(g.K, total, false);
+          std::vector<Member> kept;
+          std::vector<std::string> left;
+          for (const Member& m : g.members) {
+            const Tile own = TileOf(g.K, m.n, false);
+            // Only members wide enough for the tile to matter (N >= 256):
+            // a narrower dot is launch-bound, and packing it still saves a
+            // dispatch (row 8's 32-wide projections).
+            if (m.n >= 256 && own.bm == 4 && own != packed) {
+              left.push_back(absl::StrCat(m.n));
+            } else {
+              kept.push_back(m);
+            }
+          }
+          if (!left.empty()) {
+            Debug(absl::StrCat(
+                "policy auto leaves #4850's few-simdgroup member(s) alone (n=",
+                absl::StrJoin(left, "+"), " in ",
+                TileName(TileOf(g.K, std::stoll(left[0]), false), false),
+                "; the pack n=", total, " would be ", TileName(packed, false),
+                "; METALJAX_PROJ_PACK=kv|all packs them)"));
+            g.members = std::move(kept);
+            changed = true;
+          }
+        }
+        if (g.members.size() < 2) continue;  // nothing left to pack
       }
       int64_t n_total = 0;
       for (const Member& m : g.members) n_total += m.n;

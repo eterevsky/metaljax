@@ -763,3 +763,120 @@ The plugin on the combined tree (this runtime and the staging pool of
 `workflow-result-final.json`), `.../jax0120/firstcall/` (the investigation),
 `.../jax0120/merge/run21.out` (the re-vendor and the suites on the combined
 tree).
+
+# 9. The v0.32.5 rebase (2026-11-30)
+
+The fork moved from v0.32.4 to v0.32.5 (base cfc675e9).  Integration
+`vendor/0.32.5` = 20a5624e (tree 28f6e2f3), 31 first-parent `--no-ff`
+merges: 26 branches of `vendor/0.32.4` carried or re-done (02 gemv
+occupancy re-done after #4850, 03/04/05 re-stacked, 06 re-done on the new
+`config::get` getters, 07 on the new scan code), 6 dropped as upstreamed
+with identical patch ids (concatenate-large-offsets #4758, pad-large-offsets
+#4744, fft-partial-threadgroup-bounds #4740, sort-partition-stride #4807,
+gather-scatter-data-size #4724, layer-norm-fill-loop #4772), and 5 new.
+The series, PR notes and old-to-new map: `notes/patches/` (31/31 apply on
+their own base and reproduce the branch trees; the working record of the
+rebase is `~/.cache/metaljax-bench/mlxrebase-0325/`); the upstream
+changes: `notes/patches/upstream-behaviour-changes.md`.  SDK r9
+(`mlx-0325-sdk-r9`) is staged from 20a5624e (libmlx_metaljax 99bdbd6a,
+mlx.metallib 3a5fba32, libjaccl_metaljax 48309c81).
+
+The five new branches:
+
+* **27 config-default-per-call.**  v0.32.5's `config::get` stores the first
+  caller's default for an unset variable; the branch returns each call's
+  own default.  MLX's `test_default_is_per_call` fails on vanilla v0.32.5
+  and passes on the fork.
+* **28 fma-primitive.**  `mx::fma` / `mx.fma`, a fusing fused multiply-add
+  rounded once (float32 / float16 natively on Metal, bfloat16 through
+  float32, CPU float16 / bfloat16 by round-to-odd), with grads, vmap,
+  export and `MLX_HAS_FMA`; for jax 0.12.1's fma-lowered special
+  functions.  A 10-fma Horner over a 4096 x 1024 f32 array: 2 kernels
+  0.45 ms fused vs 11 kernels 0.96 ms as standalone fmas (indicative,
+  `probes/fma/poly10-fork.out`).  The plugin does not call it at this
+  commit; the jax 0.12.1 port does.
+* **29 command-buffer-budget-cache.**  `needs_commit` reads its budgets
+  once per command buffer instead of two `config::get` per primitive.
+  Host encode 741 vs 854 ns per primitive (medians, interleaved, same
+  tree, indicative); end to end the ranges overlap (1437.5 vs 1457.5 ns).
+* **30 e8m0-scale-decode.**  The E8M0 decode keeps #4756's 0xFF -> NaN
+  without its per-scale select (same bits for every code).  mxfp4
+  `gather_qmv` at K = 2880: 92.5 / 44.6 ms vs 100.5 / 49.2 on v0.32.5,
+  matching the build with #4756's hunk reverted (indicative); the cause of
+  row 7's +12 ms prefill on v0.32.5.
+* **31 compiled-negative-zero-constant.**  A size-1 constant baked into a
+  compiled kernel kept its value except a -0.0 (printed as the integer
+  `-0`, i.e. +0.0) and complex parts (7 digits, `-0`, bare `nan`); one
+  printing helper fixes both.  Through the plugin, `x + (-0.0)` at x = -0.0
+  now gives -0.0 like XLA:CPU (released 0.12.0 gave +0.0).  Side effect:
+  given a true -0.0 literal the Metal compiler folds `x + (-0.0)` to `x`,
+  so a denormal x went unflushed and the unit-add-window rows of
+  tests/test_reduction.py (which pin the computed add) moved.  Resolved in
+  the plugin (next list): a -0.0 is never baked.
+
+Plugin side (this commit):
+
+* **The literal guard refuses -0.0.**  `RoundTripsAsLiteral` / `LiteralSafe`
+  (metal_lowering.cc) keep a negative zero of any float width, and a
+  complex64 with a -0.0 part, out of kernel source: it rides in a
+  one-element buffer at every rank-0 site (LowerConstant, emulated grids
+  included; F32Constant; both constant-fold sites).  The add is computed
+  as in 0.12.0, so the only change against it is the sign of zero, and
+  it holds on either MLX (SDK r8 and r9 both pass
+  tests/test_negative_zero_constant.py).
+
+* **SDPA `window_size`.**  The two `fast::scaled_dot_product_attention`
+  calls pass `window_size = -1` (`runtime/emits.cc`, `runtime/mla.cc`);
+  `KernelMoves` mirrors v0.32.5's routes (split kernel, D = 512 arm,
+  2-pass block count).
+* **`METALJAX_MATMUL_PRECISION` is authoritative.**  Under `high` and
+  `highest` an exported `MLX_ENABLE_TF32` / `MLX_METAL_GPU_ARCH` that
+  disagrees is overridden, process-wide, with one warning; `default`
+  honours an export.  `METALJAX_PRECISION_APPLIED` records what metaljax
+  wrote, so it never warns about its own values; nothing is erased, and a
+  child that inherits a stricter value than its mode asks for keeps it and
+  is told once.  Same rule in the loader and the plugin's static
+  initializer (`notes/env-flags.md`).
+* **The projection-pack rule after #4850.**  The tile mirror models
+  v0.32.5 (+ fork 02); bit identity is judged by the order key (bm, sm) /
+  (bn, sn), the policy by the whole tile; `auto` leaves out members of at
+  least 256 columns in #4850's bm4 tile when the pack would lose it.
+  Rows 4, 7 and 8 now pack differently from 0.12.0 (table in
+  upstream-behaviour-changes.md); row 7's new choice is its measured
+  fastest (12.6 ms/token), rows 4 and 8 are unmeasured.
+* **The stacked relayout check.**  Relayout-on and the slice chain no
+  longer accumulate in the same order; each arm is held to an f64
+  reference within an empirical margin, with per-layer sentinels (the
+  scanned form bounded per layer).
+
+Final numbers.  The MLX arm alone (0.12.0's sources at 9bc67c9 + these
+edits, bundle `frozen-j0121-mlx-320fc1ea`, SDK r9; runs
+`mlxrebase-0325/plugin/runs-r12`): tests/ 5,977 passed / 138 xfailed / 0
+failed (0.12.0: 5,930 / 140 / 0; the c64 and f16 neg0-init rows left the
+xfail list, tests/test_negative_zero_constant.py adds 31), execute_test all
+cases match the CPU backend, ingest_test 0 failed, texmo_gate 106/106, bazel
+test 8/8.  This commit's tree (main 5e56ffd, i.e. with the constant-fold
+fix, + these edits; bundle `frozen-j0121-int1-b174723d`, SDK r9, jax
+0.12.0.1; record `~/.cache/metaljax-bench/logs/jax0121/integrate/`): tests/
+6,102 passed / 138 xfailed / 0 failed, execute_test all cases match,
+ingest_test 0 failed, texmo_gate 106/106, bazel test 8/8.  The fold fix
+rewrote the code the literal guard edits (three hunks of `FoldConstants`):
+main's structure was kept and the guard's rule carried into it
+(tests/test_fold_hoisted.py `test_negative_zero_size1_payload`).  MLX suite
+(fork vs vanilla v0.32.5, touched modules on the later trees, the whole
+suite on the fourth round's): no test fails on the fork that passes on
+vanilla.
+
+OPEN at this commit: texmo's big10-b8l256 (`bits.4.oh+bp|gru.1024`), run
+alone with a new model per draw, returned every Metal output NaN against a
+finite CPU reference in 2 of 100 draws on v0.32.5 bundles (c152aaff 1 of
+50, 320fc1ea 1 of 50) and in 0 of 50 on the released 0.12.0; the counts do
+not establish a regression by themselves.  Under investigation with saved
+draws: `~/.cache/metaljax-bench/logs/jax0121/big10-nan/`.
+
+Not checked: model rows on any v0.32.5 bundle except row 7 (gate cell,
+bundle 216eb6a1) and the small MaxText rows; the jax suite on this commit's
+tree (the four pinned files matched the 0.12.0 gate id by id on 27d4920b,
+an earlier v0.32.5 bundle); CUDA (Fma excluded from fusion there,
+untested); the doctest copy of branch 29's test (no doctest offline; an
+identical standalone copy ran).

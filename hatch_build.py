@@ -12,7 +12,7 @@ colliding.
 
 The plugin embeds no CPython, so one wheel tagged
 py3-none-macosx_26_0_arm64 serves every supported interpreter.  The macOS
-part follows what the shipped binaries declare: the vendored MLX v0.32.4
+part follows what the shipped binaries declare: the vendored MLX v0.32.5
 build declares a minimum of macOS 26.5.2, and the plugin declares the
 version of the SDK it is built with (no --macos_minimum_os is set; 27.2
 with Xcode 27.2), so the README says

@@ -610,7 +610,9 @@ def test_split_k_partials_do_not_overflow_half(m):
     cancel: the exact answer is 0, and XLA:CPU gives 0.
 
     From M = 128 MLX runs a transposed, non-batched quantized matmul as
-    `qmm_splitk`, which sums K in partitions.  Through v0.32.0 each
+    `qmm_splitk`, which sums K in partitions (on v0.32.5 with NAX, as this
+    f16 case is, `qmm_splitk` hands it to `qmm_splitk_nax`, quantized.cpp
+    `use_qmm_nax_splitk`: also K partitions, partials also f32).  Through v0.32.0 each
     partition's partial was STORED in x's dtype: here the first half of K
     sums to +7 * 32 * 4 * 2048 = 1,835,008 and the second half to the
     negative of that, both past f16's 65504, so the partials were inf and

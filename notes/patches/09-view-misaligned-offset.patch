@@ -1,4 +1,4 @@
-From fe81911b20b0dd43c2dcb333dfe839c6f3ddc7ed Mon Sep 17 00:00:00 2001
+From 4c81c6492627d86aa9fcd81c7465aed392e7b84c Mon Sep 17 00:00:00 2001
 From: Oleg Eterevsky <oleg@eterevsky.com>
 Date: Wed, 11 Nov 2026 23:21:36 +0100
 Subject: [PATCH] Copy a view whose byte offset is misaligned for its new type,
@@ -46,10 +46,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  3 files changed, 96 insertions(+), 5 deletions(-)
 
 diff --git a/mlx/backend/cpu/primitives.cpp b/mlx/backend/cpu/primitives.cpp
-index d2f5481b9..8bcced947 100644
+index 8b00e7c9..5bc27c09 100644
 --- a/mlx/backend/cpu/primitives.cpp
 +++ b/mlx/backend/cpu/primitives.cpp
-@@ -380,8 +380,12 @@ void View::eval_cpu(const std::vector<array>& inputs, array& out) {
+@@ -394,8 +394,12 @@ void View::eval_cpu(const std::vector<array>& inputs, array& out) {
    // - type size is the same
    // - type size is smaller and the last axis is contiguous
    // - the entire array is row contiguous
@@ -64,9 +64,9 @@ index d2f5481b9..8bcced947 100644
      auto strides = in.strides();
      for (int i = 0; i < static_cast<int>(strides.size()) - 1; ++i) {
        strides[i] *= ibytes;
-@@ -402,15 +406,20 @@ void View::eval_cpu(const std::vector<array>& inputs, array& out) {
-     out.copy_shared_buffer(
-         in, strides, flags, in.data_size() * ibytes / obytes);
+@@ -420,15 +424,20 @@ void View::eval_cpu(const std::vector<array>& inputs, array& out) {
+     }
+     out.copy_shared_buffer(in, strides, flags, data_size);
    } else {
 +    // Only a misaligned offset sends a row contiguous input here: copy it as
 +    // one contiguous block (copy_vector copies in.data_size() elements, and
@@ -88,12 +88,12 @@ index d2f5481b9..8bcced947 100644
  
      auto flags = out.flags();
 diff --git a/mlx/backend/gpu/primitives.cpp b/mlx/backend/gpu/primitives.cpp
-index bf17029ff..e1301738b 100644
+index eba17193..b6739dbe 100644
 --- a/mlx/backend/gpu/primitives.cpp
 +++ b/mlx/backend/gpu/primitives.cpp
-@@ -270,9 +270,15 @@ void View::eval_gpu(const std::vector<array>& inputs, array& out) {
-     out.copy_shared_buffer(
-         in, strides, flags, in.data_size() * ibytes / obytes);
+@@ -284,9 +284,15 @@ void View::eval_gpu(const std::vector<array>& inputs, array& out) {
+     }
+     out.copy_shared_buffer(in, strides, flags, data_size);
    } else {
 +    // Only a misaligned offset sends a row contiguous input here: copy it as
 +    // one contiguous block.
@@ -109,10 +109,10 @@ index bf17029ff..e1301738b 100644
      auto flags = out.flags();
      flags.contiguous = true;
 diff --git a/python/tests/test_ops.py b/python/tests/test_ops.py
-index 1d6542955..046de3087 100644
+index 447c9dab..4b295f67 100644
 --- a/python/tests/test_ops.py
 +++ b/python/tests/test_ops.py
-@@ -4258,6 +4258,82 @@ class TestOps(mlx_tests.MLXTestCase):
+@@ -4399,6 +4399,82 @@ class TestOps(mlx_tests.MLXTestCase):
          expected = expected + np.arange(8, dtype=np.int16).reshape(2, 4).T
          self.assertTrue(np.array_equal(a + b, expected))
  

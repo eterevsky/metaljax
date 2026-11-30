@@ -1932,24 +1932,47 @@ std::optional<Unrepeated> Unrepeat(
 }
 
 // MLX's kernel choice for the geometry the REPEATED form runs (every head
-// count equal), and whether handing over Hkv < H would move it.  Mirrors
-// `ScaledDotProductAttention::use_fallback` and the 2-pass route in the
-// vendored mlx/backend/metal/scaled_dot_product_attention.cpp: the vector
-// kernel wants `Tq * G <= 32`, and routes a grouped call at Tk >= 4096 to its
-// 2-pass variant.  The full-attention and composite paths take the grouping
-// without changing kernels.
+// count equal), and whether handing over Hkv < H would move it.  A numerics
+// guard: the absorbed call must run the repeated form's kernel with the same
+// split of the keys, or the two answers differ in the last bits.  Mirrors
+// the vendored MLX v0.32.5 mlx/backend/metal/scaled_dot_product_attention.cpp
+// (`has_fused_kernel`, `use_split`, `use_fallback`, the 2-pass route and its
+// block count) for decode-shaped calls (Tq <= 8); the full-attention and
+// composite paths take the grouping without changing kernels.  Declined:
+//   * Tq * G > 32, whatever the head dim: the vector kernel refuses it, and
+//     v0.32.5 (#4723) sends 32 < Tq * G <= 128 without an array mask to its
+//     fused `sdpa_split` (head dims 64/72/80/96/128/192/256), where the
+//     repeated form (G = 1) runs the vector kernel or the unfused fallback;
+//   * head dim 512 at Tq = 1, G = 8, no mask: the vector kernel takes only
+//     that grouping by default (MLX_SDPA_D512_MIN_KL), so the repeated form
+//     falls back where the absorbed one fuses;
+//   * Tk > 1024 where the 2-pass kernel's block count would change: on the
+//     Max-class GPUs ('s', the M5 Max is applegpu_g17s) every call with
+//     Tk >= 1024 runs the 2-pass kernel, with 128 blocks instead of 64 when
+//     Tk > 1024 and Tq * G > 4, so the repeated (Tq) and absorbed (Tq * G)
+//     forms split the keys differently.  Declined on every GPU, which costs
+//     the absorb where the counts would agree ('d' below Tk 4096);
+//   * Tk >= 4096: a grouped call goes to the 2-pass kernel on every GPU.
 std::optional<std::string> KernelMoves(int64_t Tq, int64_t Tk, int64_t D,
-                                       int64_t Dv, int64_t G) {
+                                       int64_t Dv, int64_t G, bool has_mask) {
+  if (Tq > 8 || Tq > Tk) return std::nullopt;
   const bool vector_dim =
-      (D == Dv && (D == 64 || D == 96 || D == 128 || D == 256)) ||
-      (D == 192 && Dv == 128);
-  const bool vector = Tq <= 8 && Tq <= Tk && vector_dim;
-  if (!vector) return std::nullopt;
-  if (Tq * G > 32)
-    return absl::StrFormat("Tq*G = %d > 32 would leave MLX's vector kernel",
-                           Tq * G);
+      (D == Dv && (D == 64 || D == 96 || D == 128 || D == 192 || D == 256)) ||
+      (D == 192 && Dv == 128) || (D == 96 && Dv == 64);
+  if (Tq * G > 32) {
+    if (vector_dim)
+      return absl::StrFormat("Tq*G = %d > 32 would leave MLX's vector kernel",
+                             Tq * G);
+    return absl::StrFormat(
+        "Tq*G = %d > 32 would route MLX to its sdpa_split kernel", Tq * G);
+  }
+  if (D == 512 && Dv == 512 && Tq == 1 && G == 8 && !has_mask)
+    return "D = 512 at G = 8 without a mask would take MLX's vector kernel";
+  if (!vector_dim) return std::nullopt;
   if (Tk >= 4096)
     return "Tk >= 4096 would route MLX to its 2-pass vector kernel";
+  if (Tk > 1024 && (Tq > 4) != (Tq * G > 4))
+    return "Tk > 1024 would change MLX's 2-pass block count";
   return std::nullopt;
 }
 
@@ -2245,7 +2268,7 @@ std::unique_ptr<SdpaMatch> TrySide(
           const std::optional<std::string> moves = KernelMoves(
               q_atom.has_value() ? AtomSize(A, *q_atom) : 1,
               AtomSize(A, *m.k_atom), GroupSize(A, d_atoms),
-              GroupSize(A, v_atoms), n_q / n_kv);
+              GroupSize(A, v_atoms), n_q / n_kv, mm->has_mask);
           if (moves.has_value()) {
             mm->gqa_why = *moves;
           } else {

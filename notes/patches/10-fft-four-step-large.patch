@@ -1,4 +1,4 @@
-From 9e214619b392ecf8516f7b46f6b1d4f1509f83f1 Mon Sep 17 00:00:00 2001
+From cb6ca8f353a49dbbf317079bacb27b4864da1aab Mon Sep 17 00:00:00 2001
 From: Oleg Eterevsky <oleg@eterevsky.com>
 Date: Sat, 7 Nov 2026 12:00:00 +0100
 Subject: [PATCH] Run test_fft_too_large on the GPU stream
@@ -14,10 +14,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 3 insertions(+), 2 deletions(-)
 
 diff --git a/python/tests/test_fft.py b/python/tests/test_fft.py
-index 0e410c7c5..bed8ef859 100644
+index d0cf2a20..e3393081 100644
 --- a/python/tests/test_fft.py
 +++ b/python/tests/test_fft.py
-@@ -228,9 +228,10 @@ class TestFFT(mlx_tests.MLXTestCase):
+@@ -270,9 +270,10 @@ class TestFFT(mlx_tests.MLXTestCase):
      def test_fft_too_large(self):
          # Larger than the four step plan can decompose, so it has to throw
          # rather than run a kernel that silently returns the wrong answer.

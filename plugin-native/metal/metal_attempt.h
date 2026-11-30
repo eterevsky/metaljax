@@ -34,8 +34,8 @@ namespace metaljax {
 // bind (metal_stream.cc `BindThread`), which only makes a stream.  Work that
 // may have ENCODED something goes through `MlxFailure` instead.
 //
-// Where each text is thrown in the vendored MLX (vendor/0.32.4, the same
-// texts as in vendor/0.32.0): "[metal::malloc] Resource limit (N) exceeded."
+// Where each text is thrown in the vendored MLX (vendor/0.32.5, the same
+// texts as in 0.32.0/0.32.4): "[metal::malloc] Resource limit (N) exceeded."
 // and "[metal::malloc] Attempting to allocate N bytes which is greater than
 // the maximum allowed buffer size" by the Metal allocator's `malloc`
 // (backend/metal/allocator.cpp), "[malloc] Unable to allocate N bytes." there
@@ -78,7 +78,7 @@ bool IsMachineRefusal(const std::exception& e);
 // it -- after first RETIRING what a failed eval left encoded in this
 // thread's open command buffer (program.h `retire_after_throw`), so the next
 // eval on the stream does not append to it and nothing frees what it
-// references.  On the v0.32.4 MLX a throwing `eval` has already committed
+// references.  On the v0.32.5 MLX a throwing `eval` has already committed
 // and waited on the streams it touched (its cleanup, above), so after an
 // eval the retire finds nothing open: it commits two empty command buffers
 // and waits for them (program.h `retire_failed_eval`), on the failure path

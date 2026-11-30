@@ -1,70 +1,87 @@
-# Upstream behaviour changes v0.32.0 -> v0.32.4 a consumer must re-validate
+# Upstream behaviour changes v0.32.4 -> v0.32.5 a consumer must re-validate
 
-(Fix round 1: the floor_divide row was wrong -- it claimed only the INT_MIN
-corner could shift -- and the #4291 arg-reduce row was missing; both were
-found by the plugin port's differential suites and are corrected below.)
+File references are to the fork integration `vendor/0.32.5` (20a5624e, tree
+28f6e2f3) unless noted; plugin sites are in `plugin-native/`.  Bundles named
+below are under `~/.cache/metaljax-bench/`; the working record (logs,
+probes) is `~/.cache/metaljax-bench/mlxrebase-0325/`.
 
-For the plugin stage. File:line at v0.32.4 (36969c09) unless noted. "Plugin"
-lines name the metaljax call sites known to be affected (from the q3 plan and
-greps of `plugin-native/` at f1c6720).
+## API breaks the plugin had to port
 
-## API breaks (the plugin will not compile until ported)
+| change | plugin sites |
+|---|---|
+| `fast::scaled_dot_product_attention` takes `window_size` before `mask_mode` (sliding-window attention, #4734) | `runtime/emits.cc:215`, `runtime/mla.cc:445` (pass `-1`) |
+| `env::get_var` removed; variables go through `config::get` (#4647) | none in the plugin; fork branch 03's `MLX_DISPATCH_TRACE` switch moved to `getenv` (a `config::get` from a command-buffer completion handler aborted processes at exit) |
+| version 0.32.5 in the vendoring scripts | `scripts/vendor_mlx.sh:81`, `third_party/mlx/workspace.bzl:7`, `hatch_build.py:15` |
 
-| change | where (v0.32.4) | plugin sites |
+## Semantics that changed
+
+| change | what the plugin does | checked |
 |---|---|---|
-| `allocator::malloc` returns `allocator::Data` (owns the buffer); `allocator::free` and `array(Buffer, Shape, Dtype[, Deleter])` are gone; `array(allocator::Data, Shape, Dtype)` (#4634) | `mlx/allocator.h:65-106`, `mlx/array.h:72` | `runtime/runtime.cc:181-182`, `metal/metal_executable.cc:696-698` |
-| `array::Data` is `allocator::Data`; `data->buffer` is now `buffer()`; `Deleter` alias moved to `allocator::Deleter` | `mlx/array.h:236`, `mlx/allocator.h:65` | any `array::Data` field access |
-| `detail::compile_erase(CompileCacheWeakPtr, id)`; the compile cache is per thread (`static thread_local`), erase by weak handle (#4248) | `mlx/compile_impl.h:32-38`, `mlx/compile.cpp:415,1214,1247` | `runtime/compile.cc:170,182,186,218,220`, `runtime/program.cc:140` -- capture `compile_cache()` on the compiling thread |
-| C++20 exported to CMake consumers (#3971) | `CMakeLists.txt` | plugin builds C++17 + `-Wno-c++20-extensions` (`runtime/BUILD:56-61`): verify the full plugin, not only the q3 syntax probe |
-| `scripts/vendor_mlx.sh` asserts version 0.32.0 | `scripts/vendor_mlx.sh:126-127,147` | -> 0.32.4 |
+| `config::get` caches the FIRST caller's default for an unset variable (#4647) | fork branch 27 returns each call's own default; the plugin sets its variables before MLX reads them | MLX test `test_default_is_per_call` fails on vanilla, passes on the fork; `MLX_SDPA_PAD_HEAD_DIM` (row 16) not run |
+| budgets `MLX_MAX_OPS_PER_BUFFER` / `_MB_` read through `config::get` at the first `needs_commit`, not at device build | none (set before first use); fork branch 29 caches them per command buffer | budget test (`probes/b29/budget_test3.cpp`) passes on the fork |
+| gemv_t re-tiled for K >= 256 with few simdgroups (#4850): bm 4 / bn 2 below N = 1024, bn 8 for a large matrix | proj-pack tile mirror and policy updated (inventory below) | execute_test `_p43`: order-key forms bit-identical, crossing forms within 4.7e-7 (bundle c152aaff) |
+| the slice-chain arm of the stacked relayout now accumulates in a different order from the relayout's `gather_mv` (#4850, plus fork 02 at K >= 8192) | the relayout check holds each arm to an empirical f64 margin (2 eps sum|x||w|; worst output 0.27x at K = 8192, 0.11x at K = 512) | relayout-ON output bit-identical to the 0.12.0 bundle on the row-10 o-proj shape (frozen-0120rc2-07ccf7b6 vs frozen-j0121-mlx-eea142e0) |
+| SDPA routing: `sdpa_split` for 32 < Tq*G <= 128 (#4723), D = 512 vector arm, sliding window (#4734) | `KernelMoves` (metal_sdpa.cc) mirrors the routes and declines a GQA move that would change the 2-pass block count | execute_test GQA forms: 13 programs bit-identical and equal to jax-CPU |
+| NAX routes added for quantized matmul (qmv_mma, staged qmm_t split-K) and attention; all f32 routes gated on `enable_tf32()` | `MLX_ENABLE_TF32=0` forced by `METALJAX_MATMUL_PRECISION=high` (default) | `tests/test_f32_nax_guard.py`: 4 f32 cases within 1e-5 of CPU; each fails under `=default` |
+| `is_main_thread()` is the process main thread (#4936) | none needed (plugin GPU streams are its own; first MLX touch is on the main thread in practice) | `tests/test_first_touch_thread.py` passes (specialized loop on worker threads) |
+| scheduler back-pressure moved to `Scheduler::wait_for_capacity` (#4882, #4885), same threshold (10) | none | tests/ and texmo pass; not separately checked |
+| no-copy buffers no longer join residency sets (#4883) | none (zero-copy ingest) | ingest_test 0 failed |
+| E8M0 scale decode maps 0xFF to NaN (#4756) | fork branch 30 keeps the semantics without the per-scale select | `test_e8m0_scale` 3/3 on fork and vanilla; outputs bitwise equal to vanilla |
+| a size-1 constant baked into a compiled kernel: `-0.0` printed as the integer literal `-0` (= +0.0); complex parts printed with 7 digits, `-0` and bare `nan` (not fixed by #4511, which covers real constants) | fork branch 31 prints `-0.0`, NAN / INFINITY macros and max_digits10 for real and complex parts | MLX `test_compiled_constants` fails on vanilla, passes on the fork; plugin `tests/test_negative_zero_constant.py` fails on SDK r8 (bundle c152aaff, rank 0 f32 / f16 / bf16), passes on SDK r9 (bundle 9c0df967) and, with the plugin guard below, on both r8 and r9 (bundles ec507765, 320fc1ea). Side effect: given a true -0.0 literal the Metal compiler folds `x + (-0.0)` to `x`, so a denormal x stays unflushed (GPU compiled 1e-40, eager 0; `probes/out/b31ftz-*.out`), which moved 9 unit-add-window rows of `tests/test_reduction.py`. Resolved in the plugin: its literal guard refuses any -0.0 (complex parts included), so the add is computed as in 0.12.0 and only the sign of zero changes; the c64 and f16 neg0-init rows, strict xfails in 0.12.0 only for the lost sign, now pass (moved to `test_unit_add_window_neg0_init_col`), the f32 one stays xfail (its denormal) |
+| Metal expm1 adds the second Cody-Waite term (#4780) | f32 uses MLX's expm1 only for |x| < 0.25 (term is 0 there); complex uses the plugin's own helper | not separately checked (f16/bf16 may move by one ULP) |
+| left / right shifts saturate on overflow (#4694) | the plugin passes in-range shift amounts | tests/ pass (RNG bit-exact) |
+| FFT over size-1 axes shares the input buffer (#4705) | covered by the plugin's unit-length rewrite | tests/test_complex.py passes |
 
-Fork API kept with the same names: `metal::dispatch_stats()` /
-`DispatchStats` (+ `slice_update_donated/copied`), `detail::EvalContext`,
-`detail::eval_context()`, `array::is_donatable(bool through_stream_pins)`.
+## Speed changes (measured)
 
-## Semantics to re-validate with the differential suites
-
-| change | where | why it matters |
+| what | numbers | measured on |
 |---|---|---|
-| `is_donatable()` false for a buffer the allocator does not own (#4634); the fork's `is_donatable(true)` follows it | `mlx/array.h:283-287`, fork `mlx/array.cpp` | zero-copy host ingest (`metal_client.cc:915`) is never donated; `DealiasOutputs` (`metal_executable.cc:396-413`) now treats a foreign output as held -> copies it. Consequence (review 2): host-ingest and host-callback staging blocks wrapped by mx::array(void*, deleter) without a copy (`metal_client.cc:920`, `host_callback.cc:295`) are never donatable, so the FIRST donated use of a device_put buffer copies (speed and transient memory, first step only, never values). Not measured; gate: one paired SHIPPED vs R4 first-step check of a device_put-initialised donated carry. Review 3: the plugin's `DealiasOutputs` also treats foreign-backed outputs (zero-copy host ingest, host-callback results) as held now, so it runs more span checks and may make more output copies, never fewer: a performance change only, values are unaffected |
-| `floor_divide` is a floor for floats AND signed ints; new `FloorDivide` primitive (#4515 v0.32.3, #4642 v0.32.4). Through v0.32.0 the integer path was Metal's own truncating `/` (`mx.floor_divide(-7, 2) == -3`); now `-4` | `mlx/backend/metal/kernels/binary_ops.h:17`, `mlx/ops.cpp:3340` | **every** signed division with operands of opposite sign and a nonzero remainder moved, not only the INT_MIN corner: the plugin's stablehlo.divide/remainder relied on truncation and broke silently on the port-only arm (R1: `lax.div(-7, 2) == -4`, 9 `test_elementwise` int_div tests). Fixed in the plugin: `int_safe_div` (`runtime/ops_elementwise.cc`) corrects MLX's floor back to XLA's truncation (`q += (r != 0) & ((a ^ b) < 0)`, remainder from the floored one); unsigned operands unaffected. The non-negative index division in `ops_reduce.cc` is unaffected. msl_scan's `mj_div` is Metal's `/` and unaffected. Cost: a//b + a%b int32 1M 1.33-1.38x (noisy; gate re-measures) |
-| `argmax`/`argmin` propagate NaN: a NaN wins the reduction, first NaN by index (#4291, v0.32.3). Through v0.32.2 the strict `>`/`<` compare meant a NaN never won | `mlx/backend/metal/kernels/arg_reduce.metal`, `mlx/backend/cpu/arg_reduce.cpp` | the plugin's window select (`select_and_scatter`, `select_and_gather_add`: max-pool backward/jvp) relied on NaN never winning and broke silently on R2 (14 tests: test_compare_order, test_weakorder, 10 f8 `test_pool_jvp_on_inf_free_grids`). Fixed in the plugin: `select_keys` / `select_arg` (`runtime/ops_reduce.cc`) map NaN to the select's losing extreme before the arg reduction, reproducing the pre-#4291 rule (select_and_scatter bit-identical to the v0.32.0 build; select_and_gather_add's inits compete against the winner's raw key, so a picked NaN stays picked as on v0.32.0, while a window holding a NaN and otherwise only -inf and padding, that starts with a real -inf, returns the inits' pair where v0.32.0 returned that -inf's (tangent 0 instead of the element's: a regression under a constant tangent, inside the NaN deferral); a closed form of XLA's loop tried in between was withdrawn for its cost). Cost on those arms (a window dimension past 64, or the folds off), vs the v0.32.0 build: 1.025-1.19x, one forced-off cell (the glob7 gradient) 1.42x in an unexplained slow mode (select round, `jax0120/select/perf/table-s3.txt`, `jax0120/select/review2/perf/table-r2.txt`). `kArgReduce` (jnp.argmax): its first-NaN override, written for v0.32.0, is redundant now (probe bit-identical, test ids unchanged) and was removed; with it, argmax rows measured 1.03-1.06x of v0.32.0 (MLX's NaN check), without it 0.58-0.95x |
-| Sigmoid uses `precise::exp` (#4461) | `mlx/backend/metal/kernels/unary_ops.h:308-311` | eager/compiled sigmoid now agree; values move by ULPs. Probe through the plugin: no change in mismatch counts vs CPU (V0 = R2 = R4: sigmoid f32 25169/200009, fused 32367; plugin/out/semantics-V0.log vs fix1/plugin/out/semantics-R4.log) |
-| compiled-kernel float constants printed with `max_digits10` (#4511) | `mlx/backend/common/compiled.h:40-42`; NOT `print_complex_constant` (`:53-60`), which still prints `digits10 + 1` = 7 significant digits | fixes MLX tally bug "%.7g rank-0 constant baking" for REAL constants only: f32/f16/bf16 constants in fused kernels are exact now (results may move by up to 1 ULP). It is NOT fixed for complex64: `print_complex_constant` keeps the 7-digit baking, so complex fused kernels keep the old 1-ULP error. NaN constants are printed as the `NAN` macro and lose their payload (and sign). The plugin's `RoundTripsAsLiteral` workaround (`metal/metal_lowering.cc`, keep a rank-0 constant out of the literal path unless it round-trips) therefore stays necessary for complex and NaN constants. Probe through the plugin: no change in mismatch counts vs CPU (V0 = R4: rank0-f32-random-chain 45/256, c64-chain 30/64) |
-| compile_simplify no longer merges scalar OUTPUTS (#4658); fused `AsType` uses `cast_to` (#4351) | `mlx/compile.cpp` (compile_simplify) | touches the compile/fusion path of MLX bug #8 (compiled scatter-add) -- re-run `gap-1111/verify-values/p16.py` through the plugin |
-| MSL 4.1 requested from the runtime compiler on macOS 27 (#4052) | `mlx/backend/metal/device.cpp:65-79` | metaljax's generated `metal_kernel` MSL (msl_scan) compiles as 4.1 there; this machine is macOS 26.6.2 -> 4.0 (same as v0.32.0's get_metal_version), unchanged |
-| residency sets split into `ResidencySets` (#4211), per-set cap `MLX_RESIDENCY_SET_MAX_PCT` (default 5 %) | `mlx/backend/metal/resident.h:28-30`, `mlx/utils.h:210-217`, `resident.cpp:48` | wired-memory distribution changed: no-panic battery (rows 9/10/12/15/20) in the gate phase |
-| eval cleanup on a throwing primitive (#3675, #4556) + stream errors (#3742) | `mlx/transforms.cpp` catch block, `mlx/error.h` | a failing eval now commits/syncs what it had encoded and a device failure is raised at the next encoder/synchronize |
-| Fence::wait ends the encoding and waits on all mapped fences (#4689) | `mlx/backend/metal/fence.cpp:69,82`, `device.cpp:481-490` | cross-stream waits serialize more; perf A/B |
-| Metal grid for strided scans (#4420, v0.32.3) fixes the row over-count only; the strided kernel's out-of-bounds read/write on views whose data is smaller than rows x stride (a sliced size-1 scanned axis, e.g. `cumsum(x[:, 7:], axis=0)` of a (1, 4096) array) is #4430, on main only -- **page-faults on vanilla v0.32.4**. The fork carries #4430 cherry-picked (branch 08 scan-grid-rows) | `mlx/backend/metal/scan.cpp`, `kernels/scan.h` | not reachable through the plugin (it hands scans contiguous copies; `scan_plugin_probe.py` 0/24 bad on V0/R3/SHIPPED); MLX-level only |
-| `mx.export_function` format gained metadata (#3855): `.mlxfn` files written by 0.32.0 fail to import ("Invalid string size") | `mlx/export.cpp` | the canary assets `notes/data/mlx-cbuf-repro/*.mlxfn` no longer load (the plugin does not use import/export) |
-| f32 GEMM on NAX still gated by `MLX_ENABLE_TF32`, default 1 | `mlx/utils.h:226` | the plugin keeps pinning `MLX_ENABLE_TF32=0`; MLX's own suite on this M5 fails ~1300 precision subtests identically on vanilla and fork |
+| host encode per GPU primitive (`probes/dispatch_cost.py`, async_eval of 4000 chained adds, indicative) | v0.32.4 vanilla 1014 ns, v0.32.5 vanilla 1075, v0.32.4 fork 783, v0.32.5 fork (27 merges) 841 | MLX builds of each tree (`probes/out/dispatch2-*.out`) |
+| the same, branch 29's cache (interleaved, same tree, 6 draws each, indicative) | host encode 731-749 ns (median 741) vs 810-896 (854) without; end to end 1437.5 vs 1457.5 median, ranges overlap | `probes/out/dispatch4-*.out` |
+| mxfp4 `gather_qmv`, K = 2880, 256 rows, 24 ops (`probes/r7pf/ops.py`, 6 interleaved rounds, indicative) | gate_up 91.7 / 100.5 / 94.4 / 92.5 ms, down 44.0 / 49.2 / 45.8 / 44.6 for v0.32.4 fork / v0.32.5 fork / #4756 hunk reverted / branch 30 | `probes/out/r7pf5-*.out` |
+| row 7 prefill (gpt-oss-20b, gate cell) | 0.12.0 bundle 131.7 / 132.7 ms, bundle 216eb6a1 (v0.32.5, before branch 30) 143.9 / 144.2 ms; same dispatch and command-buffer counts (2971 / 19), GPU busy 118.0 vs 127.6 ms | `logs/jax0121/measure-2026-11-30` |
+| texmo primitives per training step (untimed) | db11-b64l256 158.09, db02-b4l1024 136.47, db18-b128l128 159.03 -- identical on the 0.12.0 bundle and v0.32.5 bundles | `plugin/cnt/` |
 
-## New environment knobs (defaults unchanged for the existing ones)
+## Plugin sites that mirror an MLX internal (re-read at every rebase)
 
-`MLX_MAX_OPS_PER_BUFFER` / `MLX_MAX_MB_PER_BUFFER` per-arch table unchanged
-('s' = 50/50, `device.cpp:638-640`); `MLX_ENABLE_TF32` default 1;
-`MLX_METAL_GPU_ARCH` read as before. New: `MLX_RESIDENCY_SET_MAX_PCT` (5),
-`MLX_RESIDENCY_DEBUG`, `MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS`
-(`resident.cpp:48`), `MLX_CONV_WINOGRAD`, `MLX_CONV_WINOGRAD_WORKING_SET`,
-`MLX_CONV_WINOGRAD_TILE_BATCH` (`conv.cpp:75,99,1455`), `MLX_SDPA_PAD_HEAD_DIM`,
-`MLX_SDPA_BLOCKS`, `MLX_SDPA_D512_MIN_KL`, `MLX_SDPA_VJP_{BLOCK,BQ,BK,FALLBACK}`
-(`scaled_dot_product_attention.cpp:438,808,1023,1125-1645`). Fork knobs kept:
-`MLX_DISPATCH_TRACE`, `MLX_MAX_MB_TRANSIENT_ONLY` (opt-in).
+| site | MLX rule mirrored (v0.32.5 + fork) | status |
+|---|---|---|
+| `metal/metal_proj.cc` `TileOf` / `Tile::OrderKey`; execute_test `_gemv_band` / `_gemv_order` | `gemv_axbpy`: gemv_t (#4850 few-simdgroup tiles, fork 02 floor) and gemv (non-T: bm 1 at K <= 64 and K >= 16N); per-output K order fixed by (bm, sm) for gemv_t, (bn, sn) for gemv | current; whole tile drives the pack policy, the order key the bit contract |
+| `metal/metal_stacked.cc` `TileFor` | copies gemv_axbpy's kn tile with fork 02's floor | STALE: the stacked reads run `gather_mv`, which has neither the floor nor #4850 (byte-identical since v0.32.4); affects only which stacked packs are chosen at K >= 8192, 2048 <= N < ~15,900, never bits; open |
+| `metal/metal_sdpa.cc` `KernelMoves` | `has_fused_kernel` / `use_split` / `use_fallback`, the 2-pass route and its block count | current |
+| `runtime/mla.cc` (kernel and `MlaKernelEligible`) | term-for-term replay of `sdpa_vector`; head-dim set | kernel unchanged for window -1; eligibility narrower than MLX's set (speed only) |
+| `metal/metal_stacked.cc` relayout, `metal_recognize.h` relayout contract | relayout reads through `gather_mm` | f32 reorder class against the slice chain (above) |
+| `metal/metal_client.cc` budgets and precision | `MLX_MAX_OPS/MB_PER_BUFFER`, `MLX_ENABLE_TF32`, `MLX_METAL_GPU_ARCH` read via `config::get` | current |
+| error texts (`metal_attempt.*`, `runtime.cc`, `control.cc`, `memory.cc`, tests) | allocator / command-queue / shared-event / command-buffer failure strings | unchanged in v0.32.5 (each present verbatim) |
+| `%.7g` constant baking guards (`metal_lowering.cc`, `program.h`, `dtypes.cc`) | compiled.cpp constant printing | unchanged (common/compiled.cpp untouched) |
+| `runtime/control.cc` back-pressure notes | MAX_ACTIVE_TASKS = 10 | moved to scheduler.cpp, same value |
+| `metal/metal_proj.cc` `ReshapeIsView` | `prepare_reshape`'s copy decision | unchanged (flags after it changed, #4915) |
 
-## Performance-relevant upstream changes (measure in the gate's A/B)
+Full per-site list: `mlxrebase-0325/behaviour-risks.md` ("Inventory").
 
-thin-M/N GEMM dispatch, `gemv_wide` (#3888; the fork's gemv-occupancy floor
-still wins at M=1, K>=8192: `probes/out/gemv_occ-*.out`), SDPA changes,
-Winograd conv, residency sets, ownership-gated donation.
+## Rows whose automatic projection-pack decision differs from 0.12.0
 
-Found after the rebase (2026-11-22), not by the port's A/B, which timed
-steady state: #3981 (v0.32.1) gave `complex_t` implicit conversion
-operators to `vec<T, 2>` in `kernels/complex.h`, part of the preamble of
-every Metal source compiled at run time, and each cold compile became
-about twice as slow (the preamble with one trivial kernel 29.8 ms on
-v0.32.0, 95.6 ms on v0.32.4).  That is what made metaljax 0.12.0a1's
-first calls 1.6-2.1x slower than 0.11.9's with a cold OS cache of
-compiled Metal sources.  Fork branch 32 (`32-complex-explicit-vec-conversion`)
-makes the conversion explicit: 41.4 ms.  About 11 ms a library remains
-above v0.32.0 (#3970 and #4644 by the bisect; not isolated).
+From the tile model and the model logs' narration, not from runs; their timing
+is still to be measured (row 7's "nothing" is its measured fastest setting:
+12.6 ms/token vs 13.1 with K+V, bundle 216eb6a1).
+
+| row | group | 0.12.0 auto | now | 0.12.0's choice on the new bundle |
+|---|---|---|---|---|
+| 4 gemma4-E2B bf16 | k1536 512+512 | packed | nothing | `METALJAX_PROJ_PACK=kv` |
+| 7 gpt-oss-20b | k2880 4096+512+512 | K+V | nothing | `=kv` |
+| 8 Qwen3.6-35B-A3B | k2048 512+512; 512+512+256; 8192+512+512 | packed (8192 left alone) | nothing | only the 0.12.0 bundle (`=kv` also changes the row's 8192+4096+32+32 group) |
+
+## MLX quirks found on the way (not ours, not fixed in the fork)
+
+* A code-0 E8M0 scale (2^-127) is flushed on the GPU: a code-0 block decodes
+  to zeros, while the CPU gives 2^-127 * w;
+  `mx.quantized_matmul(x, wq, mx.zeros((n, k // 32), mx.uint8), mode="mxfp4")`
+  differs between `mx.gpu` and `mx.cpu` (fork and vanilla agree bit for bit).
+* `dequantize_fp_x4` (fp_quantized_nax.h:363-364) multiplies the decoded
+  scale by 2^14 (mxfp4) / 2^8 (mxfp8), which overflows to inf for codes
+  >= 241 / >= 247, so zero elements there give NaN on that NAX path (read,
+  not run).
+* `scheduler::wait_for_capacity` calls `allocator::over_memory_limit()`,
+  which takes the allocator mutex on every eval step (#4882 / #4885): the
+  other per-primitive host cost of v0.32.5, not changed (it guards the
+  memory accounting the no-panic governor relies on).

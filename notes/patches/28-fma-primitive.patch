@@ -1,0 +1,1101 @@
+From a23ce7cef507e648b07cf30cfb3551844de672d9 Mon Sep 17 00:00:00 2001
+From: Oleg Eterevsky <oleg@eterevsky.com>
+Date: Mon, 30 Nov 2026 08:37:57 +0100
+Subject: [PATCH] Add mx.fma: a fused multiply-add primitive that rounds once
+
+`mx::fma(a, b, c)` computes `a * b + c` as if with unbounded range and
+precision and rounds once to the output type, element-wise with
+broadcasting.  It is a new `Fma` primitive, so `mx.compile` fuses it with
+the surrounding element-wise ops: a polynomial written with fma becomes
+one kernel, as it is with `*` and `+`, but every step keeps the single
+rounding that numerical code (Horner evaluation, error-free
+transformations, erf / erfinv / ndtr approximations as other frameworks
+lower them) depends on.
+
+Semantics
+* Float types only: integer and boolean inputs are promoted to float32 like
+  the other float-only element-wise ops (`at_least_float`); complex inputs
+  raise.  Python scalars are weakly typed against the array operands.
+* float32 and float16 round once on every backend.  bfloat16 rounds once on
+  the CPU; on the GPU it is the float32 fma rounded to bfloat16 (Metal has
+  no bfloat16 fma), i.e. two roundings -- documented in the docstring.
+* float64 on the CPU (std::fma).
+* vjp (d/da = b * ct, d/db = a * ct, d/dc = ct), jvp, vmap, export.
+* Python: scalars AND NumPy arrays are weakly typed against the MLX array
+  operands, as in the binary ops (`to_arrays`).
+* `MLX_HAS_FMA` is defined next to the declaration in mlx/ops.h, so a C++
+  consumer can test for the primitive at compile time.
+
+Metal
+* `kernels/ternary_ops.h` gains the `Fma` functor (`metal::fma` in the
+  operand type: float, native half -- never through float -- and bfloat16
+  via float).  Its name is the primitive's, so the fused kernels of
+  `Compiled` spell `Fma()(a, b, c)`, and `is_ternary` (compile.cpp) admits
+  it to fusion.
+* The standalone path reuses the ternary kernels.  Their first operand was
+  hard-wired to `bool` (Select's condition); it is now
+  `TernaryFirst<Op, T>::type`, `bool` for Select and `T` for Fma, so
+  Select's instantiations and kernel names are unchanged.  The metallib
+  instantiates Fma for half, float and bfloat16.  Every JIT-built fused
+  kernel's SOURCE text (and so its library hash) now includes the Fma
+  functor and the TernaryFirst trait, since ternary_ops() is part of the
+  source of every Compiled kernel; the generated code of existing graphs is
+  otherwise the same.
+* Math mode: the metallib is built with -fno-fast-math, and JIT-built
+  libraries (the fused `Compiled` kernels, the JIT ternary kernels) use the
+  default `MathMode::Safe` (MTLMathModeSafe).  An explicit `metal::fma`
+  rounds once in both, and the tests check it in both, standalone and
+  inside `mx.compile`.  Conversely, `a * b + c` inside a fused kernel is NOT
+  contracted into an fma in Safe mode (checked: a compiled `a * b + c`
+  gives the two-rounding answers), so adding Fma changes no existing
+  graph's numerics.
+* Metal flushes float32 subnormals: operands, and a result whose EXACT
+  value is below 2^-126 (before rounding) is a signed zero; fma follows the
+  GPU's float32 rules there and the tests model exactly that.
+
+CPU
+* `detail::Fma` (binary_ops.h, so the CPU compiled preamble has it):
+  std::fma for float and double.  float16 / bfloat16 are rounded ONCE: the
+  product is exact in double, the sum with c is taken exactly by TwoSum,
+  rounded to odd to double and then to float, and only then rounded to
+  nearest in the 16-bit type (round-to-odd at >= p + 2 bits followed by
+  round-to-nearest is correct rounding; Boldo and Melquiond 2005).  A
+  float32 fma narrowed to 16 bits would round twice.
+
+CUDA: not implemented.  The standalone op raises NO_GPU there, and
+`is_ternary` admits Fma to fusion only on the CPU and when Metal is
+available, so a compiled graph on another GPU backend keeps Fma as its own
+(NO_GPU) primitive instead of emitting an unknown functor into that
+backend's JIT; the tests skip a GPU without an Fma kernel.  A CUDA version
+needs `cu::Fma` (__fmaf_rn, __hfma, __hfma for bfloat16) in
+device/ternary_ops.cuh and the T-typed first operand in its ternary
+kernels.
+
+Tests (python/tests/test_fma.py) against exact rational arithmetic, on the
+CPU and the GPU, standalone and inside mx.compile:
+* discriminating triples per dtype -- the test first asserts that each one
+  separates the single rounding from the two-rounding spellings it names:
+  float32 cancellation ((1 + 2^-12)^2 - (1 + 2^-11)), an exact tie plus a
+  tail below a double ulp, a product that overflows but whose sum does
+  not; float16 the same plus jax's f16_upcast / f16_midpoint triples and a
+  midpoint plus a subnormal tail; bfloat16 analogues;
+* signed zeros, inf - inf, inf * 0, NaN in each slot; NORMAL operands
+  whose product lands mid-subnormal, including an exact half-ulp tie and the
+  same tie broken by a small tail; ties to zero;
+* one scalar operand in each position (the GPU's sv / vs / general
+  kernels) at a length past the work-per-thread threshold;
+* random triples near cancellation in all four dtypes;
+* a chain of four fmas mixed with add / multiply / maximum compiles to ONE
+  Compiled node with no standalone Fma (export_to_dot);
+* broadcasting with Python and array scalars, promotion, complex refusal;
+* grad, jvp and vmap.
+Replacing mx.fma by `a * b + c` fails the triple, random and fusion tests
+-- every discriminating triple on every dtype, device and path except two
+by construction: GPU bfloat16 "midpoint+tail" (its specified answer is the
+float32-fma double rounding) and float16 "jax f16_upcast" (it separates
+only the via-float32 spelling).  Replacing it by a float32 fma narrowed to
+16 bits fails every float16 and CPU-bfloat16 tie triple.
+
+Not in this patch (what an upstream version still needs): a rebase onto
+upstream main, where mlx/compile.cpp was split into mlx/compile/*.cpp
+(#4953); the CUDA kernel above; C++ ops / autograd tests; entries in
+test_ops.py / test_vmap.py as recent primitive PRs have.
+---
+ docs/src/python/ops.rst                 |   1 +
+ mlx/backend/cpu/binary_ops.h            |  77 +++++
+ mlx/backend/cpu/select.cpp              |  41 +++
+ mlx/backend/cuda/primitives.cpp         |   1 +
+ mlx/backend/metal/kernels/ternary.h     |  12 +-
+ mlx/backend/metal/kernels/ternary.metal |   8 +
+ mlx/backend/metal/kernels/ternary_ops.h |  28 ++
+ mlx/backend/metal/ternary.cpp           |   4 +
+ mlx/backend/no_cpu/primitives.cpp       |   1 +
+ mlx/backend/no_gpu/primitives.cpp       |   1 +
+ mlx/compile.cpp                         |  11 +-
+ mlx/export.cpp                          |   1 +
+ mlx/ops.cpp                             |  20 ++
+ mlx/ops.h                               |  14 +
+ mlx/primitives.cpp                      |  50 +++
+ mlx/primitives.h                        |  14 +
+ python/src/ops.cpp                      |  62 ++++
+ python/tests/test_fma.py                | 401 ++++++++++++++++++++++++
+ 18 files changed, 740 insertions(+), 7 deletions(-)
+ create mode 100644 python/tests/test_fma.py
+
+diff --git a/docs/src/python/ops.rst b/docs/src/python/ops.rst
+index 298a64eb..ad4f417d 100644
+--- a/docs/src/python/ops.rst
++++ b/docs/src/python/ops.rst
+@@ -87,6 +87,7 @@ Operations
+    flip
+    floor
+    floor_divide
++   fma
+    full
+    from_dlpack
+    full_like
+diff --git a/mlx/backend/cpu/binary_ops.h b/mlx/backend/cpu/binary_ops.h
+index cbf5bc30..92189d51 100644
+--- a/mlx/backend/cpu/binary_ops.h
++++ b/mlx/backend/cpu/binary_ops.h
+@@ -2,6 +2,9 @@
+ 
+ #pragma once
+ 
++#include <cmath>
++#include <cstdint>
++
+ #include "mlx/backend/cpu/simd/simd.h"
+ 
+ namespace mlx::core::detail {
+@@ -118,4 +121,78 @@ struct Select {
+   }
+ };
+ 
++// Fused multiply-add rounded ONCE.  float / double: std::fma.  float16 and
++// bfloat16: the product of two such values is exact in double, the sum with
++// c is taken exactly as (s, e) by TwoSum, the exact result is rounded to
++// odd -- first to double, then to float -- and only then rounded to nearest
++// in the 16-bit type.  Round-to-odd at a precision of at least p + 2 bits
++// followed by round-to-nearest at p bits is the correctly rounded result
++// (Boldo and Melquiond, "When double rounding is odd", 2005); a plain
++// float fma narrowed to 16 bits rounds twice.  (__builtin_memcpy: the CPU
++// JIT preamble has no <cstring>.)
++namespace fma_detail {
++
++inline double odd_away(double t, double toward) {
++  uint64_t bits;
++  __builtin_memcpy(&bits, &t, sizeof(bits));
++  return (bits & 1) ? t : std::nextafter(t, toward);
++}
++
++// Round-to-odd (to double) of the exact p + c, given that p is exact.
++inline double sum_to_odd(double p, double c) {
++  double s = p + c;
++  if (!std::isfinite(s)) {
++    return s;
++  }
++  double bp = s - c;
++  double e = (p - bp) + (c - (s - bp));
++  if (e == 0) {
++    return s;
++  }
++  // The exact sum is s + e, strictly between s and its neighbour toward e.
++  double inf = std::copysign(INFINITY, s);
++  double t = ((e > 0) == (s > 0)) ? s : std::nextafter(s, 0.0);
++  return odd_away(t, inf);
++}
++
++// Round-to-odd of a double to float.
++inline float double_to_float_odd(double d) {
++  float f = static_cast<float>(d);
++  if (!std::isfinite(f) || static_cast<double>(f) == d) {
++    return f;
++  }
++  float t = (std::fabs(static_cast<double>(f)) > std::fabs(d))
++      ? std::nextafter(f, 0.0f)
++      : f;
++  uint32_t bits;
++  __builtin_memcpy(&bits, &t, sizeof(bits));
++  return (bits & 1) ? t
++                    : std::nextafter(t, std::copysign(INFINITY, static_cast<float>(d)));
++}
++
++template <typename T>
++inline T fma16(T a, T b, T c) {
++  double p = static_cast<double>(static_cast<float>(a)) *
++      static_cast<double>(static_cast<float>(b));
++  double r = sum_to_odd(p, static_cast<double>(static_cast<float>(c)));
++  return static_cast<T>(double_to_float_odd(r));
++}
++
++} // namespace fma_detail
++
++struct Fma {
++  float operator()(float a, float b, float c) {
++    return std::fma(a, b, c);
++  }
++  double operator()(double a, double b, double c) {
++    return std::fma(a, b, c);
++  }
++  float16_t operator()(float16_t a, float16_t b, float16_t c) {
++    return fma_detail::fma16(a, b, c);
++  }
++  bfloat16_t operator()(bfloat16_t a, bfloat16_t b, bfloat16_t c) {
++    return fma_detail::fma16(a, b, c);
++  }
++};
++
+ } // namespace mlx::core::detail
+diff --git a/mlx/backend/cpu/select.cpp b/mlx/backend/cpu/select.cpp
+index 89164f9d..6a359070 100644
+--- a/mlx/backend/cpu/select.cpp
++++ b/mlx/backend/cpu/select.cpp
+@@ -50,4 +50,45 @@ void Select::eval_cpu(const std::vector<array>& inputs, array& out) {
+   select_op(condition, a, b, out, detail::Select(), stream());
+ }
+ 
++void Fma::eval_cpu(const std::vector<array>& inputs, array& out) {
++  assert(inputs.size() == 3);
++  const auto& a = inputs[0];
++  const auto& b = inputs[1];
++  const auto& c = inputs[2];
++  TernaryOpType topt = get_ternary_op_type(a, b, c);
++  set_ternary_op_output_data(a, b, c, out, topt);
++
++  auto& encoder = cpu::get_command_encoder(stream());
++  encoder.set_input_array(a);
++  encoder.set_input_array(b);
++  encoder.set_input_array(c);
++  encoder.set_output_array(out);
++  encoder.dispatch([a = array::unsafe_weak_copy(a),
++                    b = array::unsafe_weak_copy(b),
++                    c = array::unsafe_weak_copy(c),
++                    out = array::unsafe_weak_copy(out),
++                    topt]() mutable {
++    auto run = [&](auto tag) {
++      using T = decltype(tag);
++      ternary_op<T, T, T, T>(a, b, c, out, detail::Fma(), topt);
++    };
++    switch (out.dtype()) {
++      case float32:
++        run(float{});
++        break;
++      case float64:
++        run(double{});
++        break;
++      case float16:
++        run(float16_t{});
++        break;
++      case bfloat16:
++        run(bfloat16_t{});
++        break;
++      default:
++        throw std::runtime_error("[Fma::eval_cpu] Unsupported dtype.");
++    }
++  });
++}
++
+ } // namespace mlx::core
+diff --git a/mlx/backend/cuda/primitives.cpp b/mlx/backend/cuda/primitives.cpp
+index 4bb216c5..03b666ef 100644
+--- a/mlx/backend/cuda/primitives.cpp
++++ b/mlx/backend/cuda/primitives.cpp
+@@ -34,6 +34,7 @@ bool fast::GatedDeltaUpdateVJP::use_fallback(
+ }
+ 
+ NO_GPU_MULTI(LUF)
++NO_GPU(Fma)
+ NO_GPU_MULTI(QRF)
+ NO_GPU_MULTI(SVD)
+ NO_GPU(Inverse)
+diff --git a/mlx/backend/metal/kernels/ternary.h b/mlx/backend/metal/kernels/ternary.h
+index 705b73e2..98952240 100644
+--- a/mlx/backend/metal/kernels/ternary.h
++++ b/mlx/backend/metal/kernels/ternary.h
+@@ -7,7 +7,7 @@ template <
+     bool CSCALAR,
+     int N = WorkPerThread<T>::n>
+ [[kernel]] void ternary_v(
+-    device const bool* a,
++    device const typename TernaryFirst<Op, T>::type* a,
+     device const T* b,
+     device const T* c,
+     device T* d,
+@@ -36,7 +36,7 @@ template <
+     bool CSCALAR,
+     int N = WorkPerThread<T>::n>
+ [[kernel]] void ternary_v2(
+-    device const bool* a,
++    device const typename TernaryFirst<Op, T>::type* a,
+     device const T* b,
+     device const T* c,
+     device T* d,
+@@ -61,7 +61,7 @@ template <
+ 
+ template <typename T, typename Op, typename IdxT = int64_t>
+ [[kernel]] void ternary_g_nd1(
+-    device const bool* a,
++    device const typename TernaryFirst<Op, T>::type* a,
+     device const T* b,
+     device const T* c,
+     device T* d,
+@@ -77,7 +77,7 @@ template <typename T, typename Op, typename IdxT = int64_t>
+ 
+ template <typename T, typename Op, typename IdxT = int64_t>
+ [[kernel]] void ternary_g_nd2(
+-    device const bool* a,
++    device const typename TernaryFirst<Op, T>::type* a,
+     device const T* b,
+     device const T* c,
+     device T* d,
+@@ -95,7 +95,7 @@ template <typename T, typename Op, typename IdxT = int64_t>
+ 
+ template <typename T, typename Op, typename IdxT = int64_t>
+ [[kernel]] void ternary_g_nd3(
+-    device const bool* a,
++    device const typename TernaryFirst<Op, T>::type* a,
+     device const T* b,
+     device const T* c,
+     device T* d,
+@@ -113,7 +113,7 @@ template <typename T, typename Op, typename IdxT = int64_t>
+ 
+ template <typename T, typename Op, int N = 1, typename IdxT = int64_t>
+ [[kernel]] void ternary_g(
+-    device const bool* a,
++    device const typename TernaryFirst<Op, T>::type* a,
+     device const T* b,
+     device const T* c,
+     device T* d,
+diff --git a/mlx/backend/metal/kernels/ternary.metal b/mlx/backend/metal/kernels/ternary.metal
+index ac1cd416..9476b623 100644
+--- a/mlx/backend/metal/kernels/ternary.metal
++++ b/mlx/backend/metal/kernels/ternary.metal
+@@ -46,3 +46,11 @@
+   instantiate_ternary_base(op, complex64, complex64_t) // clang-format on
+ 
+ instantiate_ternary_types(Select)
++
++// clang-format off
++#define instantiate_ternary_float_types(op)         \
++  instantiate_ternary_all(op, float16, half)        \
++  instantiate_ternary_all(op, float32, float)       \
++  instantiate_ternary_all(op, bfloat16, bfloat16_t) // clang-format on
++
++instantiate_ternary_float_types(Fma)
+diff --git a/mlx/backend/metal/kernels/ternary_ops.h b/mlx/backend/metal/kernels/ternary_ops.h
+index d97e238c..212b0f6b 100644
+--- a/mlx/backend/metal/kernels/ternary_ops.h
++++ b/mlx/backend/metal/kernels/ternary_ops.h
+@@ -8,3 +8,31 @@ struct Select {
+     return condition ? x : y;
+   }
+ };
++
++// Fused multiply-add, rounded once: `metal::fma` in the operand type.  half
++// uses the native half fma (never through float).  bfloat16 has no Metal
++// fma: it is the float fma rounded to bfloat16, i.e. TWO roundings.
++struct Fma {
++  float operator()(float a, float b, float c) thread {
++    return metal::fma(a, b, c);
++  }
++  half operator()(half a, half b, half c) thread {
++    return metal::fma(a, b, c);
++  }
++  bfloat16_t operator()(bfloat16_t a, bfloat16_t b, bfloat16_t c) thread {
++    return static_cast<bfloat16_t>(metal::fma(
++        static_cast<float>(a), static_cast<float>(b), static_cast<float>(c)));
++  }
++};
++
++// The element type of a ternary op's FIRST operand: Select's condition is
++// bool, Fma's multiplicand has the output type.
++template <typename Op, typename T>
++struct TernaryFirst {
++  using type = bool;
++};
++
++template <typename T>
++struct TernaryFirst<Fma, T> {
++  using type = T;
++};
+diff --git a/mlx/backend/metal/ternary.cpp b/mlx/backend/metal/ternary.cpp
+index 9bf07f31..fff9112a 100644
+--- a/mlx/backend/metal/ternary.cpp
++++ b/mlx/backend/metal/ternary.cpp
+@@ -157,4 +157,8 @@ void Select::eval_gpu(const std::vector<array>& inputs, array& out) {
+   ternary_op_gpu(inputs, out, name());
+ }
+ 
++void Fma::eval_gpu(const std::vector<array>& inputs, array& out) {
++  ternary_op_gpu(inputs, out, name());
++}
++
+ } // namespace mlx::core
+diff --git a/mlx/backend/no_cpu/primitives.cpp b/mlx/backend/no_cpu/primitives.cpp
+index 2ad64611..8554fa9a 100644
+--- a/mlx/backend/no_cpu/primitives.cpp
++++ b/mlx/backend/no_cpu/primitives.cpp
+@@ -63,6 +63,7 @@ NO_CPU(ErfInv)
+ NO_CPU(Exp)
+ NO_CPU(ExpandDims)
+ NO_CPU(Expm1)
++NO_CPU(Fma)
+ NO_CPU(FFT)
+ NO_CPU(Flatten)
+ NO_CPU(Floor)
+diff --git a/mlx/backend/no_gpu/primitives.cpp b/mlx/backend/no_gpu/primitives.cpp
+index e8a2704d..02c2a795 100644
+--- a/mlx/backend/no_gpu/primitives.cpp
++++ b/mlx/backend/no_gpu/primitives.cpp
+@@ -117,6 +117,7 @@ NO_GPU(ErfInv)
+ NO_GPU(Exp)
+ NO_GPU(ExpandDims)
+ NO_GPU(Expm1)
++NO_GPU(Fma)
+ NO_GPU(FFT)
+ NO_GPU(Flatten)
+ NO_GPU(Floor)
+diff --git a/mlx/compile.cpp b/mlx/compile.cpp
+index 462a7727..c17c61c5 100644
+--- a/mlx/compile.cpp
++++ b/mlx/compile.cpp
+@@ -10,6 +10,7 @@
+ #include <unordered_set>
+ 
+ #include "mlx/allocator.h"
++#include "mlx/backend/metal/metal.h"
+ #include "mlx/backend/common/compiled.h"
+ #include "mlx/compile.h"
+ #include "mlx/compile_impl.h"
+@@ -60,7 +61,15 @@ bool is_binary(const Primitive& p) {
+ }
+ 
+ bool is_ternary(const Primitive& p) {
+-  return typeid(p) == typeid(Select);
++  if (typeid(p) == typeid(Select)) {
++    return true;
++  }
++  // Fma has a fused-kernel functor on the CPU and Metal backends only; on
++  // another GPU backend it stays a standalone op (whose NO_GPU error is then
++  // the clean failure) instead of reaching that backend's JIT unknown.
++  return typeid(p) == typeid(Fma) &&
++      (const_cast<Primitive&>(p).stream().device == Device::cpu ||
++       metal::is_available());
+ }
+ 
+ bool is_broadcast(const Primitive& p) {
+diff --git a/mlx/export.cpp b/mlx/export.cpp
+index 9c90f708..9b4efab1 100644
+--- a/mlx/export.cpp
++++ b/mlx/export.cpp
+@@ -380,6 +380,7 @@ struct PrimitiveFactory {
+       SERIALIZE_PRIMITIVE(ErfInv),
+       SERIALIZE_PRIMITIVE(Exp),
+       SERIALIZE_PRIMITIVE(Expm1),
++      SERIALIZE_PRIMITIVE(Fma),
+       SERIALIZE_PRIMITIVE(ExpandDims),
+       SERIALIZE_PRIMITIVE(FFT),
+       SERIALIZE_PRIMITIVE(Flatten),
+diff --git a/mlx/ops.cpp b/mlx/ops.cpp
+index e0bc7167..26c1329f 100644
+--- a/mlx/ops.cpp
++++ b/mlx/ops.cpp
+@@ -3444,6 +3444,26 @@ array expm1(const array& a, StreamOrDevice s /* = {} */) {
+       a.shape(), dtype, std::make_shared<Expm1>(to_stream(s)), {input});
+ }
+ 
++array fma(
++    const array& a,
++    const array& b,
++    const array& c,
++    StreamOrDevice s /* = {} */) {
++  auto dtype = at_least_float(
++      promote_types(promote_types(a.dtype(), b.dtype()), c.dtype()));
++  if (issubdtype(dtype, complexfloating)) {
++    throw std::invalid_argument("[fma] Not supported for complex inputs.");
++  }
++  auto inputs = broadcast_arrays(
++      {astype(a, dtype, s), astype(b, dtype, s), astype(c, dtype, s)}, s);
++  auto shape = inputs[0].shape();
++  return array(
++      std::move(shape),
++      dtype,
++      std::make_shared<Fma>(to_stream(s)),
++      std::move(inputs));
++}
++
+ array sin(const array& a, StreamOrDevice s /* = {} */) {
+   auto dtype = at_least_float(a.dtype());
+   auto input = astype(a, dtype, s);
+diff --git a/mlx/ops.h b/mlx/ops.h
+index 46ed1d3e..d29eef35 100644
+--- a/mlx/ops.h
++++ b/mlx/ops.h
+@@ -1141,6 +1141,20 @@ MLX_API array erfinv(const array& a, StreamOrDevice s = {});
+ /** Computes the expm1 function of the elements of an array. */
+ MLX_API array expm1(const array& a, StreamOrDevice s = {});
+ 
++/**
++ * Fused multiply-add: ``a * b + c`` computed as if with unbounded range and
++ * precision and rounded ONCE to the output type, element-wise with
++ * broadcasting.  Floating-point only: integer and boolean inputs are
++ * promoted to float32 (as for the other float-only element-wise ops), and
++ * complex inputs are rejected.  bfloat16 on the GPU is computed as a float32
++ * fma rounded to bfloat16 (two roundings: Metal has no bfloat16 fma).
++ */
++MLX_API array
++fma(const array& a, const array& b, const array& c, StreamOrDevice s = {});
++/** Defined when `fma` above is available, for consumers to test at compile
++ * time. */
++#define MLX_HAS_FMA 1
++
+ /** Stop the flow of gradients. */
+ MLX_API array stop_gradient(const array& a, StreamOrDevice s = {});
+ 
+diff --git a/mlx/primitives.cpp b/mlx/primitives.cpp
+index 3670564d..d97ea8d3 100644
+--- a/mlx/primitives.cpp
++++ b/mlx/primitives.cpp
+@@ -2164,6 +2164,56 @@ std::pair<std::vector<array>, std::vector<int>> Expm1::vmap(
+   return {{expm1(inputs[0], stream())}, axes};
+ }
+ 
++std::vector<array> Fma::vjp(
++    const std::vector<array>& primals,
++    const std::vector<array>& cotangents,
++    const std::vector<int>& argnums,
++    const std::vector<array>&) {
++  assert(primals.size() == 3);
++  assert(cotangents.size() == 1);
++  std::vector<array> vjps;
++  for (auto arg : argnums) {
++    if (arg == 0) {
++      vjps.push_back(multiply(primals[1], cotangents[0], stream()));
++    } else if (arg == 1) {
++      vjps.push_back(multiply(primals[0], cotangents[0], stream()));
++    } else {
++      vjps.push_back(cotangents[0]);
++    }
++  }
++  return vjps;
++}
++
++std::vector<array> Fma::jvp(
++    const std::vector<array>& primals,
++    const std::vector<array>& tangents,
++    const std::vector<int>& argnums) {
++  assert(primals.size() == 3);
++  assert(tangents.size() == argnums.size());
++  auto jvp_fun = [&](int i) {
++    int arg = argnums[i];
++    if (arg == 0) {
++      return multiply(tangents[i], primals[1], stream());
++    } else if (arg == 1) {
++      return multiply(primals[0], tangents[i], stream());
++    } else {
++      return tangents[i];
++    }
++  };
++  array jvp = jvp_fun(0);
++  for (int i = 1; i < argnums.size(); i++) {
++    jvp = add(jvp, jvp_fun(i), stream());
++  }
++  return {jvp};
++}
++
++std::pair<std::vector<array>, std::vector<int>> Fma::vmap(
++    const std::vector<array>& inputs,
++    const std::vector<int>& axes) {
++  auto [a, b, c, to_ax] = vmap_ternary_op(inputs, axes, stream());
++  return {{fma(a, b, c, stream())}, {to_ax}};
++}
++
+ std::vector<array> ExpandDims::vjp(
+     const std::vector<array>&,
+     const std::vector<array>& cotangents,
+diff --git a/mlx/primitives.h b/mlx/primitives.h
+index 908f3325..a55c180e 100644
+--- a/mlx/primitives.h
++++ b/mlx/primitives.h
+@@ -1051,6 +1051,20 @@ class Expm1 : public UnaryPrimitive {
+   DEFINE_INPUT_OUTPUT_SHAPE()
+ };
+ 
++class Fma : public UnaryPrimitive {
++ public:
++  explicit Fma(Stream stream) : UnaryPrimitive(stream) {}
++
++  void eval_cpu(const std::vector<array>& inputs, array& out) override;
++  void eval_gpu(const std::vector<array>& inputs, array& out) override;
++
++  DEFINE_VMAP()
++  DEFINE_GRADS()
++  DEFINE_NAME(Fma)
++  DEFINE_DEFAULT_IS_EQUIVALENT()
++  DEFINE_INPUT_OUTPUT_SHAPE()
++};
++
+ class ExpandDims : public UnaryPrimitive {
+  public:
+   explicit ExpandDims(Stream stream, std::vector<int> axes)
+diff --git a/python/src/ops.cpp b/python/src/ops.cpp
+index 2f9d472b..08ebef0f 100644
+--- a/python/src/ops.cpp
++++ b/python/src/ops.cpp
+@@ -980,6 +980,68 @@ void init_ops(nb::module_& m) {
+         Returns:
+             array: The exponential of ``a``.
+       )pbdoc");
++  m.def(
++      "fma",
++      [](const ScalarOrArray& a_,
++         const ScalarOrArray& b_,
++         const ScalarOrArray& c_,
++         mx::StreamOrDevice s) {
++        // Python scalars are weakly typed: they take the type the array
++        // operands promote to, as in the binary ops.
++        // The binary ops' rule (to_arrays): only MLX arrays (and objects
++        // with __mlx_array__) are strongly typed; Python scalars and NumPy
++        // arrays take the type the MLX operands promote to.  Each operand
++        // is converted once.
++        auto is_mlx = [](const ScalarOrArray& x) {
++          return std::holds_alternative<mx::array>(x) ||
++              (std::holds_alternative<ArrayLike>(x) &&
++               nb::hasattr(std::get<ArrayLike>(x).obj, "__mlx_array__"));
++        };
++        std::optional<mx::array> arr[3];
++        std::optional<mx::Dtype> hint;
++        const ScalarOrArray* ops[3] = {&a_, &b_, &c_};
++        for (int i = 0; i < 3; i++) {
++          if (is_mlx(*ops[i])) {
++            arr[i] = to_array(*ops[i]);
++            hint = hint ? mx::promote_types(*hint, arr[i]->dtype())
++                        : arr[i]->dtype();
++          }
++        }
++        for (int i = 0; i < 3; i++) {
++          if (!arr[i]) {
++            arr[i] = hint ? to_array(*ops[i], *hint) : to_array(*ops[i]);
++          }
++        }
++        return mx::fma(*arr[0], *arr[1], *arr[2], s);
++      },
++      nb::arg(),
++      nb::arg(),
++      nb::arg(),
++      nb::kw_only(),
++      "stream"_a = nb::none(),
++      nb::sig(
++          "def fma(a: scalar | array, b: scalar | array, c: scalar | array, /, *, stream: StreamOrDevice = None) -> array"),
++      R"pbdoc(
++        Element-wise fused multiply-add: ``a * b + c`` rounded once.
++
++        The result is computed as if with unbounded range and precision and
++        rounded a single time to the output type, so it can differ from
++        ``a * b + c`` (two roundings) in the last place.  Inputs broadcast
++        against each other; integer and boolean inputs are promoted to
++        ``float32``, complex inputs are not supported.
++
++        ``bfloat16`` on the GPU is computed as a ``float32`` fma rounded to
++        ``bfloat16`` (Metal has no bfloat16 fma), which rounds twice; the
++        CPU rounds ``float16`` and ``bfloat16`` once.
++
++        Args:
++            a (array): First factor.
++            b (array): Second factor.
++            c (array): Addend.
++
++        Returns:
++            array: ``a * b + c`` rounded once.
++      )pbdoc");
+   m.def(
+       "expm1",
+       [](const ScalarOrArray& a, mx::StreamOrDevice s) {
+diff --git a/python/tests/test_fma.py b/python/tests/test_fma.py
+new file mode 100644
+index 00000000..38a16503
+--- /dev/null
++++ b/python/tests/test_fma.py
+@@ -0,0 +1,401 @@
++# Copyright © 2026 Apple Inc.
++
++"""mx.fma: a * b + c rounded ONCE.
++
++On the GPU (Metal) float32 subnormals are flushed to zero -- operands, and
++results whose exact value is below 2^-126 -- and bfloat16 is the float32
++fma rounded to bfloat16; the oracle models both.  Devices without an Fma
++kernel (a non-Metal GPU) are skipped.
++
++The reference is exact rational arithmetic rounded to nearest-even in the
++target format.  Every "discriminating" triple is checked to separate the
++single-rounded answer from the two-rounding spellings it is meant to catch
++(the test asserts that first), so an implementation that computes
++``a * b + c`` -- or a 16-bit fma computed in float32 and narrowed -- fails.
++"""
++
++import math
++import unittest
++from fractions import Fraction
++from io import StringIO
++
++import mlx.core as mx
++import mlx_tests
++import numpy as np
++
++# (explicit mantissa bits, minimum normal exponent, maximum exponent)
++FORMATS = {
++    mx.float32: (23, -126, 127),
++    mx.float16: (10, -14, 15),
++    mx.bfloat16: (7, -126, 127),
++    mx.float64: (52, -1022, 1023),
++}
++
++
++def round_to(x, dt):
++    """Round an exact Fraction (or a special float) to nearest-even in dt;
++    returns a Python float (every target value is a double)."""
++    if isinstance(x, float):
++        return x
++    mant, emin, emax = FORMATS[dt]
++    if x == 0:
++        return 0.0
++    sign = -1.0 if x < 0 else 1.0
++    x = abs(x)
++    e = x.numerator.bit_length() - x.denominator.bit_length()
++    if Fraction(2) ** e > x:
++        e -= 1
++    e = max(e, emin)
++    ulp = Fraction(2) ** (e - mant)
++    v = round(x / ulp) * ulp  # round() on a Fraction is half-to-even
++    if v >= Fraction(2) ** (emax + 1):
++        return sign * math.inf
++    return sign * float(v)
++
++
++def exact_fma(a, b, c):
++    """a * b + c exactly: a Fraction, or a float for the special cases."""
++    if not (math.isfinite(a) and math.isfinite(b) and math.isfinite(c)):
++        return a * b + c  # IEEE specials (inf * 0, inf - inf -> nan)
++    p = Fraction(a) * Fraction(b)
++    s = p + Fraction(c)
++    if s == 0:
++        pneg = math.copysign(1.0, a) * math.copysign(1.0, b) < 0
++        # an exact zero is -0 only when both addends are -0
++        if p == 0 and c == 0 and pneg and math.copysign(1.0, c) < 0:
++            return -0.0
++        return 0.0
++    return s
++
++
++def ref_fma(a, b, c, dt):
++    return round_to(exact_fma(a, b, c), dt)
++
++
++def two_roundings(a, b, c, dt):
++    """RN(RN(a * b) + c) in dt: what ``a * b + c`` computes."""
++    p = ref_fma(a, b, -0.0, dt)  # RN(a * b), keeping the product's zero sign
++    return ref_fma(p, 1.0, c, dt)
++
++
++def via(a, b, c, dt, wide):
++    """The fma rounded first to the wider format, then to dt."""
++    w = ref_fma(a, b, c, wide)
++    return w if (w == 0 or not math.isfinite(w)) else round_to(Fraction(w), dt)
++
++
++def same(x, y):
++    """Bitwise-meaningful equality of two Python floats (NaN == NaN, and
++    the sign of zero counts)."""
++    if math.isnan(x) or math.isnan(y):
++        return math.isnan(x) and math.isnan(y)
++    return x == y and math.copysign(1.0, x) == math.copysign(1.0, y)
++
++
++def to_floats(arr):
++    return [float(v) for v in np.array(arr.astype(mx.float32)
++                                       if arr.dtype == mx.bfloat16 else arr,
++                                       np.float64).ravel()]
++
++
++# Discriminating triples: (label, a, b, c, the wrong spellings it separates)
++TRIPLES = {
++    mx.float32: [
++        # (1 + 2^-12)^2 = 1 + 2^-11 + 2^-24: its float32 rounding is a tie
++        # (to even, 1 + 2^-11), so the fma keeps 2^-24 and a*b+c gives 0.
++        ("cancel", 1 + 2.0**-12, 1 + 2.0**-12, -(1 + 2.0**-11), ("two",)),
++        # the same exact tie plus a tail far below a double's ulp: rounded
++        # once it goes up; through a double (or a*b+c) it ties to even.
++        ("midpoint+tail", 1 + 2.0**-12, 1 + 2.0**-12, 2.0**-80,
++         ("two", "via_double")),
++        # 2^64 * 2^64 overflows float32, but the exact sum is 2^127.
++        ("overflow cancels", 2.0**64, 2.0**64, -(2.0**127), ("two",)),
++    ],
++    mx.float16: [
++        ("cancel", 1 + 2.0**-6, 1 + 2.0**-6, -(1 + 2.0**-5), ("two",)),
++        # jax's lax_test f16_upcast / f16_midpoint triples, and a midpoint
++        # product plus a subnormal tail: a float32 fma narrowed to half
++        # rounds them wrongly.
++        ("jax f16_upcast", 9 / 8, 1823 / 2048, 2.0**-14 - 2.0**-24,
++         ("via_float",)),
++        ("jax f16_midpoint", 1.5, 1 + 2.0**-10, -(2.0**-24),
++         ("two", "via_float")),
++        ("midpoint + subnormal", 1.5, 683 / 1024, 2.0**-24,
++         ("two", "via_float")),
++        ("overflow cancels", 256.0, 256.0, -32768.0, ("two",)),
++    ],
++    mx.bfloat16: [
++        ("cancel", 1 + 2.0**-4, 1 + 2.0**-4, -1.125, ("two",)),
++        # (1 + 2^-4)^2 = 1.125 + 2^-8, a bfloat16 tie, plus a tail below a
++        # float32 ulp: once -> up; through float32 -> ties to even.
++        ("midpoint+tail", 1 + 2.0**-4, 1 + 2.0**-4, 2.0**-40,
++         ("two", "via_float")),
++        ("overflow cancels", 2.0**64, 2.0**64, -(2.0**127), ("two",)),
++    ],
++}
++
++SPECIALS = [
++    # signed zeros
++    (0.0, -0.0, -0.0),
++    (-0.0, -0.0, 0.0),
++    (-0.0, 1.0, -0.0),
++    (0.0, 1.0, -0.0),
++    # inf - inf, inf * 0, NaN in every slot
++    (math.inf, 1.0, -math.inf),
++    (math.inf, 0.0, 1.0),
++    (math.nan, 1.0, 1.0),
++    (1.0, math.nan, 1.0),
++    (1.0, 1.0, math.nan),
++    (math.inf, 2.0, 1.0),
++]
++
++
++def subnormal_triples(dt):
++    mant, emin, _ = FORMATS[dt]
++    tiny = 2.0 ** (emin - mant)  # the smallest subnormal
++    h = 2.0 ** ((emin - mant) // 2)  # h * h lands on the subnormal grid
++    # NORMAL operands whose product is mid-subnormal: 5 * 2^(e - 1) with
++    # e the subnormal spacing exponent is an exact half-ulp tie (2.5 ulps,
++    # to even: 2 ulps); a small tail on one factor breaks it upward.
++    q = (emin - mant) // 2
++    r = emin - mant - 1 - q
++    return [
++        (5 * 2.0**q, 2.0**r, 0.0),  # exact tie in the subnormal range
++        (5 * 2.0**q, 2.0**r * (1 + 2.0 ** -(mant // 2 + 1)), 0.0),  # + tail
++        (-5 * 2.0**q, 2.0**r, 0.0),
++        (3 * h, 1.5 * h, tiny),  # normal * normal + subnormal
++        (h, -1.25 * h, tiny),
++        (tiny, 0.5, 0.0),  # half the smallest subnormal: ties to 0
++        (tiny, 0.75, -0.0),  # rounds up to the smallest subnormal
++    ]
++
++
++def ftz32(v):
++    if v != 0 and math.isfinite(v) and abs(v) < 2.0**-126:
++        return math.copysign(0.0, v)
++    return v
++
++
++def gpu_fma32(a, b, c):
++    """The Metal float32 fma: flush subnormal inputs; a result whose exact
++    value is nonzero and below 2^-126 is a signed zero; else round once."""
++    a, b, c = (ftz32(v) for v in (a, b, c))
++    e = exact_fma(a, b, c)
++    if isinstance(e, Fraction) and 0 < abs(e) < Fraction(2) ** -126:
++        return math.copysign(0.0, e)
++    return round_to(e, mx.float32)
++
++
++def devices():
++    # The GPU only where it has an Fma kernel (Metal); elsewhere the CPU.
++    devs = [mx.cpu]
++    if mx.metal.is_available():
++        devs.append(mx.gpu)
++    return devs
++
++
++def run_device():
++    return mx.gpu if mx.metal.is_available() else mx.cpu
++
++
++def run(fn, cols, dt, device):
++    a, b, c = (mx.array(v, dtype=dt) for v in cols)
++    with mx.stream(device):
++        out = fn(a, b, c)
++        mx.eval(out)
++    return to_floats(out)
++
++
++def chained(a, b, c):
++    # exact around the fma: the compiled graph fuses all three
++    return mx.negative(mx.negative(mx.fma(a, b, c)))
++
++
++class TestFma(mlx_tests.MLXTestCase):
++    def check(self, triples, dt, want_fn, what):
++        cols = list(zip(*[t[:3] for t in triples]))
++        for device in devices():
++            if dt == mx.float64 and device == mx.gpu:
++                continue
++            for name, fn in (("op", mx.fma), ("compiled", mx.compile(chained))):
++                got = run(fn, cols, dt, device)
++                for t, g in zip(triples, got):
++                    w = want_fn(*t[:3], device)
++                    self.assertTrue(
++                        same(g, w),
++                        f"{what} {dt} {device} {name}: fma{t[:3]} = {g!r}, want {w!r}",
++                    )
++
++    def want(self, dt):
++        def f(a, b, c, device):
++            if dt in (mx.float32, mx.bfloat16) and device == mx.gpu:
++                # The GPU flushes float32 subnormals: operands, and a result
++                # whose EXACT value is below 2^-126 (before rounding).
++                # bfloat16 is the float32 fma (so flushed the same way)
++                # rounded to bfloat16 -- two roundings, documented.
++                w = gpu_fma32(a, b, c)
++                if dt == mx.float32 or w == 0 or not math.isfinite(w):
++                    return w
++                return round_to(Fraction(w), dt)
++            return ref_fma(a, b, c, dt)
++
++        return f
++
++    def test_discriminating_triples(self):
++        for dt, triples in TRIPLES.items():
++            # every triple really separates the single rounding from the
++            # spellings named for it
++            for label, a, b, c, wrong in triples:
++                r = ref_fma(a, b, c, dt)
++                models = {
++                    "two": two_roundings(a, b, c, dt),
++                    "via_float": via(a, b, c, dt, mx.float32),
++                    "via_double": via(a, b, c, dt, mx.float64),
++                }
++                for m in wrong:
++                    self.assertFalse(
++                        same(models[m], r),
++                        f"{dt} {label}: {m} gives the fma's own answer {r!r}",
++                    )
++            self.check([t[1:4] for t in triples], dt, self.want(dt), "triple")
++
++    def test_specials_and_subnormals(self):
++        for dt in (mx.float32, mx.float16, mx.bfloat16, mx.float64):
++            self.check(SPECIALS + subnormal_triples(dt), dt, self.want(dt), "special")
++
++    def test_random_against_exact(self):
++        rng = np.random.default_rng(7)
++        n = 600
++        for dt in (mx.float32, mx.float16, mx.bfloat16, mx.float64):
++            a = rng.standard_normal(n)
++            b = rng.standard_normal(n)
++            c = -(a * b) * (1 + rng.uniform(-1e-3, 1e-3, n))
++            # values as the dtype holds them
++            cols = [to_floats(mx.array(v, dtype=dt)) for v in (a, b, c)]
++            triples = list(zip(*cols))
++            self.check(triples, dt, self.want(dt), "random")
++
++    def test_fused_chain_is_one_kernel(self):
++        def poly(x, a, b):
++            y = mx.fma(x, a, b)
++            y = mx.fma(y, x, b) + 0.5
++            y = mx.fma(y, x, a) * x
++            y = mx.fma(y, x, b)
++            return mx.maximum(y, -10.0)
++
++        x = mx.random.normal((64, 33))
++        a = mx.random.normal((33,))
++        b = mx.array(0.25)
++        for device in devices():
++            mx.eval(x, a, b)
++            with mx.stream(device):
++                want = poly(x, a, b)
++                cpoly = mx.compile(poly)
++                got = cpoly(x, a, b)
++                s = StringIO()
++                mx.export_to_dot(s, out=got)  # the graph, before it runs
++                mx.eval(want, got)
++            self.assertTrue(mx.array_equal(got, want), f"{device}")
++            dot = s.getvalue()
++            self.assertEqual(dot.count("Compiled"), 1, dot)
++            self.assertIn("Fma", dot)
++            # no standalone Fma node: every fma is inside the fused kernel
++            nodes = [l for l in dot.splitlines() if "label" in l]
++            self.assertTrue(
++                all("Compiled" in l for l in nodes if "Fma" in l), nodes
++            )
++
++    def test_broadcast_and_scalars(self):
++        with mx.stream(run_device()):
++            self.broadcast_and_scalars()
++
++    def broadcast_and_scalars(self):
++        a = mx.array([[1.0], [2.0], [3.0]])
++        b = mx.array([[1.0, 2.0, 3.0, 4.0]])
++        c = mx.array([0.5, -0.5, 1.5, -1.5])
++        want = np.array(a) * np.array(b) + np.array(c)
++        self.assertTrue(np.array_equal(np.array(mx.fma(a, b, c)), want))
++        self.assertEqual(mx.fma(a, b, c).shape, (3, 4))
++        # Python scalars are weakly typed
++        h = mx.array([1.0, 2.0], mx.float16)
++        out = mx.fma(h, 2.0, 1)
++        self.assertEqual(out.dtype, mx.float16)
++        self.assertEqual(out.tolist(), [3.0, 5.0])
++        self.assertEqual(mx.fma(2.0, 3.0, h).dtype, mx.float16)
++        self.assertEqual(mx.fma(mx.array(2.0), 3.0, 4.0).item(), 10.0)
++        # integers promote to float32, complex is refused
++        i = mx.array([1, 2, 3])
++        self.assertEqual(mx.fma(i, i, i).dtype, mx.float32)
++        self.assertEqual(mx.fma(i, i, i).tolist(), [2.0, 6.0, 12.0])
++        with self.assertRaises(ValueError):
++            mx.fma(mx.array([1 + 1j]), 1.0, 1.0)
++        # NumPy arrays are weakly typed, as in the binary ops
++        n = np.array([1.0, 2.0])
++        self.assertEqual(mx.fma(n, h, 0.0).dtype, mx.multiply(n, h).dtype)
++        self.assertEqual(mx.fma(n, h, 0.0).dtype, mx.float16)
++        self.assertEqual(mx.fma(h, n, n).dtype, mx.float16)
++        self.assertEqual(mx.fma(n, n, n).dtype, mx.float32)
++
++    def test_one_scalar_operand_values(self):
++        # The standalone kernels with one scalar operand in each position
++        # (the GPU's sv / vs / general-with-scalar variants), at a length
++        # past the work-per-thread threshold (1 << 16) plus a ragged tail.
++        n = (1 << 16) + 37
++        rng = np.random.default_rng(3)
++        idx = sorted(set(range(64)) | set(range(n - 64, n)) |
++                     set(rng.integers(0, n, 256).tolist()))
++        for dt in (mx.float32, mx.float16, mx.bfloat16):
++            want = self.want(dt)
++            vec = [mx.array(rng.standard_normal(n), dtype=dt) for _ in range(3)]
++            s = mx.array(1.3125, dtype=dt)
++            for pos in range(3):
++                ops = list(vec)
++                ops[pos] = s
++                vals = [to_floats(o) for o in ops]
++                for device in devices():
++                    with mx.stream(device):
++                        out = mx.fma(*ops)
++                        mx.eval(out)
++                    got = to_floats(out)
++                    for i in idx:
++                        a, b, c = (v[0] if len(v) == 1 else v[i] for v in vals)
++                        w = want(a, b, c, device)
++                        self.assertTrue(
++                            same(got[i], w),
++                            f"{dt} {device} scalar at {pos}, [{i}]: {got[i]!r} want {w!r}",
++                        )
++
++    def test_grad_and_vmap(self):
++        with mx.stream(run_device()):
++            self.grad_and_vmap()
++
++    def grad_and_vmap(self):
++        a = mx.array([1.0, 2.0, 3.0])
++        b = mx.array([4.0, 5.0, 6.0])
++        c = mx.array([7.0, 8.0, 9.0])
++        f = lambda a, b, c: mx.fma(a, b, c).sum()
++        ga, gb, gc = mx.grad(f, argnums=(0, 1, 2))(a, b, c)
++        self.assertTrue(mx.array_equal(ga, b))
++        self.assertTrue(mx.array_equal(gb, a))
++        self.assertTrue(mx.array_equal(gc, mx.ones_like(c)))
++        # jvp
++        _, (t,) = mx.jvp(
++            lambda a, b, c: mx.fma(a, b, c),
++            (a, b, c),
++            (mx.ones_like(a), mx.zeros_like(b), 2 * mx.ones_like(c)),
++        )
++        self.assertTrue(mx.array_equal(t, b + 2))
++        # broadcast operands reduce their gradients
++        gs = mx.grad(lambda s: mx.fma(a, s, c).sum())(mx.array(2.0))
++        self.assertEqual(gs.item(), 6.0)
++        # vmap over different axes
++        A = mx.random.normal((3, 5))
++        B = mx.random.normal((5,))
++        C = mx.random.normal((5, 3))
++        out = mx.vmap(mx.fma, in_axes=(0, None, 1))(A, B, C)
++        want = mx.stack([mx.fma(A[i], B, C[:, i]) for i in range(3)])
++        self.assertTrue(mx.array_equal(out, want))
++
++
++if __name__ == "__main__":
++    mlx_tests.MLXTestRunner()

@@ -10,6 +10,7 @@ Licensed under the Apache License, Version 2.0.
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cmath>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -2968,10 +2969,57 @@ std::string OpcodeName(int code) {
 // The comparison is the Python's, in DOUBLE: a decimal that parses back to a
 // different double but rounds to the same float would in fact survive the
 // Metal compiler's own parse, so this errs towards the buffer.
+//
+// Status on the vendored MLX: the 7-digit premise was fixed upstream by
+// #4511 (v0.32.3: real constants print with max_digits10), so since 0.12.0
+// this guard is conservative for floats, not needed.  Whether to retire it
+// is an open follow-up: baking more constants makes kernel sources
+// value-dependent (more distinct libraries).
+//
+// A NEGATIVE ZERO is refused, at every width (`LiteralSafe`).  History: MLX
+// printed a baked -0.0 as the integer literal `-0`, i.e. +0.0 -- fixed in the
+// fork, branch compiled-negative-zero-constant.  Why the refusal stays on a
+// fixed MLX: given a true -0.0 literal, the Metal compiler folds x + (-0.0)
+// to x, which skips the add -- and the computed add is what flushes a
+// denormal x to zero, as the GPU's f32 arithmetic does everywhere else, and
+// what the unit-add-window rows of tests/test_reduction.py pin (a zero init
+// other than +0 is COMPUTED as x + init, 0.11.9's answer).  As a one-element
+// buffer the add is executed and only the sign of zero changes.
+// tests/test_negative_zero_constant.py pins the sign end to end.
 bool RoundTripsAsLiteral(float v) {
+  if (v == 0.0f && std::signbit(v)) return false;
   char text[64];
   std::snprintf(text, sizeof(text), "%.7g", static_cast<double>(v));
   return std::strtod(text, nullptr) == static_cast<double>(v);
+}
+
+// The literal rule for ONE element of a float of any width, read from its
+// storage bytes: f32 by `RoundTripsAsLiteral`, complex64 by it on each part
+// (MLX bakes a rank-0 complex too; a -0.0 part is what matters, the unit-add-
+// window rows' complex inits); f16 and bf16 bake every value exactly (7
+// digits round-trip 11 and 8 mantissa bits) except a negative zero, refused
+// for the reason above.  Other dtypes are always safe.
+bool LiteralSafe(const char* raw, mx::Dtype dt) {
+  if (dt == mx::float32 || dt == mx::complex64) {
+    const int parts = dt == mx::complex64 ? 2 : 1;
+    for (int p = 0; p < parts; p++) {
+      float v;
+      std::memcpy(&v, raw + p * sizeof(float), sizeof(v));
+      if (!RoundTripsAsLiteral(v)) return false;
+    }
+    return true;
+  }
+  if (dt == mx::float16 || dt == mx::bfloat16) {
+    uint16_t b;
+    std::memcpy(&b, raw, sizeof(b));
+    return b != 0x8000u;  // -0.0 in both layouts
+  }
+  return true;
+}
+
+// ...for an evaluated one-element array.
+bool LiteralSafe(const mx::array& v) {
+  return LiteralSafe(v.data<char>(), v.dtype());
 }
 
 // An mx::array owning a fresh copy of `bytes` host bytes.  MLX frees it.
@@ -8356,6 +8404,10 @@ absl::Status Lowering::LowerConstant(mlir::Operation* op) {
       value = mx::broadcast_to(
           mx::reshape(OwnedArray(bytes.data(), item, mx::Shape{1}, dt), unit),
           shape);
+    } else if (shape.empty() && !LiteralSafe(bytes.data(), dt)) {
+      // The rank-0 literal rule below (an emulated -0.0 is stored as one).
+      value = OwnedArray(bytes.data(), bytes.size(), mx::Shape{1}, dt);
+      rank0_buffer = 1;
     } else {
       value = OwnedArray(bytes.data(), bytes.size(), shape, dt);
     }
@@ -8406,19 +8458,14 @@ absl::Status Lowering::LowerConstant(mlir::Operation* op) {
           "elements of %d)",
           raw.size(), numel, item));
     value = OwnedArray(raw.data(), raw.size(), shape, dt);
-    if (shape.empty() && dt == mx::float32) {
-      // The rank-0 literal rule (`RoundTripsAsLiteral`): only rank-0
-      // constants are inlined, and only f32 loses anything -- 7 significant
-      // digits round-trip every f16 and bf16 value there is (11 and 8
-      // mantissa bits), which is also why the Python handler's `kind == "f"`
-      // test can leave bf16 out and stay correct.  What does not round-trip
-      // rides in a ONE-ELEMENT buffer, reshaped to rank 0 by the entry.
-      float v;
-      std::memcpy(&v, raw.data(), sizeof(v));
-      if (!RoundTripsAsLiteral(v)) {
-        value = OwnedArray(raw.data(), raw.size(), mx::Shape{1}, dt);
-        rank0_buffer = 1;
-      }
+    if (shape.empty() && !LiteralSafe(raw.data(), dt)) {
+      // The rank-0 literal rule (`LiteralSafe`): only rank-0 constants are
+      // inlined; an f32 (or complex64 part) that 7 digits do not round-trip,
+      // and a negative zero of any float width or complex part (f16 / bf16
+      // lose nothing else), ride in a
+      // ONE-ELEMENT buffer, reshaped to rank 0 by the entry.
+      value = OwnedArray(raw.data(), raw.size(), mx::Shape{1}, dt);
+      rank0_buffer = 1;
     }
   }
 
@@ -11387,9 +11434,9 @@ absl::Status Lowering::LowerOpImpl(mlir::Operation* op) {
 }
 
 int Lowering::F32Constant(float v) {
-  // `LowerConstant`'s rank-0 rule: a value that `%.7g` does not round-trip
-  // rides in a one-element buffer the entry reshapes to rank 0 (2^127 is
-  // one: it prints as 1.701412e+38).
+  // `LowerConstant`'s rank-0 rule: a value that `%.7g` does not round-trip,
+  // or a -0.0, rides in a one-element buffer the entry reshapes to rank 0
+  // (2^127 is one: it prints as 1.701412e+38).
   const bool literal = RoundTripsAsLiteral(v);
   mx::array value =
       OwnedArray(reinterpret_cast<const char*>(&v), sizeof(v),
@@ -12571,9 +12618,13 @@ absl::Status Lowering::LowerStackedDot(mlir::Operation* op,
 //
 // The pack IS the members' own [L, K, N] layout concatenated on the free
 // axis, so the packed dot is the same `gemv_t_gather` over the same values
-// with a larger N; below K = 8192 that kernel's per-output K order does not
-// depend on N (metal_proj.cc's `TileOf` note), so this is bit-identical to
-// the member dots.
+// with a larger N; that kernel's per-output K order is (BM, SM, TM), and
+// under its own tile rule (matmul.cpp `gather_mv`, byte-identical in
+// v0.32.4 and v0.32.5: sm 8 / sn 4, sm 4 / sn 8 at K >= 8192 and
+// N >= 2048, bn 16 / 4 / 2, bm 1; no #4850 retiling, no fork-02 floor)
+// it does not depend on N below K = 8192, so this is bit-identical to the
+// member dots there.  (metal_proj.cc's plain-gemv_t note does NOT apply:
+// gather_mv has no #4850 retiling.)
 //
 // The emit never Declines on a matched group: a pack that is not in scope --
 // which the analysis and `UsesPacks` rule out -- lowers the members as the
@@ -13546,8 +13597,8 @@ bool Lowering::FoldConstantsPass(std::vector<int>& outputs, bool leaves) {
         if (reach[i]) order.push_back(i);
       // The cone probe: the interior's single-result entries of at most 8
       // bytes (a [1] complex64 is 8) are returned too, so that a demotion
-      // below knows which of an offender's inputs are size-1 f32 / complex64
-      // values -- the tape holds no dtype.  Never released, a few bytes each.
+      // below knows which of an offender's inputs are size-1 float /
+      // complex64 values -- the tape holds no dtype.  Never released, a few bytes each.
       if (kFoldHoisted) {
         absl::flat_hash_set<int> rootset(proots.begin(), proots.end());
         for (size_t i : order) {
@@ -13674,8 +13725,10 @@ bool Lowering::FoldConstantsPass(std::vector<int>& outputs, bool leaves) {
     }
     // The scalar-inlining guard: mx::compile inlines a size-1 leaf into
     // fused kernel source as a %.7g literal, which loses a ULP of any f32
-    // that does not round-trip through 7 digits.  Rank-0 f32 takes
-    // LowerConstant's one-element-buffer form below; a size-1 payload of
+    // that does not round-trip through 7 digits, and must not bake a -0.0
+    // of any float width (`RoundTripsAsLiteral` says why; `LiteralSafe`
+    // reads any width).  Rank-0 takes LowerConstant's one-element-buffer
+    // form below; a size-1 payload of
     // HIGHER rank has no such form (MLX inlines any size-1 primitive-less
     // input, whatever its rank, and a reshape to its own shape is a no-op).
     // Complex is skipped on the same caution.  At METALJAX_FOLD_HOISTED=0
@@ -13688,16 +13741,14 @@ bool Lowering::FoldConstantsPass(std::vector<int>& outputs, bool leaves) {
       const mx::array& v = vals[i];
       if (v.size() != 1) continue;
       const bool cplx = v.dtype() == mx::complex64;
-      if (!cplx && !(v.ndim() >= 1 && v.dtype() == mx::float32 &&
-                     !RoundTripsAsLiteral(mx::array(v).item<float>())))
-        continue;
+      if (!cplx && !(v.ndim() >= 1 && !LiteralSafe(v))) continue;
       if (!kFoldHoisted) {
         if (kDebug)
           std::fprintf(stderr,
                        cplx ? "[metaljax-native] fold: size-1 complex "
                               "payload; keeping the literal tape\n"
-                            : "[metaljax-native] fold: a size-1 f32 payload "
-                              "does not round-trip; keeping the literal "
+                            : "[metaljax-native] fold: a size-1 payload is "
+                              "not literal-safe; keeping the literal "
                               "tape\n");
         return !leaf_reads.empty();
       }
@@ -13805,7 +13856,8 @@ bool Lowering::FoldConstantsPass(std::vector<int>& outputs, bool leaves) {
     }
     // Demote each offender with its whole backward size-1 CONE: walking
     // back through its inputs, every fold entry whose single result is a
-    // size-1 f32 of rank >= 1 or a size-1 complex64 (read off the round's
+    // size-1 float (f32 / f16 / bf16) of rank >= 1 or a size-1 complex64
+    // (the widths `LiteralSafe` can refuse; read off the round's
     // evaluated values: the roots and the cone probe) is kept on the tape
     // too; the walk stops at anything else, which is `consider()`ed -- the
     // cone's other const inputs are the new boundary.  Keeping a size-1
@@ -13823,7 +13875,9 @@ bool Lowering::FoldConstantsPass(std::vector<int>& outputs, bool leaves) {
       const mx::array& v = *it->second;
       return v.size() == 1 &&
              (v.dtype() == mx::complex64 ||
-              (v.dtype() == mx::float32 && v.ndim() >= 1));
+              ((v.dtype() == mx::float32 || v.dtype() == mx::float16 ||
+                v.dtype() == mx::bfloat16) &&
+               v.ndim() >= 1));
     };
     int64_t demoted = 0;
     std::vector<int> cone;
@@ -13946,8 +14000,7 @@ bool Lowering::FoldConstantsPass(std::vector<int>& outputs, bool leaves) {
           }
         }
       }
-      if (v.ndim() == 0 && v.dtype() == mx::float32 &&
-          !RoundTripsAsLiteral(v.item<float>())) {
+      if (v.ndim() == 0 && !LiteralSafe(v)) {
         // The rank-0 literal rule, exactly as LowerConstant applies it.
         // Settled immediately: the reshape node would otherwise carry this
         // thread's stream onto the tape.

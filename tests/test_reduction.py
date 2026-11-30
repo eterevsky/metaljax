@@ -976,17 +976,13 @@ def test_unit_add_window_zero_init(init, form, x):
     (lambda u: jnp.sum(u[:, None], axis=1, where=u[:, None] == u[:, None]),
      (_NZ3,)),
     (lambda s: (_rw0(F(0), lax.add)(s * 2), s), (F(-0.),)),
-    # round 5c: a sum window with a -0 init -- (-0, -0) on a complex64 --
-    # over the argument, in a shape where CPU's codegen does fold x + -0 to
-    # x (test_unit_add_window_zero_init has the one where it does not)
-    (_zwin("(-0,-0)", "col"),
-     (np.array([complex(1., -0.), complex(-0., -0.)], np.complex64),)),
+    # round 5c: a sum window with a -0 init over the argument, in a shape
+    # where CPU's codegen does fold x + -0 to x (test_unit_add_window_zero_init
+    # has the one where it does not): the computed add flushes the denormal.
+    # (The complex64 and f16 rows of this shape, xfails through 0.12.0 only
+    # because the baked -0 init lost its sign, pass since the -0 init rides
+    # in a buffer: test_unit_add_window_neg0_init_col.)
     (_zwin("-0", "col"), (np.array([-0., _D40], F),)),
-    # ... and the f16 one, where CPU's x + -0 is x in every shape (an f16
-    # denormal is an f32 normal): the rule's uniformity cost, 43 measured
-    # rows (~/.cache/metaljax-bench/logs/jax0120/int1-review5c-regression/
-    # f16-cost-rows.log), for no measured benefit
-    (_zwin("-0", "col"), (np.array([-0., 6e-8], np.float16),)),
 ], ids=["expanding-bcast", "argument-times-runtime-scalar",
         "argument-plus-bcast", "bcast-into-cond-branch", "clip-bcast-f32",
         "clip-bcast-f16", "argument-times-2", "argument-where",
@@ -994,10 +990,26 @@ def test_unit_add_window_zero_init(init, form, x):
         "sum-unit-dim-of-bcast", "reduce-max-init5-in-while-body",
         "full-const", "folded-const", "dense-const", "sum-unit-dim-dense-const",
         "f16-sum-unit-dim-argument-upcast", "sum-unit-dim-where-mask",
-        "rank0-window-argument-times-2", "c64-neg0-init-window-argument",
-        "f32-neg0-init-window-argument", "f16-neg0-init-window-argument"])
+        "rank0-window-argument-times-2", "f32-neg0-init-window-argument"])
 def test_unit_add_window_decline_cost(fn, args):
     _check_bits(fn, *args)
+
+
+# The fold declines a -0 init and computes x + init; where no element is a
+# denormal the GPU's add then matches CPU's fold to x bit for bit, signed
+# zeros included -- the -0 init is never baked into kernel source
+# (metal_lowering.cc `RoundTripsAsLiteral`: a -0.0 literal let the Metal
+# compiler drop the add, and the MLX of 0.12.0 baked it as +0).  An f16
+# denormal is an f32 normal, so the f16 row's 6e-8 survives the add.  (The
+# f16 row was 0.12.0's measured uniformity cost, 43 rows in
+# ~/.cache/metaljax-bench/logs/jax0120/int1-review5c-regression/
+# f16-cost-rows.log; those rows have not been re-measured here.)
+@pytest.mark.parametrize("init,x", [
+    ("(-0,-0)", np.array([complex(1., -0.), complex(-0., -0.)], np.complex64)),
+    ("-0", np.array([-0., 6e-8], np.float16)),
+], ids=["c64-neg0-init-window-argument", "f16-neg0-init-window-argument"])
+def test_unit_add_window_neg0_init_col(init, x):
+    _check_bits(_zwin(init, "col"), x)
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError,

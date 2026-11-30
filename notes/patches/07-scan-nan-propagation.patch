@@ -1,26 +1,24 @@
-From 1a30670381d85588a6ffba7ae08e4a79dd10f00e Mon Sep 17 00:00:00 2001
+From 12ff8ad0d988d8ad1dd28749191c609d2ce65a4d Mon Sep 17 00:00:00 2001
 From: Oleg Eterevsky <oleg@eterevsky.com>
 Date: Wed, 4 Nov 2026 04:12:04 +0100
 Subject: [PATCH] Propagate the first NaN through the max/min scans, on every
  dtype
 
 #4047 made cummax / cummin propagate NaN by returning
-`numeric_limits<U>::quiet_NaN()` from every combine that sees one.  Three
-cases are still wrong on v0.32.4:
+`numeric_limits<U>::quiet_NaN()` from every combine that sees one, and
+#4912 fixed the CPU float16 / bfloat16 case, where that NaN was a
+value-initialized 0 (`std::numeric_limits` is not specialized for those
+types), by returning a float quiet NaN cast to U.  Two cases are still
+wrong on v0.32.5:
 
-* CPU, float16 and bfloat16: `std::numeric_limits` is not specialized for
-  `__fp16` / the bf16 type, so `quiet_NaN()` is a value-initialized 0.
-  mx.cummax([1, nan, 2, 0.5]) on the CPU stream gives [1, 0, 2, 2] in
-  float16 and bfloat16 (cummin gives [1, 0, 0, 0]): a NaN turns into a
-  zero and the scan goes on from it.
 * complex64 on both backends: `is_floating_point_v<complex64_t>` is false,
   so a NaN in either part is dropped as before (cummax([1+1j, nan+1j,
   3+0j]) = [1+1j, nan+1j, 3+0j]).
 * Which NaN comes out: a canonical +NaN replaces the input's, so the sign
-  and payload of the first NaN are lost; and on Metal which signed zero a
-  +-0 tie returns depends on where the zeros fall in the block (a
-  simdgroup total was op(prev_thread, own); the output fold applied the
-  block prefix first).
+  and payload of the first NaN are lost (on the CPU too, #4912
+  included); and on Metal which signed zero a +-0 tie returns depends on
+  where the zeros fall in the block (a simdgroup total was
+  op(prev_thread, own); the output fold applied the block prefix first).
 
 This replaces the quiet_NaN() combine with one that keeps the EARLIER
 operand's NaN: every output from the first NaN on (in scan order) is that
@@ -36,9 +34,15 @@ backend keeps its tie rule: later for max, earlier for min.)
 
 test_scans_nan pins NaN positions and which NaN propagates: all float
 dtypes, distinct payloads across threads, simdgroups and 4096-element
-blocks, and in the strided kernel, plus complex NaN.  On v0.32.4 it fails
-on the GPU (the payload) and on the CPU (float16 NaN read back as 0);
-upstream's test_cummax_cummin_nan still passes.
+blocks, and in the strided kernel, plus complex NaN.  On v0.32.4 it failed
+on the GPU (the payload) and on the CPU (float16 NaN read back as 0); on
+v0.32.5 it is expected to fail on both for the payload and complex NaN
+(to be re-run).  Upstream's test_cummax_cummin_nan, with #4912's float16
+and bfloat16 cases, still passes.
+
+Rebased onto v0.32.5: the CPU Min/Max lambdas are this patch's (they
+subsume #4912's cast, which they replace); the Metal half and the test
+apply unchanged.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
@@ -48,7 +52,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  3 files changed, 217 insertions(+), 31 deletions(-)
 
 diff --git a/mlx/backend/cpu/scan.cpp b/mlx/backend/cpu/scan.cpp
-index 6632e44e7..a7b1bb365 100644
+index c896f837..a7b1bb36 100644
 --- a/mlx/backend/cpu/scan.cpp
 +++ b/mlx/backend/cpu/scan.cpp
 @@ -204,6 +204,19 @@ U scan_init(const Dtype& dtype, bool maximum) {
@@ -82,7 +86,7 @@ index 6632e44e7..a7b1bb365 100644
 -      auto op = [](U y, T x) {
 -        if constexpr (is_floating_point_v<U>) {
 -          if (std::isnan(y) || std::isnan(static_cast<U>(x))) {
--            return std::numeric_limits<U>::quiet_NaN();
+-            return static_cast<U>(std::numeric_limits<float>::quiet_NaN());
 -          }
 -        }
 -        return x < y ? x : y;
@@ -97,7 +101,7 @@ index 6632e44e7..a7b1bb365 100644
 -      auto op = [](U y, T x) {
 -        if constexpr (is_floating_point_v<U>) {
 -          if (std::isnan(y) || std::isnan(static_cast<U>(x))) {
--            return std::numeric_limits<U>::quiet_NaN();
+-            return static_cast<U>(std::numeric_limits<float>::quiet_NaN());
 -          }
 -        }
 -        return x < y ? y : x;
@@ -107,7 +111,7 @@ index 6632e44e7..a7b1bb365 100644
        auto init = scan_init<U>(in.dtype(), /* maximum = */ false);
        scan_op<T, U>(in, out, axis, reverse, inclusive, op, init);
 diff --git a/mlx/backend/metal/kernels/scan.h b/mlx/backend/metal/kernels/scan.h
-index 2e5493961..b85e23a88 100644
+index 6607872d..3e690b6b 100644
 --- a/mlx/backend/metal/kernels/scan.h
 +++ b/mlx/backend/metal/kernels/scan.h
 @@ -95,17 +95,57 @@ struct CumProd<bool> {
@@ -255,12 +259,12 @@ index 2e5493961..b85e23a88 100644
  
      // Write the values
 diff --git a/python/tests/test_ops.py b/python/tests/test_ops.py
-index 1d6542955..e0bcb07aa 100644
+index 447c9dab..0794da59 100644
 --- a/python/tests/test_ops.py
 +++ b/python/tests/test_ops.py
-@@ -2889,6 +2889,117 @@ class TestOps(mlx_tests.MLXTestCase):
-                         f"arr={arr}\ngot={got}\nexp={expected}",
-                     )
+@@ -3004,6 +3004,117 @@ class TestOps(mlx_tests.MLXTestCase):
+                             f"inclusive={inclusive} arr={arr}",
+                         )
  
 +    def test_scans_nan(self):
 +        # cummax / cummin propagate NaN like maximum / minimum and the max /

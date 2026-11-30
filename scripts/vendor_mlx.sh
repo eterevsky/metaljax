@@ -74,11 +74,11 @@ if [ "$DIRTY" != "0" ]; then
   exit 2
 fi
 # The MLX release the fork is cut from: a vendor/<tag> branch names it
-# (vendor/0.32.4 since the 0.12.0 rebase).  MLX_WANT_VERSION overrides.
+# (vendor/0.32.5 since the 0.12.1 rebase).  MLX_WANT_VERSION overrides.
 case "$BRANCH" in
   vendor/*) WANT=${MLX_WANT_VERSION:-${BRANCH#vendor/}} ;;
   *) echo "WARNING: staging from branch '$BRANCH', not a vendor/* branch" >&2
-     WANT=${MLX_WANT_VERSION:-0.32.4} ;;
+     WANT=${MLX_WANT_VERSION:-0.32.5} ;;
 esac
 
 if [ "$BUILD" = "1" ]; then
@@ -167,7 +167,7 @@ fi
   # compiled_mlx_version() is built from MLX_VERSION_{MAJOR,MINOR,PATCH} --
   # numbers, no suffix -- and engine.py refuses the native engine unless
   # compiled == linked == mlx.__version__.  So the vendored build is made
-  # with PYPI_RELEASE=1, whose version is exactly the tag's ("0.32.4"), and THIS STAMP
+  # with PYPI_RELEASE=1, whose version is exactly the tag's ("0.32.5"), and THIS STAMP
   # (fork branch@sha + sha256s) is the provenance record that the version
   # string can no longer carry.  Read it, not `pip list`, to answer "which
   # MLX is this?".

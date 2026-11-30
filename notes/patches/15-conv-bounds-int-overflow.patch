@@ -1,0 +1,42 @@
+From ad246a4bc27d45c035762e0e9b1831d0dc7cc746 Mon Sep 17 00:00:00 2001
+From: Oleg Eterevsky <oleg@eterevsky.com>
+Date: Sun, 8 Nov 2026 12:00:00 +0100
+Subject: [PATCH] Test a convolution with a filter wider than 32768 taps
+
+Fork test on top of the #4672 backport. Upstream's test covers the output
+tile bound (more than 32767 output channels); this one covers the loaders'
+filter-position counters, which were shorts: a (1, 33000) filter over 16
+channels wrapped them, and the GPU result differed from the CPU stream's
+in nearly every element before the fix. Integer-valued data, so the two
+streams agree exactly. (The winograd weight-transform offset, the third
+overflow, needs a 5856 x 5856-channel 3x3 convolution to cross 2**31; the
+metaljax plugin tests cover it against XLA:CPU.)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ python/tests/test_conv.py | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/python/tests/test_conv.py b/python/tests/test_conv.py
+index c4a5d117..d9731bc6 100644
+--- a/python/tests/test_conv.py
++++ b/python/tests/test_conv.py
+@@ -1737,6 +1737,18 @@ class TestConv(mlx_tests.MLXTestCase):
+                 expected = mx.broadcast_to(expected * channels, x.shape)
+                 self.assertEqualArray(dx, expected, atol=0, rtol=0)
+ 
++    @unittest.skipIf(not mx.is_available(mx.gpu), "requires GPU")
++    def test_conv2d_filter_wider_than_32768(self):
++        # The input loaders counted filter positions in a short: past 32768
++        # taps the counter wrapped and read the wrong input columns.
++        # Integer-valued data, so both streams are exact.
++        x = mx.random.randint(-2, 3, (1, 1, 33100, 16)).astype(mx.float32)
++        w = mx.random.randint(-1, 2, (16, 1, 33000, 16)).astype(mx.float32)
++        yg = mx.conv2d(x, w, stream=mx.gpu)
++        yc = mx.conv2d(x, w, stream=mx.cpu)
++        mx.eval(yg, yc)
++        self.assertTrue(mx.array_equal(yg, yc))
++
+ 
+ if __name__ == "__main__":
+     mlx_tests.MLXTestRunner()

@@ -442,7 +442,7 @@ mx::array Fallback(const MlaSpec& s, const mx::array& q,
       mx::concatenate(masks, 1),
       mx::Shape{B, 1, 1, static_cast<mx::ShapeElem>(k.shape(2))});
   mx::array out = mx::fast::scaled_dot_product_attention(
-      qt, k, v, /*scale=*/1.0f, /*mask_mode=*/"", mask);
+      qt, k, v, /*scale=*/1.0f, /*window_size=*/-1, /*mask_mode=*/"", mask);
   return mx::transpose(out, {0, 2, 1, 3});  // [B, H, 1, Dv] -> [B, 1, H, Dv]
 }
 

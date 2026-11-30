@@ -26,7 +26,8 @@ classes: the qwen3 decode step (compiled-graph face) and the qwen3
 parameter-init scan (loop sync-point face).  Each layout pair runs the same
 ops with sync points in different places, so disagreement is exactly the
 corruption class -- whatever its cause.  Each layout runs in a fresh
-subprocess: MLX latches its budgets at device build, and the METALJAX_*
+subprocess: MLX latches its budgets once per process (at device build
+through v0.32.4; from v0.32.5 `config::get` at the first `needs_commit`), and the METALJAX_*
 layout knobs are safest read at a clean process start.
 
 Two axes the Stage-1 file had are gone with it: the in-process flush-cadence

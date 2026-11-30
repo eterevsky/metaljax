@@ -1,4 +1,4 @@
-From f0e742f822ef8c3e9d50f178a8908f90646fda0c Mon Sep 17 00:00:00 2001
+From a0a4db435d58c9d12f2de083fb3734ec00fa25e8 Mon Sep 17 00:00:00 2001
 From: Oleg Eterevsky <oleg@eterevsky.com>
 Date: Wed, 9 Sep 2026 23:45:08 +0200
 Subject: [PATCH] Do not commit an empty command buffer from gpu::finalize
@@ -9,10 +9,11 @@ mid-eval commit, once ten buffers are in flight.
 `gpu::eval` commits when `CommandEncoder::needs_commit()` trips (the
 `MLX_MAX_OPS_PER_BUFFER` / `MLX_MAX_MB_PER_BUFFER` cadence) and calls
 `scheduler::notify_new_task`.  The very next statement in `eval_impl` is
+`scheduler::wait_for_capacity(open_streams)` (#4882), which does
 
-    if (scheduler::n_active_tasks() > MAX_ACTIVE_TASKS || ...) {
+    if (n > MAX_ACTIVE_TASKS || (n > 0 && allocator::over_memory_limit())) {
       for (auto& s : open_streams) if (gpu) gpu::finalize(s);
-      scheduler::wait_for_one();
+      ... wait for the active-task count to drop ...
 
 so once ten command buffers are in flight -- routine for any eval whose
 cadence trips more often than the GPU drains it -- every cadence commit is
@@ -21,7 +22,8 @@ just created: nothing has been encoded on it, and it is committed anyway.
 
 That is not free.  Metal schedules a committed command buffer whether or
 not it holds a compute pass, and an empty one sits in the queue in front of
-the next real buffer.  Measured on an M5 Max with a per-buffer GPU trace,
+the next real buffer.  Measured on an M5 Max with a per-buffer GPU trace
+(this and the numbers below on MLX v0.32.0, before #4882 moved the check),
 about 40 % of these empty buffers are given GPU start/end timestamps and
 each costs 35-50 us of device idle between the buffers around it; the rest
 cost a host commit.  A decode step of a 16B MoE model whose resident expert
@@ -29,7 +31,7 @@ weights trip the byte cadence once per layer paid 69 empty command buffers
 and 1.08 ms of device idle per token -- the largest single idle item in
 that model's profile, and about 5 % of its step time.
 
-A minimal reproduction, no model needed:
+A minimal reproduction, no model needed (MLX v0.32.0):
 
     MLX_MAX_OPS_PER_BUFFER=1 on a 40-matmul chain (2048x2048 f32)
       -> 80 dispatches, 71 command buffers, 31 of them empty.
@@ -41,8 +43,8 @@ already ended into it, and no signal or wait event -- and `gpu::finalize`
 returns without committing when that holds.
 
 Nothing waits on such a buffer.  `finalize` passes no completion handler, so
-it books no scheduler task; `wait_for_one()` is reached with
-`n_active_tasks() > MAX_ACTIVE_TASKS > 0`, so there is always an in-flight
+it books no scheduler task; `wait_for_capacity` only finalizes and waits
+with an active-task count above zero, so there is always an in-flight
 buffer left to complete and the back-pressure cannot stall.  The end-of-eval
 `finalize` is untouched: `eval_impl` signals the stream's `Event` first, and
 an encoded signal makes the buffer non-empty, so every waiter still gets its
@@ -51,23 +53,32 @@ buffer committed.
 After the fix the same reproduction books 40 command buffers and 0 empty
 ones, with identical results.
 
-On v0.32.4 this sits on the donate-through-stream-pins port, which owns
+On v0.32.5 (as on v0.32.4) this sits on the donate-through-stream-pins port, which owns
 `ended_fences_` (the "an encoder already ended into this buffer" term).
 No new way of writing to the buffer appeared upstream: `Fence::wait` and
 `Fence::update` dispatch through the encoder, and only `signal_event` /
 `wait_event` encode on the buffer directly.
 
+Inputs pinned by primitives that encode nothing (views, empty outputs)
+stay pinned while such a buffer is skipped, until the stream next commits.
+That is bounded: at the end of a normal eval every stream that touched an
+output carries the eval's fence update or event signal, which makes its
+buffer non-empty, and a failed eval's cleanup synchronizes (commits) every
+stream it touched.  A probe on v0.32.5 (twenty 64 MB arrays viewed on a
+second stream, with and without a failing eval after each view) holds no
+memory beyond what vanilla MLX holds.
+
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  mlx/backend/metal/device.h | 23 +++++++++++++++++++++++
- mlx/backend/metal/eval.cpp | 22 +++++++++++++++++++++-
- 2 files changed, 44 insertions(+), 1 deletion(-)
+ mlx/backend/metal/eval.cpp | 24 +++++++++++++++++++++++-
+ 2 files changed, 46 insertions(+), 1 deletion(-)
 
 diff --git a/mlx/backend/metal/device.h b/mlx/backend/metal/device.h
-index 9e020cbb9..ca4291d4f 100644
+index 1f5bc641..c0180e27 100644
 --- a/mlx/backend/metal/device.h
 +++ b/mlx/backend/metal/device.h
-@@ -99,6 +99,29 @@ class MLX_API CommandEncoder {
+@@ -100,6 +100,29 @@ class MLX_API CommandEncoder {
    void wait_event(Event event, uint64_t value);
    void signal_event(Event event, uint64_t value);
    bool needs_commit() const;
@@ -96,12 +107,12 @@ index 9e020cbb9..ca4291d4f 100644
 +  }
    void commit(std::function<void()> completion = nullptr);
    void synchronize();
- 
+ #ifndef NDEBUG
 diff --git a/mlx/backend/metal/eval.cpp b/mlx/backend/metal/eval.cpp
-index 1128822ac..388cf741e 100644
+index 87b3842b..78ed0087 100644
 --- a/mlx/backend/metal/eval.cpp
 +++ b/mlx/backend/metal/eval.cpp
-@@ -96,7 +96,27 @@ void eval(array& arr) {
+@@ -100,7 +100,29 @@ void eval(array& arr) {
  void finalize(Stream s) {
    auto pool = metal::new_scoped_memory_pool();
    auto& encoder = metal::get_command_encoder(s);
@@ -111,15 +122,17 @@ index 1128822ac..388cf741e 100644
 +  // enqueue an EMPTY command buffer.  That is not free.  Metal schedules a
 +  // committed buffer whether or not it holds a pass, and an empty one sits
 +  // in the queue ahead of the next real buffer for tens of microseconds of
-+  // pure device idle (measured 35-50 us per buffer on an M5 Max).
++  // pure device idle (35-50 us per buffer on an M5 Max, MLX v0.32.0).
 +  //
 +  // `eval_impl` reaches here in exactly that state on its hot back-pressure
 +  // path: `gpu::eval` commits when `needs_commit()` trips, which increments
-+  // the active-task count, which trips `n_active_tasks() > MAX_ACTIVE_TASKS`
-+  // on the very next line, which calls this on a command buffer created
-+  // microseconds ago and never touched.  A decode step of a large MoE model
-+  // (whose resident expert weights trip the byte cadence once per layer)
-+  // paid 69 such buffers and ~1.1 ms of device idle per token.
++  // the active-task count, and `scheduler::wait_for_capacity`, called right
++  // after every `gpu::eval`, then finds more than MAX_ACTIVE_TASKS in flight
++  // and finalizes every open stream -- this one included, on a command
++  // buffer created microseconds ago and never touched.  A decode step of a
++  // large MoE model (whose resident expert weights trip the byte cadence
++  // once per layer) paid 69 such buffers and ~1.1 ms of device idle per
++  // token.
 +  //
 +  // Streams that DO have work -- including the end-of-eval finalize, whose
 +  // buffer carries the `Event` signal every waiter depends on -- are

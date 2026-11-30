@@ -1,0 +1,152 @@
+From 25e29f3f36b0da95c2fe9176b5b60b2bb172bc45 Mon Sep 17 00:00:00 2001
+From: Oleg Eterevsky <oleg@eterevsky.com>
+Date: Sun, 29 Nov 2026 23:56:41 +0100
+Subject: [PATCH] Give a config lookup of an unset variable the caller's
+ default
+
+`config::get(name, default_val)` stores the value it finds for `name` in
+the global map, and when the environment variable is unset that value is
+`default_val`.  Every later lookup of the name then returns the FIRST
+caller's default, whatever default it passes itself.  That contradicts the
+documented lookup order (`mx.config.get`: scoped update, update, the
+environment variable, then the default), and it changes results where the
+default depends on the call:
+
+* `MLX_SDPA_PAD_HEAD_DIM` (scaled_dot_product_attention.cpp): the default
+  is `qL >= 512 && kL >= 512 && !causal && !mask && !sinks`, so the first
+  head-dim 72/80 half-precision attention of the process decides whether
+  every later one is padded to 96 for the NAX kernel.  Before #4647 the
+  comment's "the override is read per call" held: `env::get_var` was read
+  per call.
+* `MLX_GATED_DELTA_CHUNK` (gated_delta_update.cpp): the default
+  `T > 8 ? (nax ? 16 : 8) : 1` depends on the sequence length, so a first
+  call with T <= 8 (decode) pins the chunk to 1 for a later prefill.
+
+    mx.config.get("MLX_X", 1)   # 1
+    mx.config.get("MLX_X", 2)   # 1, want 2
+
+Lookups of a set variable, `update` and `scoped_update` are unchanged: the
+environment is still read once per name and the value cached (so, as on
+v0.32.5 and unlike v0.32.4's per-call getenv, a later setenv is not seen).  An unset
+name is remembered in a separate set, so it is not looked up in the
+environment again, and the lookup returns this call's default.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ mlx/config.cpp              | 37 ++++++++++++++++++++++++++-----------
+ python/tests/test_config.py |  9 +++++++++
+ tests/config_tests.cpp      |  8 ++++++++
+ 3 files changed, 43 insertions(+), 11 deletions(-)
+
+diff --git a/mlx/config.cpp b/mlx/config.cpp
+index 44275308..27577fae 100644
+--- a/mlx/config.cpp
++++ b/mlx/config.cpp
+@@ -2,26 +2,30 @@
+ 
+ #include "mlx/config.h"
+ 
++#include <cstdlib>
+ #include <mutex>
+ #include <shared_mutex>
++#include <string>
++#include <unordered_set>
+ 
+ namespace mlx::core::config {
+ 
+ namespace {
+ 
+-inline int get_env(const char* name, int default_val) {
+-  const char* str = std::getenv(name);
+-  if (!str) {
+-    return default_val;
+-  }
+-  return std::atoi(str);
+-}
+-
+ auto& global_configs() {
+   static std::tuple<ConfigDict, std::shared_mutex> configs_and_mtx;
+   return configs_and_mtx;
+ }
+ 
++// Names already looked up in the environment and found unset.  Kept apart
++// from the values: a miss must return the CALLER's default, which can differ
++// from call to call (several defaults depend on the shapes of the call), so
++// it is never stored as the configuration's value.
++auto& unset_in_env() {
++  static std::unordered_set<std::string> names;
++  return names;
++}
++
+ auto& scoped_configs() {
+   thread_local std::list<ConfigDict> configs;
+   return configs;
+@@ -54,15 +58,26 @@ int get(const char* name, int default_val) {
+   }
+   // Then try global configs.
+   auto& [configs, mtx] = global_configs();
++  auto& unset = unset_in_env();
+   {
+     std::shared_lock lock(mtx);
+     if (auto it = configs.find(name); it != configs.end()) {
+       return it->second;
+     }
++    if (unset.find(name) != unset.end()) {
++      return default_val;
++    }
++  }
++  // Then the environment, read once per name.  An unset variable falls back
++  // to this call's default and is remembered as unset, not as that default.
++  const char* str = std::getenv(name);
++  std::unique_lock lock(mtx);
++  if (!str) {
++    unset.insert(name);
++    return default_val;
+   }
+-  int val = get_env(name, default_val);
+-  update(name, val);
+-  return val;
++  // A concurrent update() since the miss wins: try_emplace keeps its value.
++  return configs.try_emplace(name, std::atoi(str)).first->second;
+ }
+ 
+ ScopedUpdate::ScopedUpdate(ConfigDict configs) {
+diff --git a/python/tests/test_config.py b/python/tests/test_config.py
+index 3eb9625d..942f057b 100644
+--- a/python/tests/test_config.py
++++ b/python/tests/test_config.py
+@@ -17,6 +17,15 @@ class TestConfig(unittest.TestCase):
+             self.assertIsNone(mx.config.update(name, 42))
+             self.assertEqual(mx.config.get(name, 0), 42)
+ 
++    def test_default_is_per_call(self):
++        # An unset variable gives each caller its own default, the documented
++        # lookup order; several MLX defaults depend on the shapes of the call.
++        name = "MLX_TEST_CONFIG_DEFAULT_PER_CALL"
++        self.assertEqual(mx.config.get(name, 1), 1)
++        self.assertEqual(mx.config.get(name, 2), 2)
++        mx.config.update(name, 3)
++        self.assertEqual(mx.config.get(name, 4), 3)
++
+     def test_scoped_update(self):
+         configs = {
+             "MLX_TEST_1": 1,
+diff --git a/tests/config_tests.cpp b/tests/config_tests.cpp
+index 072f59d0..57853e36 100644
+--- a/tests/config_tests.cpp
++++ b/tests/config_tests.cpp
+@@ -48,6 +48,14 @@ TEST_CASE("test scoped config update") {
+   CHECK_EQ(config::get(name, 0), 1);
+ }
+ 
++TEST_CASE("test config default is per call") {
++  constexpr auto name = "MLX_TEST_CONFIG_DEFAULT_PER_CALL";
++  CHECK_EQ(config::get(name, 1), 1);
++  CHECK_EQ(config::get(name, 2), 2);
++  config::update(name, 3);
++  CHECK_EQ(config::get(name, 4), 3);
++}
++
+ TEST_CASE("test config handler") {
+   ConfigHandlerReset reset;
+   config::update("MLX_TEST_CONFIG_HANDLER", 1);

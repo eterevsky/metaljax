@@ -1,3 +1,27 @@
+# Branch `fix-0.32.5/scan-grid-rows` -- test commit only (#4430 is in v0.32.5)
+
+Old: `fix-0.32.4/scan-grid-rows` (patch 08, head 134b4dd1d). New head: 7d538bff8 on v0.32.5 (cfc675e9). Patch: `08-scan-grid-rows.patch`.
+
+## Port to v0.32.5
+
+The #4430 cherry-pick (b705816d8) drops: patch-id identical to c5afbf39, in v0.32.5 (drop-evidence.txt). The fork test commit 134b4dd1d applies clean on v0.32.5 (same diff).
+
+## Does it still do what it says? (read off the v0.32.5 code)
+
+What the test now guards: #4430 itself, as a regression test. `test_scans_strided_rows` puts size-1 slices of rows up to 4096 wide between live canaries, which is what showed the overrun on vanilla v0.32.4 where #4430's own `test_scan_does_not_write_past_the_output` is flaky (its canaries are not interleaved). Expected to pass on vanilla v0.32.5 now.
+
+## Planned check (written before the build)
+
+Run test_scans_strided_rows on vanilla v0.32.5 and vendor/0.32.5 (gpu, cpu): expected ok on both. If upstream would take it, it is a test-only PR strengthening #4430's test.
+
+## Built and run (2026-11-30; branches.tsv column 10, README.txt)
+
+test ok on vanilla and fork (gpu, cpu): a regression test for #4430
+
+---
+
+## The fix-0.32.4 note (unchanged below this line)
+
 # Branch `fix-0.32.4/scan-grid-rows` — upstream #4430 cherry-picked + fork test
 
 Old: `fix/scan-grid-rows` (417d56fed). That commit fixed three things on

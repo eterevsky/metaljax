@@ -1,0 +1,204 @@
+From 78641e982e7f8c72fbb83eddf82c5eaa81802ec6 Mon Sep 17 00:00:00 2001
+From: Oleg Eterevsky <oleg@eterevsky.com>
+Date: Mon, 30 Nov 2026 08:38:14 +0100
+Subject: [PATCH] metal: read the command-buffer budgets once per command
+ buffer
+
+Since #4647 `CommandEncoder::needs_commit()` -- called once per GPU
+primitive by `gpu::eval` -- resolves MLX_MAX_OPS_PER_BUFFER and
+MLX_MAX_MB_PER_BUFFER through `config::get` on every call: a thread_local
+scoped-config check, a std::string key, the global config's shared_mutex
+and a hash lookup, twice per primitive.  The values only matter when a
+command buffer is about to be cut, and changing them in the middle of one
+buffer has no useful meaning.
+
+Cache them in the encoder: `needs_commit()` resolves them once per command
+buffer (on its first call after a commit) and `commit()` invalidates the
+cache, so a `config::update` / `scoped_update` still takes effect from the
+next command buffer on -- including an update made by another thread in
+the middle of an eval -- while the per-primitive path is an int compare.
+With the variables exported before the first use, nothing changes.
+
+Measured on an M5 Max, this change against the same tree with the cache
+removed, alternating, 6 draws each (best of 25 per draw; indicative):
+host encode per primitive (`async_eval` return of a 4000-primitive chain)
+731-749 ns (median 741) with the cache, 810-896 ns (median 854) without --
+about -110 ns per primitive; end to end per primitive (the same chain,
+evaluated) 1377-1462 ns (median 1437.5) with, 1381-1564 ns (median 1457.5)
+without -- about -20 ns, and the ranges overlap.
+
+Not changed here: `scheduler::wait_for_capacity` now calls
+`allocator::over_memory_limit()`, which takes the allocator mutex on every
+eval step; that lock is the other per-primitive cost #4882/#4885 added and
+is a separate question (it guards the memory accounting).
+
+Test (tests/gpu_tests.cpp, "test command buffer budget follows config
+updates"; it reads `metal::dispatch_stats`, a counter this fork carries -- an
+upstream version must stand on v0.32.5 without it, e.g. a test through
+`CommandEncoder::needs_commit` directly):
+* budget 100000: a 200-primitive eval (longer than any device default)
+  takes <= 2 command buffers;
+* the first eval after an update to 4 already splits (9 primitives: 3
+  buffers; 2 if the first buffer still used the old budget);
+* 40 primitives at 4: >= 8 buffers;
+* a 4000-primitive eval at 4, widened by another thread after 400
+  dispatches, ends after < 400 buffers (measured 82; about 800 if the
+  update were never seen in that eval).
+The previous budget is restored on exit through a guard; a budget that
+was never set is restored as the device default.  A build whose cache is
+never invalidated fails it (wide = 5, first = 2, narrow = 2); a build without the
+cache passes it.
+---
+ mlx/backend/metal/device.cpp | 15 +++++--
+ mlx/backend/metal/device.h   |  4 ++
+ tests/gpu_tests.cpp          | 81 ++++++++++++++++++++++++++++++++++++
+ 3 files changed, 96 insertions(+), 4 deletions(-)
+
+diff --git a/mlx/backend/metal/device.cpp b/mlx/backend/metal/device.cpp
+index c717e5f9..f4d7fda0 100644
+--- a/mlx/backend/metal/device.cpp
++++ b/mlx/backend/metal/device.cpp
+@@ -678,10 +678,16 @@ void CommandEncoder::wait_event(Event event, uint64_t value) {
+ }
+ 
+ bool CommandEncoder::needs_commit() const {
+-  auto [max_ops, max_mb] = device_.get_default_max_ops_mb_per_buffer();
+-  max_ops = env::max_ops_per_buffer(max_ops);
+-  max_mb = env::max_mb_per_buffer(max_mb);
+-  return (buffer_ops_ > max_ops) || ((buffer_sizes_ >> 20) > max_mb);
++  // The budgets are read once per command buffer (commit() resets the
++  // cache), not per primitive: two config::get lookups on every GPU
++  // primitive cost tens of ns of host time.  A config::update therefore
++  // takes effect from the next command buffer on.
++  if (max_ops_ < 0) {
++    auto [max_ops, max_mb] = device_.get_default_max_ops_mb_per_buffer();
++    max_mb_ = env::max_mb_per_buffer(max_mb);
++    max_ops_ = env::max_ops_per_buffer(max_ops);
++  }
++  return (buffer_ops_ > max_ops_) || ((buffer_sizes_ >> 20) > max_mb_);
+ }
+ 
+ void CommandEncoder::commit(std::function<void()> completion) {
+@@ -745,6 +751,7 @@ void CommandEncoder::commit(std::function<void()> completion) {
+   buffer_ = NS::RetainPtr(queue_->commandBufferWithUnretainedReferences());
+   buffer_ops_ = 0;
+   buffer_sizes_ = 0;
++  max_ops_ = -1;
+ }
+ 
+ void CommandEncoder::synchronize() {
+diff --git a/mlx/backend/metal/device.h b/mlx/backend/metal/device.h
+index c0ff6a3c..fbb8119e 100644
+--- a/mlx/backend/metal/device.h
++++ b/mlx/backend/metal/device.h
+@@ -123,6 +123,10 @@ class MLX_API CommandEncoder {
+   NS::SharedPtr<MTL::CommandBuffer> buffer_;
+   int buffer_ops_{0};
+   size_t buffer_sizes_{0};
++  // MLX_MAX_OPS_PER_BUFFER / MLX_MAX_MB_PER_BUFFER as read for the current
++  // command buffer (-1: not read yet); see `needs_commit`.
++  mutable int max_ops_{-1};
++  mutable int max_mb_{0};
+ 
+   // The residency set and how many of its sets this queue has attached.
+   ResidencySets& residency_sets_;
+diff --git a/tests/gpu_tests.cpp b/tests/gpu_tests.cpp
+index a49f9a70..97619b93 100644
+--- a/tests/gpu_tests.cpp
++++ b/tests/gpu_tests.cpp
+@@ -2,10 +2,13 @@
+ 
+ #include <array>
+ #include <chrono>
++#include <climits>
+ #include <cmath>
+ #include <future>
++#include <thread>
+ 
+ #include "doctest/doctest.h"
++#include "mlx/backend/metal/device.h"
+ #include "mlx/mlx.h"
+ 
+ using namespace mlx::core;
+@@ -783,3 +786,81 @@ TEST_CASE("test layer norm vjp bias grad race") {
+   }
+   CHECK(worst <= 1e-5);
+ }
++
++TEST_CASE("test command buffer budget follows config updates") {
++  // CommandEncoder caches MLX_MAX_OPS_PER_BUFFER per command buffer: an
++  // update between evals changes where the next buffers split, starting
++  // with the very first buffer after it, and an update in the middle of an
++  // eval takes effect at the next buffer.
++  if (!metal::is_available()) {
++    return;
++  }
++  // A global update (scoped updates are thread-local, and the mid-eval case
++  // below updates from another thread), restored on exit.  The previous
++  // value is read with a sentinel: a variable that was never set reads as
++  // unset (it is not stored as some caller's default), and is restored as
++  // the device's own default budget.
++  struct Restore {
++    int prev = config::get("MLX_MAX_OPS_PER_BUFFER", INT_MIN);
++    ~Restore() {
++      int v = prev;
++      if (v == INT_MIN) {
++        v = std::get<0>(
++            metal::device(Device::gpu).get_default_max_ops_mb_per_buffer());
++      }
++      config::update("MLX_MAX_OPS_PER_BUFFER", v);
++    }
++  } restore;
++
++  auto s = default_stream(Device::gpu);
++  auto x = ones({64});
++  eval(x);
++  synchronize(s);
++  auto chain = [&](int n) {
++    auto y = x;
++    for (int i = 0; i < n; i++) {
++      y = add(y, x);
++    }
++    return y;
++  };
++  auto cbufs = [&](int n) {
++    auto before = metal::dispatch_stats();
++    auto y = chain(n);
++    eval(y);
++    synchronize(s);
++    auto after = metal::dispatch_stats();
++    return after.command_buffers - before.command_buffers;
++  };
++
++  // 200 primitives: longer than any device's default budget (<= 50), so
++  // only a budget that was really widened keeps them in <= 2 buffers.
++  config::update("MLX_MAX_OPS_PER_BUFFER", 100000);
++  auto wide = cbufs(200);
++  CHECK(wide <= 2);
++  // The first buffer after an update already uses it: 9 primitives at a
++  // budget of 4 take 3 command buffers (measured); if that first buffer
++  // still used the old budget they take 2.
++  config::update("MLX_MAX_OPS_PER_BUFFER", 4);
++  auto first = cbufs(9);
++  CHECK(first >= 3);
++  auto narrow = cbufs(40);
++  CHECK(narrow >= 8);
++
++  // Mid-eval: a budget of 4 (a commit every 5 dispatches: ~800 buffers for
++  // 4000 primitives if the update were never seen in this eval), widened by
++  // another thread after 400 dispatches; measured ~82 buffers.
++  auto y = chain(4000);
++  auto start = metal::dispatch_stats();
++  auto widen = std::async(std::launch::async, [&]() {
++    while (metal::dispatch_stats().dispatches < start.dispatches + 400) {
++      std::this_thread::yield();
++    }
++    config::update("MLX_MAX_OPS_PER_BUFFER", 100000);
++  });
++  eval(y);
++  synchronize(s);
++  widen.wait();
++  auto n = metal::dispatch_stats().command_buffers - start.command_buffers;
++  CHECK(n >= 80);
++  CHECK(n < 400);
++}

@@ -489,8 +489,10 @@ std::unique_ptr<StackedDotMatch> MatchRoot(
   for (size_t i = 0; i + nc < lshape.size(); i++) M *= lshape[i];
   if (M < 1) Bail("degenerate rows");
   // The relayout pays only on the DECODE geometry.  At M == 1 the pack is
-  // read by the same gemv the other stacked reads dispatch, bit-identical
-  // to the slice chain and 0.7 ms/token faster on row 10; at M > 1
+  // read by the same gemv the other stacked reads dispatch (gather_mv:
+  // within the f32 reorder class of the slice chain's gemv_t on MLX
+  // v0.32.5, bit-identical to it on vanilla v0.32.4 below fork 02's band)
+  // and 0.7 ms/token faster on row 10 (v0.32.4); at M > 1
   // gather_mm takes a different steel path from the slice chain's matmul,
   // and on row 11's PREFILL program (M = 64, 28 layers) that measured
   // +3 ms over a 25 ms prefill (b3-row10/findings.txt section 5).  So a
