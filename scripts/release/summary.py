@@ -65,6 +65,38 @@ def pin_reference():
     d = ROOT / "notes" / "data"
     return (str((d / f"pinned-{pin}-failures.txt").resolve()),
             str((d / f"pinned-{pin}-counts.csv").resolve()))
+
+
+def pin_run_anyway_references(head=None):
+    """{reference name: path} of the pin's run-anyway list, its baseline and
+    its helper table that the commit the jax step judged at held
+    (jax_suite_diff.py records each under `references` whenever its HEAD
+    holds it): each must then be in the jax record, pinned by content.
+    `head` is that commit (the record's whitelist reference); the current
+    HEAD only when the record carries none -- so a gate judged before the
+    list existed summarises as it did."""
+    import subprocess
+    text = (ROOT / "scripts" / "run_jax_tests.py").read_text()
+    pin = re.search(r'^PIN_DIR = "jax-v([^"]+)"', text, re.M).group(1)
+    # the commit the record was judged at decides; the current HEAD only
+    # when the record names none (a head this clone does not have holds
+    # nothing here: such a record is not asked for references it could not
+    # have known about)
+    rev = head or "HEAD"
+    out = {}
+    for name, rel in (("run_anyway", f"notes/data/pinned-{pin}-run-anyway.txt"),
+                      ("run_anyway_baseline",
+                       f"notes/data/pinned-{pin}-run-anyway-counts.csv"),
+                      ("helpers", f"notes/data/pinned-{pin}-test-helpers.tsv")):
+        try:
+            r = subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e",
+                                f"{rev}:{rel}"], capture_output=True,
+                               timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if r.returncode == 0:
+            out[name] = rel
+    return out
 DEFAULT_DIR = Path(os.environ.get(
     "RELEASE_GATE_DIR",
     Path.home() / ".cache" / "metaljax-bench" / "logs" / "release-gate"
@@ -267,7 +299,9 @@ def main():
             # tracked and unmodified against HEAD when the step judged,
             # their sha256 and the HEAD commit recorded
             refs = jrec.get("references") or {}
-            for name in ("whitelist", "baseline"):
+            for name in ["whitelist", "baseline"] + sorted(
+                    pin_run_anyway_references(
+                        (refs.get("whitelist") or {}).get("head"))):
                 rr = refs.get(name) or {}
                 if not rr.get("sha256") or not rr.get("head") or \
                         rr.get("problem") or not rr.get("git_blob"):
@@ -433,6 +467,10 @@ def main():
     fixed = []
     for r in records:
         fixed += (r["record"] or {}).get("fixed", [])
+        # entries FIXED in the jax step's run-anyway pass (--emit-whitelist
+        # removes them too)
+        fixed += [f"{i} (run-anyway pass)" for i in
+                  (r["record"] or {}).get("run_anyway_fixed", [])]
     if fixed:
         L.append(f"## Fixed since the whitelist ({len(fixed)}) — remove on "
                  f"approval")

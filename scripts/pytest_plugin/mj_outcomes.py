@@ -1,8 +1,8 @@
 """pytest plugin for scripts/run_jax_tests.py: per-id outcomes, as pytest counts them.
 
 Loaded with `-p mj_outcomes` (the runner puts this directory -- which holds
-nothing else, so it can shadow no module a test imports -- at the END of
-PYTHONPATH).  It only observes: at the terminal summary it writes, to
+only the runner's own plugins, mj_outcomes / mj_run_anyway / mj_helpers, so
+it can shadow no module a test imports -- at the END of PYTHONPATH).  It only observes: at the terminal summary it writes, to
 $MJ_OUTCOMES_OUT, every report pytest's own final line counts
 (terminalreporter.stats, the reports with count_towards_summary -- the same
 selection _pytest.terminal uses for "N passed, M failed, ..."), each with its

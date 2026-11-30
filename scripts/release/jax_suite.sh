@@ -21,6 +21,11 @@
 # from the directory that contains the checkout), which is how the whitelist
 # notes/data/pinned-0.12.0.1-failures.txt is keyed.
 #
+# Run-anyway pass: when notes/data/pinned-<pin>-run-anyway.txt lists ids, the
+# runner runs them in a second pytest process per file after the normal pass
+# (never mixed into its counts) and jax_suite_diff.py judges them against
+# pinned-<pin>-run-anyway-counts.csv (RELEASING.md step 2).
+#
 # Wall time: ~25-35 min for the 163 top-level files (24.0 min at the 0.11.9
 # gate on jax 0.11.2; 25.8 min for gap-1111/suite-m12 on jax 0.12.0.1), plus
 # the included subdirectory third_party/ (one file; the runner header says
@@ -64,6 +69,9 @@ gate_require_plugin jax_suite || exit 2
 OVR=()
 if [ $SMOKE -eq 1 ]; then
   [ -n "${JAX_SUITE_TESTS:-}" ] && OVR+=(--tests "$JAX_SUITE_TESTS")
+  # another run-anyway list (smoke only; the gate's is the pin's own,
+  # notes/data/pinned-<pin>-run-anyway.txt)
+  [ -n "${JAX_SUITE_RUN_ANYWAY:-}" ] && OVR+=(--run-anyway "$JAX_SUITE_RUN_ANYWAY")
 fi
 OUTDIR=$GATE_DIR/jaxtests
 LOG=$GATE_DIR/jax_suite.log
@@ -112,6 +120,7 @@ REF=()
 if [ $SMOKE -eq 1 ]; then
   [ -n "${JAX_SUITE_WHITELIST:-}" ] && REF+=(--whitelist "$JAX_SUITE_WHITELIST")
   [ -n "${JAX_SUITE_COUNTS:-}" ] && REF+=(--counts "$JAX_SUITE_COUNTS")
+  [ -n "${JAX_SUITE_RUN_ANYWAY:-}" ] && REF+=(--run-anyway "$JAX_SUITE_RUN_ANYWAY")
 fi
 "$MJ_PY" "$MJ_ROOT/scripts/release/jax_suite_diff.py" "$OUTDIR" \
     ${REF[@]+"${REF[@]}"} \

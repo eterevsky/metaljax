@@ -64,6 +64,20 @@ rules a release gate depends on:
     phases, a TEST lock directory and a stub vm_stat, sysctl, sleep, pmset,
     caffeinate, top and bazel on PATH; nothing here loads a model or
     touches /tmp/metaljax-bench.lock.
+  * (2026-11-30) the RUN-ANYWAY pass and the helper table: the second pass
+    never moves the normal pass's records or the headline; mj_run_anyway
+    admits only the listed gate of a listed id and leaves in-test device
+    questions true (a "cpu" device tag fails these cases); a listed id that
+    fails (new / whitelisted with a class / UNCLASSIFIED), is skipped for
+    another reason, is not collected, is run upstream now, or touches no
+    Metal device; missing or unreadable second-pass records; the list's
+    annotation form and its committed reference; --emit-run-anyway dropping
+    gone / upstream-run ids and refusing failures and skips; the helper
+    table injecting exactly its modules (never one the installed jax has,
+    never writing bytecode into the tree) and the diff requiring the run's
+    record to be the committed table's; --filter naming a file exactly; and
+    with neither list nor table, the diff's report and record on the 0.12.0
+    release run byte-identical to the pre-feature diff's.
   * no developer-tools shim: every environment handed to a script (and
     this process's own PATH) finds the real git and otool (resolved once,
     at import) before /usr/bin's xcrun shims.
@@ -4125,3 +4139,1465 @@ def test_gitstub_every_env_finds_the_real_tools(tmp_path, monkeypatch):
                                match="finds git at .*developer shim"):
                 subprocess.run(["/bin/sh", "-c", f'echo > "{mark}"'])
         assert not mark.exists()
+
+
+# ---- run-anyway: tests upstream skips on this backend, run anyway --------
+# (2026-11-30.)  A synthetic file gated like upstream's (a
+# @jtu.run_on_devices("cpu") decorator, an in-body test_device_matches
+# check) against the REAL jax._src.test_util, with the device under test
+# faked to "metal" (no backend is initialised: no GPU).  "Touching" a
+# platform is faked through the probe's own lever: a call of
+# compiler.compile_or_get_cached with a stand-in backend of that platform.
+
+GATED = '''
+import os, unittest
+import pytest
+import jax._src.test_util as jtu
+MODE = os.environ.get("FAKE_MODE", "base")
+jtu._get_device_tags = lambda: {"metal"}
+jtu.device_under_test = lambda: "metal"
+cpu_only = jtu.run_on_devices("cpu")     # an alias the line parser cannot see
+import functools
+from absl.testing import parameterized
+import jax
+from jax._src import dispatch as _dispatch
+# device_put is stubbed (no backend may start here); the probe wraps the stub
+_dispatch._device_put_impl = lambda x, *a, **k: None
+
+def call_twice(f):                       # a wrapper calling the test twice
+    @functools.wraps(f)
+    def w(self):
+        f(self)
+        f(self)
+    return w
+
+def touch(platform):
+    from jax._src import compiler
+    class B:
+        pass
+    b = B()
+    b.platform = platform
+    try:
+        compiler.compile_or_get_cached(b, None, None, None, None, None)
+    except Exception:
+        pass
+
+class G(unittest.TestCase):
+    @jtu.run_on_devices("cpu")
+    def test_deco(self):
+        # an in-test device branch keeps answering truly (a "cpu" tag on the
+        # device would flip it)
+        self.assertFalse(jtu.test_device_matches(["cpu"]))
+        self.assertEqual(jtu.device_under_test(), "metal")
+        touch("cpu" if MODE == "cpuonly" else "metal")
+        if MODE == "cpumixed":           # a computation on the CPU device too
+            touch("cpu")
+        if MODE == "decofail":
+            self.fail("boom - deco")
+
+    def test_body(self):
+        if not jtu.test_device_matches(["cpu", "gpu"]):
+            self.skipTest("cpu or gpu only")
+        touch("metal")
+        if MODE == "bodyfail":
+            self.fail("boom - body")
+
+    @jtu.run_on_devices("cpu")
+    def test_unlisted(self):
+        touch("metal")
+
+    @jtu.run_on_devices("cpu")
+    def test_other_skip(self):
+        touch("metal")
+        self.skipTest("needs 2 devices")
+
+    def test_plain(self):
+        touch("metal")
+
+    @jtu.run_on_devices("cpu")
+    @jtu.run_on_devices("gpu")
+    def test_stacked(self):          # two gates: only one may be listed
+        touch("metal")
+
+    @jtu.run_on_devices("cpu")
+    def test_subs(self):
+        touch("metal")
+        for k in range(3):
+            with self.subTest(k=k):
+                if MODE == "subskip" and k > 0:
+                    self.skipTest("these iterations skip now")
+
+    @jtu.run_on_devices("cpu")
+    @unittest.expectedFailure
+    def test_xfail(self):
+        touch("metal")
+        self.fail("an expected failure")
+
+    @jtu.run_on_devices("cpu")
+    @jtu.run_on_devices("cpu")
+    def test_dup(self):              # the same list twice: ambiguous
+        touch("metal")
+
+    @jtu.run_on_devices("cpu")
+    @cpu_only
+    def test_alias(self):            # a second "cpu" gate through an alias
+        touch("metal")
+
+    def test_body_twice(self):       # an in-body gate evaluated twice
+        for _ in range(2):
+            if not jtu.test_device_matches(["cpu", "gpu"]):  # body-twice
+                self.skipTest("cpu or gpu only")
+        touch("metal")
+
+    @call_twice
+    @jtu.run_on_devices("cpu")
+    def test_twocalls(self):         # one gate evaluated twice, sequentially
+        touch("metal")
+
+    @jtu.run_on_devices("cpu")
+    def test_memspace(self):         # a memory-space device_put
+        touch("metal")
+        _dispatch._device_put_impl(1.0, device=jax.memory.Space.Device)
+
+
+class P(parameterized.TestCase):
+    @parameterized.parameters(1, 2)
+    @jtu.run_on_devices("cpu")
+    def test_param(self, k):         # two listed ids on one decorator site
+        touch("metal")
+
+
+@pytest.fixture(autouse=True)
+def _teardown_error(request):
+    yield
+    # only in the second pass (its pytest process alone has the spec): the
+    # normal pass's skipped test_deco stays clean
+    if MODE == "tderr" and request.node.name == "test_deco" and \
+            os.environ.get("MJ_RUN_ANYWAY_SPEC"):
+        raise RuntimeError("a teardown error after a passing call")
+'''
+
+
+def _gated_line(pattern, nth=0):
+    hits = [n for n, l in enumerate(GATED.split("\n"), 1) if pattern in l]
+    return hits[nth]
+
+
+RA_DECO = _gated_line('@jtu.run_on_devices("cpu")', 0)
+RA_BODY = _gated_line('if not jtu.test_device_matches(["cpu", "gpu"])')
+RA_UNL = _gated_line('@jtu.run_on_devices("cpu")', 1)
+RA_OTHER = _gated_line('@jtu.run_on_devices("cpu")', 2)
+RA_STACK = _gated_line('@jtu.run_on_devices("cpu")', 3)
+RA_SUBS = _gated_line('@jtu.run_on_devices("cpu")', 4)
+RA_XFAIL = _gated_line('@jtu.run_on_devices("cpu")', 5)
+RA_DUP = _gated_line('@jtu.run_on_devices("cpu")', 6)
+RA_ALIAS = _gated_line('@jtu.run_on_devices("cpu")', 8)
+RA_TWICE_BODY = _gated_line("# body-twice")
+RA_TWOCALLS = _gated_line('@jtu.run_on_devices("cpu")', 9)
+RA_MEMSPACE = _gated_line('@jtu.run_on_devices("cpu")', 10)
+RA_PARAM = _gated_line('@jtu.run_on_devices("cpu")', 11)
+RA_TRUTH = _gated_line('self.assertFalse(jtu.test_device_matches(["cpu"]))')
+
+
+def _ra_paths():
+    d = _GROOT[0] / "notes" / "data"
+    return (d / f"pinned-{PIN_VERSION}-run-anyway.txt",
+            d / f"pinned-{PIN_VERSION}-run-anyway-counts.csv",
+            d / f"pinned-{PIN_VERSION}-test-helpers.tsv")
+
+
+def _ra_entry(test, line, f="gated_test.py", text='@jtu.run_on_devices("cpu")'):
+    return (f"{PIN}/tests/{f}::G::{test}  # gate {f}:{line} {text} | "
+            f"synthetic: meaningful on Metal")
+
+
+RA_STD = [_ra_entry("test_deco", RA_DECO),
+          _ra_entry("test_body", RA_BODY,
+                    text='test_device_matches(["cpu", "gpu"])')]
+
+
+class _RA:
+    """Install (and commit) a run-anyway list -- with its baseline when
+    given -- and/or a helper table in the gate root for the duration of a
+    case; everything is removed (and committed) on exit, so the other cases
+    of this module keep running with the feature off."""
+
+    def __init__(self, entries=None, counts=None, helpers=None):
+        self.entries, self.counts, self.helpers = entries, counts, helpers
+
+    def __enter__(self):
+        lst, cnt, hlp = _ra_paths()
+        if self.entries is not None:
+            lst.write_text("# synthetic run-anyway list\n"
+                           + "".join(e + "\n" for e in self.entries))
+        if self.counts is not None:
+            cnt.write_text(self.counts)
+        if self.helpers is not None:
+            hlp.write_text(self.helpers)
+        _commit_all(_GROOT[0], "install run-anyway")
+        return self
+
+    def __exit__(self, *exc):
+        for p in _ra_paths():
+            p.unlink(missing_ok=True)
+        _commit_all(_GROOT[0], "remove run-anyway")
+
+
+def _ra_counts_text(run):
+    """The run-anyway baseline as the code under test defines it (the
+    second pass's test-level counts per listed file)."""
+    rows = list(csv.DictReader(open(run / "run_anyway_summary.csv")))
+    out = ["file," + ",".join(R.TEST_COUNT_FIELDS)]
+    for r in sorted(rows, key=lambda r: r["file"]):
+        tc = R.load_outcomes(run / R.ra_outcomes_name(r["file"]))["test_counts"]
+        out.append(r["file"] + "," + ",".join(str(tc[k])
+                                              for k in R.TEST_COUNT_FIELDS))
+    return "\n".join(out) + "\n"
+
+
+@pytest.fixture(scope="module")
+def rasetup(tmp_path_factory, groot):
+    """A gated tree, its normal-pass reference (no failures), and the
+    standard list's baseline (measured with the list installed)."""
+    _GROOT[:] = [groot]
+    base = tmp_path_factory.mktemp("ragate")
+    tree = _make_tree(base, PIN, {"gated_test.py": GATED, "beta_test.py": BETA})
+    run0 = _run(tree, base / "run-off", "base")
+    wl = _write_wl(base / "pinned-RA-failures.txt", f"{PIN}/tests", [],
+                   _baseline_rows(run0))
+    with _RA(RA_STD):
+        run1 = _run(tree, base / "run-on", "base")
+    counts = _ra_counts_text(run1)
+    return base, tree, wl, counts
+
+
+def _ra_case(rasetup, name, mode="base", entries=None, counts=None, wl=None,
+             extra=(), mutate=None, **env):
+    """Run the gated tree with `entries` installed (default: the standard
+    list and its baseline) and judge it; mutate(run) edits a COPY of the
+    records first."""
+    base, tree, wl0, counts0 = rasetup
+    entries = RA_STD if entries is None else entries
+    with _RA(entries, counts0 if counts is None else counts):
+        run = _run(tree, base / name, mode, **env)
+        if mutate is not None:
+            mutate(run)
+        rc, rec, out = _diff(run, wl or wl0, *extra)
+    return rc, rec, out, run
+
+
+def test_ra_second_pass_never_moves_the_headline(rasetup):
+    base, tree, wl, counts = rasetup
+    off, on = base / "run-off", base / "run-on"
+    strip = lambda p: [{k: v for k, v in r.items() if k != "seconds"}
+                       for r in csv.DictReader(open(p))]
+    assert strip(off / "summary.csv") == strip(on / "summary.csv")
+    for f in ("failures.txt", "errors.txt", "selection.txt"):
+        assert (off / f).read_text() == (on / f).read_text(), f
+    for rel in ("gated_test.py", "beta_test.py"):
+        a = json.loads((off / R.outcomes_name(rel)).read_text())
+        b = json.loads((on / R.outcomes_name(rel)).read_text())
+        assert sorted(map(str, a["reports"])) == sorted(map(str, b["reports"]))
+        la = R.parse_pytest_output((off / R.log_name(rel)).read_text())
+        lb = R.parse_pytest_output((on / R.log_name(rel)).read_text())
+        assert la["counts"] == lb["counts"], rel
+    # the normal pass still skips the gated tests; only the second pass ran
+    tests = json.loads((on / R.outcomes_name("gated_test.py")).read_text())
+    assert tests["tests"][_id("G::test_deco", "gated_test.py")] == "skipped"
+    assert "run_anyway" not in json.loads((off / "run.json").read_text())
+    assert not list(off.glob("*.run-anyway.*"))
+    # the verdicts: the headline totals are the same numbers
+    with _RA(RA_STD, counts):
+        rc, rec_on, out = _diff(on, wl)
+    assert (rc, rec_on["status"]) == (0, "PASS"), out
+    rc, rec_off, out = _diff(off, wl)
+    assert (rc, rec_off["status"]) == (0, "PASS"), out
+    assert rec_on["totals"] == rec_off["totals"]
+    assert rec_on["test_totals"] == rec_off["test_totals"]
+    assert rec_on["headline"].removesuffix(
+        " (run-anyway pass included)") == rec_off["headline"]
+    assert rec_on["headline"] != rec_off["headline"]
+    ra = rec_on["run_anyway"]
+    assert ra["totals"]["passed"] == 2 and ra["totals"]["deselected"] == 13
+    assert "run_anyway" not in rec_off
+    assert "Run-anyway pass" in rec_on["markdown"]
+    assert "Run-anyway pass" not in rec_off["markdown"]
+
+
+def test_ra_plugin_admits_only_listed_gates_and_answers_truly(rasetup):
+    """test_deco asserts test_device_matches(["cpu"]) is False inside the
+    test: the lever lifts the gate, not the device.  test_unlisted (gated
+    like test_deco) is never run, and a listed id whose annotation names
+    ANOTHER gate line is refused (it stays skipped: coverage lost)."""
+    base, tree, wl, counts = rasetup
+    run = base / "run-on"
+    g = json.loads((run / R.ra_gates_name("gated_test.py")).read_text())
+    assert sorted(g["selected"]) == sorted(
+        _id(f"G::{t}", "gated_test.py") for t in ("test_deco", "test_body"))
+    deco = g["tests"][_id("G::test_deco", "gated_test.py")]
+    assert [x["kind"] for x in deco["admitted"]] == ["decorator"]
+    assert {"site": f"gated_test.py:{RA_TRUTH}", "answer": False,
+            "call": "test_device_matches(['cpu'])"} in deco["queries"]
+    assert deco["compiles"] == {"metal": 1}
+    body = g["tests"][_id("G::test_body", "gated_test.py")]
+    assert body["admitted"] == [{"site": f"gated_test.py:{RA_BODY}",
+                                 "kind": "call", "devices": ["cpu", "gpu"]}]
+    o = R.load_outcomes(run / R.ra_outcomes_name("gated_test.py"))
+    assert _id("G::test_unlisted", "gated_test.py") not in o["tests"]
+    # the wrong gate line: refused, the test stays skipped
+    wrong = [_ra_entry("test_deco", RA_UNL)]
+    rc, rec, out, run2 = _ra_case(rasetup, "run-wronggate", entries=wrong,
+                                  counts="")
+    g2 = json.loads((run2 / R.ra_gates_name("gated_test.py")).read_text())
+    t2 = g2["tests"][_id("G::test_deco", "gated_test.py")]
+    assert t2["admitted"] == [] and t2["refused"], t2
+    assert rec["status"] == "REGRESSION", out
+    assert any("no listed gate was admitted" in x
+               for x in rec["run_anyway"]["coverage_lost"]), out
+
+
+def test_ra_new_failure_is_regression_and_whitelist_classes_apply(rasetup):
+    base, tree, wl, counts = rasetup
+    rc, rec, out, run = _ra_case(rasetup, "run-decofail", "decofail")
+    assert (rc, rec["status"]) == (1, "REGRESSION"), out
+    deco = _id("G::test_deco", "gated_test.py")
+    assert rec["run_anyway"]["new_failures"] == [deco], out
+    assert rec["new_failures"] == [], out           # the headline's own list
+    assert (run / "run_anyway_failures.txt").read_text().split() == [deco]
+    assert (run / "failures.txt").read_text() == ""
+    # whitelisted with a class: still failing, PASS; UNCLASSIFIED: REGRESSION
+    known = _write_wl(base / "pinned-RAK-failures.txt", f"{PIN}/tests",
+                      [(deco, KNOWN)], _baseline_rows(run))
+    with _RA(RA_STD, counts):
+        rc, rec, out = _diff(run, known)
+    assert (rc, rec["status"]) == (0, "PASS"), out
+    assert rec["run_anyway"]["still_failing"] == [deco]
+    uncl = _write_wl(base / "pinned-RAU-failures.txt", f"{PIN}/tests",
+                     [(deco, "UNCLASSIFIED")], _baseline_rows(run))
+    with _RA(RA_STD, counts):
+        rc, rec, out = _diff(run, uncl)
+    assert (rc, rec["status"]) == (1, "REGRESSION"), out
+    assert rec["run_anyway"]["unvetted"] == [deco]
+    # ... and the whitelisted id that passes in the second pass is FIXED,
+    # never "skipped now" by the normal pass
+    with _RA(RA_STD, counts):
+        rc, rec, out = _diff(base / "run-on", known)
+    assert (rc, rec["status"]) == (0, "PASS"), out
+    assert rec["run_anyway"]["fixed"] == [deco] and not rec["coverage_lost"]
+
+
+def test_ra_listed_id_skipped_for_another_reason_is_coverage_lost(rasetup):
+    entries = RA_STD + [_ra_entry("test_other_skip", RA_OTHER)]
+    rc, rec, out, run = _ra_case(rasetup, "run-otherskip", entries=entries)
+    assert (rc, rec["status"]) == (1, "REGRESSION"), out
+    lost = rec["run_anyway"]["coverage_lost"]
+    assert any("test_other_skip" in x and "skipped for another reason" in x
+               for x in lost), out
+
+
+def test_ra_listed_id_not_collected_is_coverage_lost(rasetup):
+    entries = RA_STD + [_ra_entry("test_gone", RA_DECO)]
+    rc, rec, out, run = _ra_case(rasetup, "run-gone", entries=entries)
+    assert (rc, rec["status"]) == (1, "REGRESSION"), out
+    assert any("test_gone: not collected" in x and "no longer exists" in x
+               for x in rec["run_anyway"]["coverage_lost"]), out
+    # the other ids still ran: a stale id costs only itself
+    assert rec["run_anyway"]["totals"]["passed"] == 2, out
+
+
+def test_ra_baseline_coverage_lost_and_drift(rasetup):
+    base, tree, wl, counts = rasetup
+    # the baseline says 3 executed: the file's coverage is lost
+    more = counts.replace("gated_test.py,2,2,2", "gated_test.py,3,3,3")
+    assert more != counts
+    rc, rec, out, run = _ra_case(rasetup, "run-baselost", counts=more)
+    assert (rc, rec["status"]) == (1, "REGRESSION"), out
+    # no baseline at all, and a row for a file the list does not name
+    rc, rec, out, run = _ra_case(rasetup, "run-nobase", counts="")
+    assert (rc, rec["status"]) == (3, "INCOMPLETE"), out
+    stale = counts + "beta_test.py," + ",".join(["1"] * 10) + "\n"
+    rc, rec, out, run = _ra_case(rasetup, "run-stalebase", counts=stale)
+    assert (rc, rec["status"]) == (3, "INCOMPLETE"), out
+
+
+def test_ra_upstream_runs_it_now_is_incomplete(rasetup):
+    entries = RA_STD + [_ra_entry("test_plain", RA_DECO)]
+    base, tree, wl, counts = rasetup
+    c = counts.replace("gated_test.py,2,2,2", "gated_test.py,3,3,3")
+    rc, rec, out, run = _ra_case(rasetup, "run-upstream", entries=entries,
+                                 counts=c)
+    assert (rc, rec["status"]) == (3, "INCOMPLETE"), out
+    assert rec["run_anyway"]["upstream_runs_now"] == [
+        _id("G::test_plain", "gated_test.py")], out
+
+
+def test_ra_no_metal_touch_is_incomplete(rasetup):
+    rc, rec, out, run = _ra_case(rasetup, "run-cpuonly", "cpuonly")
+    assert (rc, rec["status"]) == (3, "INCOMPLETE"), out
+    assert rec["run_anyway"]["no_metal"] == [
+        _id("G::test_deco", "gated_test.py")], out
+    # the probe recorded where the CPU request came from, and never failed
+    g = json.loads((run / R.ra_gates_name("gated_test.py")).read_text())
+    t = g["tests"][_id("G::test_deco", "gated_test.py")]
+    assert t["compiles"] == {"cpu": 1}, t
+    assert t["origins"]["compiles"]["cpu"] == {"jax": 1}, t
+    assert t["first_stack"]["cpu"] and "probe_errors" not in t, t
+    assert not any("probe_errors" in x for x in g["tests"].values())
+
+
+def test_ra_cpu_computation_is_incomplete(rasetup):
+    """A listed test that touched metal but also ran something on the CPU
+    device of its own is not a Metal test (DLPack imports of CPU tensors)."""
+    rc, rec, out, run = _ra_case(rasetup, "run-cpumixed", "cpumixed")
+    assert (rc, rec["status"]) == (3, "INCOMPLETE"), out
+    assert rec["run_anyway"]["cpu_own"] == [
+        _id("G::test_deco", "gated_test.py")], out
+    assert rec["run_anyway"]["no_metal"] == [], out
+
+
+@pytest.mark.parametrize("what", ["outcomes", "gates", "log", "csv",
+                                  "runjson", "listedit"])
+def test_ra_missing_or_unreadable_second_pass_record_is_incomplete(
+        rasetup, what):
+    def mutate(run):
+        if what == "outcomes":
+            (run / R.ra_outcomes_name("gated_test.py")).unlink()
+        elif what == "gates":
+            (run / R.ra_gates_name("gated_test.py")).write_text("{trunc")
+        elif what == "log":
+            (run / R.ra_log_name("gated_test.py")).unlink()
+        elif what == "csv":
+            (run / "run_anyway_summary.csv").unlink()
+        elif what == "runjson":
+            m = json.loads((run / "run.json").read_text())
+            del m["run_anyway"]
+            (run / "run.json").write_text(json.dumps(m))
+        elif what == "listedit":
+            m = json.loads((run / "run.json").read_text())
+            m["run_anyway"]["sha256"] = "0" * 64
+            (run / "run.json").write_text(json.dumps(m))
+    rc, rec, out, run = _ra_case(rasetup, f"run-mut-{what}", mutate=mutate)
+    assert (rc, rec["status"]) == (3, "INCOMPLETE"), out
+
+
+def test_ra_list_annotation_and_reference_rules(rasetup):
+    base, tree, wl, counts = rasetup
+    # an entry without '# gate <file>:<line> <text> | <reason>'
+    bad = RA_STD + [f"{PIN}/tests/gated_test.py::G::test_unlisted  # reason"]
+    rc, rec, out, run = _ra_case(rasetup, "run-badnote", entries=bad)
+    assert (rc, rec["status"]) == (3, "INCOMPLETE"), out
+    # a list judged from another file outside --smoke; an uncommitted edit
+    with _RA(RA_STD, counts):
+        run = _run(tree, base / "run-ref", "base")
+        other = base / "other-run-anyway.txt"
+        shutil.copy(_ra_paths()[0], other)
+        shutil.copy(_ra_paths()[1], base / "other-run-anyway-counts.csv")
+        rc, rec, out = _diff(run, wl, "--run-anyway", str(other))
+        assert (rc, rec["status"]) == (3, "INCOMPLETE"), out
+        rc, rec, out = _diff(run, wl, "--run-anyway", str(other), "--smoke")
+        assert rec["status"] == "PASS", out
+        rc, rec, out = _diff(run, wl)
+        assert (rc, rec["status"]) == (0, "PASS"), out
+        assert rec["references"]["run_anyway"]["git_blob"], out
+        with open(_ra_paths()[1], "a") as f:
+            f.write("\n")                                   # not committed
+        rc, rec, out = _diff(run, wl, install=False)
+        assert (rc, rec["status"]) == (3, "INCOMPLETE"), out
+    # the list removed, a run that made the pass: INCOMPLETE (stale run)
+    rc, rec, out = _diff(run, wl)
+    assert (rc, rec["status"]) == (3, "INCOMPLETE"), out
+
+
+def test_ra_emit_regenerates_and_refuses_to_absorb(rasetup):
+    base, tree, wl, counts = rasetup
+    lst = lambda: _ra_paths()[0]
+    gone = _ra_entry("test_gone", RA_DECO)
+    plain = _ra_entry("test_plain", RA_DECO)
+    c3 = counts.replace("gated_test.py,2,2,2", "gated_test.py,3,3,3")
+    with _RA(RA_STD + [gone, plain], c3):
+        run = _run(tree, base / "run-emit", "base")
+        before = lst().read_bytes()
+        # never from a smoke run, never into another file
+        rc, rec, out = _diff(run, wl, "--smoke", "--emit-run-anyway",
+                             str(lst()))
+        assert rc == 2 and "REFUSED" in out and lst().read_bytes() == before
+        rc, rec, out = _diff(run, wl, "--emit-run-anyway",
+                             str(base / "x-run-anyway.txt"))
+        assert rc == 2 and not (base / "x-run-anyway.txt").exists(), out
+        rc, rec, out = _diff(run, wl, "--emit-run-anyway", str(lst()))
+        assert rc == 0, out
+        assert f"REMOVED {gone.split('  #')[0]}: no longer exists" in out
+        assert f"REMOVED {plain.split('  #')[0]}: upstream no longer" in out
+        text = lst().read_text()
+        assert RA_STD[0] in text and RA_STD[1] in text, text
+        assert "# synthetic run-anyway list" in text, text   # provenance kept
+        assert text.count("# Run-anyway list:") == 1, text
+        assert "::G::test_gone" not in text
+        assert "::G::test_plain" not in text
+        new_counts = _ra_paths()[1].read_text()
+        _commit_all(_GROOT[0], "regenerated")
+        assert "gated_test.py,2,2,2" in new_counts, new_counts
+        run2 = _run(tree, base / "run-emit2", "base")
+        rc, rec, out = _diff(run2, wl, install=False)
+        assert (rc, rec["status"]) == (0, "PASS"), out
+    # a failing or skipped listed id is never absorbed
+    for mode, entries in (("decofail", RA_STD),
+                          ("base", RA_STD + [_ra_entry("test_other_skip",
+                                                       RA_OTHER)])):
+        with _RA(entries, counts):
+            run = _run(tree, base / f"run-emit-{mode}-{len(entries)}", mode)
+            before = lst().read_bytes()
+            rc, rec, out = _diff(run, wl, "--emit-run-anyway", str(lst()))
+            assert rc == 2 and "REFUSED" in out, out
+            assert lst().read_bytes() == before
+
+
+HELPER_SRC = "VALUE = 41\n"
+HELPED = '''
+from jax._src import mj_synthetic_helper as h
+
+def test_helped():
+    assert h.VALUE + 1 == 42
+'''
+
+
+def test_helpers_table_injects_exactly_its_modules(rasetup, tmp_path):
+    base = tmp_path
+    tree = _make_tree(base, PIN, {"helped_test.py": HELPED,
+                                  "beta_test.py": BETA})
+    srcdir = tree.parent / "jax" / "_src"
+    srcdir.mkdir(parents=True)
+    (srcdir / "mj_synthetic_helper.py").write_text(HELPER_SRC)
+    # off: the module is not in the installed jax -> collection error
+    off = _run(tree, base / "run-hoff", "base")
+    assert R.parse_pytest_output((off / "helped_test.log").read_text())[
+        "counts"]["errors"] == 1
+    assert "helpers" not in json.loads((off / "run.json").read_text())
+    table = ("# synthetic helper table\n"
+             "helped_test.py\tjax._src.mj_synthetic_helper,jax._src.test_util"
+             "\tsynthetic: a source-tree-only helper\n")
+    with _RA(helpers=table):
+        on = _run(tree, base / "run-hon", "base")
+        c = R.parse_pytest_output((on / "helped_test.log").read_text())
+        assert (c["counts"]["passed"], c["counts"]["errors"]) == (1, 0)
+        meta = json.loads((on / "run.json").read_text())
+        rec = meta["helpers"]["files"]["helped_test.py"]
+        assert rec["jax._src.mj_synthetic_helper"]["injected"] is True
+        # a module the installed jax has is never shadowed
+        assert rec["jax._src.test_util"]["injected"] is False
+        assert "installed jax" in rec["jax._src.test_util"]["why"]
+        h = json.loads((on / R.helpers_out_name("helped_test.py")).read_text())
+        assert h["modules"]["jax._src.mj_synthetic_helper"]["imported"]
+        assert "beta_test.py" not in meta["helpers"]["files"]
+        assert not (srcdir / "__pycache__").exists()      # read-only tree
+        wl = _write_wl(base / "pinned-H-failures.txt", f"{PIN}/tests", [],
+                       _baseline_rows(on))
+        rc, recd, out = _diff(on, wl)
+        assert (rc, recd["status"]) == (0, "PASS"), out
+        assert "Helper modules injected" in recd["markdown"]
+        # the table committed but the run made without it
+        rc, recd, out = _diff(off, wl)
+        assert recd["status"] != "PASS", out
+        # ... and a run whose record names another table
+        on2 = _run(tree, base / "run-hon2", "base")
+    m = json.loads((on2 / "run.json").read_text())
+    m["helpers"]["sha256"] = "1" * 64
+    (on2 / "run.json").write_text(json.dumps(m))
+    with _RA(helpers=table):
+        rc, recd, out = _diff(on2, wl, install=False)
+        assert (rc, recd["status"]) == (3, "INCOMPLETE"), out
+    # no table, a run that injected: INCOMPLETE
+    rc, recd, out = _diff(on, wl)
+    assert (rc, recd["status"]) == (3, "INCOMPLETE"), out
+
+
+def test_filter_names_a_file_exactly(tmp_path):
+    tree = _make_tree(tmp_path, PIN, {"lax_test.py": BETA,
+                                      "random_lax_test.py": BETA,
+                                      "aot_test.py": BETA})
+    pick = lambda *f: [str(p) for p in R.select_files(tree, list(f))]
+    assert pick("lax_test.py") == ["lax_test.py"]
+    assert pick("lax_test") == ["lax_test.py", "random_lax_test.py"]
+    assert pick("aot_test") == ["aot_test.py"]
+    assert pick("lax_test.py", "aot") == ["aot_test.py", "lax_test.py"]
+
+
+# the last commit before the run-anyway feature: its diff is the reference
+# for "no list -> byte-identical output"
+PRE_RUN_ANYWAY = "9bc67c9"
+RELEASE_RUN = Path.home() / (".cache/metaljax-bench/logs/release-gate/"
+                             "2026-11-26/jaxtests")
+
+
+def test_ra_off_output_is_byte_identical_to_before(tmp_path):
+    """No list, no table: the diff's report and record on the 0.12.0
+    release run (a COPY) are byte-identical to the pre-feature diff's."""
+    old = subprocess.run([REAL_GIT, "-C", str(ROOT), "show",
+                          f"{PRE_RUN_ANYWAY}:scripts/release/jax_suite_diff.py"],
+                         capture_output=True, text=True, timeout=60)
+    if old.returncode != 0 or not RELEASE_RUN.is_dir():
+        pytest.skip("pre-feature commit or the 0.12.0 release run not here")
+    root = _make_gateroot(tmp_path / "g")
+    (root / "scripts" / "release" / "jax_suite_diff_pre.py").write_text(
+        old.stdout)
+    for name in (f"pinned-{PIN_VERSION}-failures.txt",
+                 f"pinned-{PIN_VERSION}-counts.csv"):
+        shutil.copy(ROOT / "notes" / "data" / name, root / "notes" / "data")
+    _commit_all(root, "pair + the pre-feature diff")
+    run = tmp_path / "jaxtests"
+    shutil.copytree(RELEASE_RUN, run)
+    outs = {}
+    for tag, script in (("pre", "jax_suite_diff_pre.py"),
+                        ("now", "jax_suite_diff.py")):
+        md, js = tmp_path / f"{tag}.md", tmp_path / f"{tag}.json"
+        r = subprocess.run([sys.executable, str(root / "scripts" / "release" /
+                                                 script), str(run),
+                            "--md", str(md), "--json", str(js)],
+                           capture_output=True, text=True, env=_clean_env(),
+                           timeout=600)
+        outs[tag] = (r.returncode, r.stdout, md.read_bytes(), js.read_bytes())
+    assert outs["pre"] == outs["now"]
+    assert b"Run-anyway" not in outs["now"][2]
+
+
+def test_ra_regression_blocks_whitelist_regeneration(rasetup):
+    """--emit-whitelist never runs over a run-anyway REGRESSION."""
+    base, tree, wl, counts = rasetup
+    with _RA(RA_STD, counts):
+        run = _run(tree, base / "run-emitwl-decofail", "decofail")
+        _install(wl)
+        before = _snapshot()
+        rc, rec, out = _diff(run, wl, "--emit-whitelist",
+                             str(_default_pair()[0]))
+        assert rc == 2 and "REFUSED" in out and "run-anyway" in out, out
+        assert _snapshot() == before
+        # the same run without the failure regenerates
+        run2 = _run(tree, base / "run-emitwl-base", "base")
+        rc, rec, out = _diff(run2, wl, "--emit-whitelist",
+                             str(_default_pair()[0]))
+        assert rc == 0, out
+
+
+# ---- run-anyway, review round 1 (2026-11-30): each case fails on the code
+# before its fix ------------------------------------------------------------
+
+def _ra_self(rasetup, name, entries, mode="base", extra=(), wl=None,
+             mutate=None, **env):
+    """Run with `entries` and judge the run against a baseline measured
+    from that same run (for cases whose verdict is about the second pass's
+    statuses, not its counts)."""
+    base, tree, wl0, _ = rasetup
+    with _RA(entries, ""):
+        run = _run(tree, base / name, mode, **env)
+    counts = _ra_counts_text(run)
+    if mutate is not None:
+        mutate(run)
+    with _RA(entries, counts):
+        rc, rec, out = _diff(run, wl or wl0, *extra)
+    return rc, rec, out, run, counts
+
+
+DECO_ID = _id("G::test_deco", "gated_test.py")
+
+
+def test_ra1_teardown_error_of_a_passing_listed_test(rasetup):
+    """(fix 1) the call passes, the teardown errors: an ERROR node."""
+    base, tree, wl, counts = rasetup
+    rc, rec, out, run = _ra_case(rasetup, "run-tderr", "tderr")
+    assert (rc, rec["status"]) == (1, "REGRESSION"), out
+    assert rec["run_anyway"]["new_errors"] == [DECO_ID], out
+    # whitelisted 'ERROR <id>' with a class: still failing, PASS, and the
+    # entry is neither FIXED by the normal pass's skip (fix 5) nor removed
+    known = _write_wl(base / "pinned-RAE-failures.txt", f"{PIN}/tests",
+                      [(f"ERROR {DECO_ID}", KNOWN)], _baseline_rows(run))
+    with _RA(RA_STD, counts):
+        rc, rec, out = _diff(run, known)
+        assert (rc, rec["status"]) == (0, "PASS"), out
+        assert rec["run_anyway"]["still_failing"] == [f"ERROR {DECO_ID}"]
+        assert f"ERROR {DECO_ID}" not in rec["fixed"], out
+        rc, rec, out = _diff(run, known, "--emit-whitelist",
+                             str(_default_pair()[0]), install=False)
+        assert rc == 0, out
+        assert f"ERROR {DECO_ID}" in _default_pair()[0].read_text(), out
+        # on a clean run the entry is not FIXED by the normal pass's skip
+        rc, rec, out = _diff(base / "run-on", known)
+        assert f"ERROR {DECO_ID}" not in rec["fixed"], out
+    # --emit-run-anyway refuses an erroring listed id
+    with _RA(RA_STD, counts):
+        before = _ra_paths()[0].read_bytes()
+        rc, rec, out = _diff(run, wl, "--emit-run-anyway", str(_ra_paths()[0]))
+        assert rc == 2 and "REFUSED --emit-run-anyway" in out, out
+        assert _ra_paths()[0].read_bytes() == before
+
+
+def test_ra1_emit_refuses_a_subtest_loss(rasetup):
+    """(fix 2) every id still 'passed', but subtests turned into skips."""
+    base, tree, wl, _ = rasetup
+    entries = RA_STD + [_ra_entry("test_subs", RA_SUBS)]
+    with _RA(entries, ""):
+        run0 = _run(tree, base / "run-subs-base", "base")
+    counts = _ra_counts_text(run0)
+    with _RA(entries, counts):
+        run = _run(tree, base / "run-subs-skip", "subskip")
+        rc, rec, out = _diff(run, wl)
+        assert (rc, rec["status"]) == (1, "REGRESSION"), out
+        assert any("SUBTESTS" in x for x in rec["run_anyway"]["coverage_lost"])
+        before = _ra_paths()[1].read_bytes()
+        rc, rec, out = _diff(run, wl, "--emit-run-anyway", str(_ra_paths()[0]))
+        assert rc == 2 and "REFUSED" in out, out
+        assert _ra_paths()[1].read_bytes() == before
+
+
+def test_ra1_emit_refuses_drift_unless_accepted(rasetup):
+    """(fix 2 / R5) drift is INCOMPLETE; the emit absorbs it only with the
+    flag, recorded in the csv header."""
+    base, tree, wl, counts = rasetup
+    drift = counts.replace("gated_test.py,2,2,2,0,0,0,0,0,0,0",
+                           "gated_test.py,2,2,2,0,0,0,0,0,0,1")
+    assert drift != counts
+    with _RA(RA_STD, drift):
+        run = _run(tree, base / "run-drift", "base")
+        rc, rec, out = _diff(run, wl)
+        assert (rc, rec["status"]) == (3, "INCOMPLETE"), out
+        assert rec["run_anyway"]["baseline_drift"], out
+        assert "BASELINE DRIFT" in rec["markdown"], out
+        rc, rec, out = _diff(run, wl, "--emit-run-anyway", str(_ra_paths()[0]))
+        assert rc == 2 and "--accept-baseline-drift" in out, out
+        rc, rec, out = _diff(run, wl, "--emit-run-anyway", str(_ra_paths()[0]),
+                             "--accept-baseline-drift")
+        assert rc == 0, out
+        assert "# BASELINE-DRIFT absorbed" in _ra_paths()[1].read_text()
+
+
+def test_ra1_emit_refuses_an_uncommitted_whitelist(rasetup):
+    """(fix 2) reference problems computed before the emit decision."""
+    base, tree, wl, counts = rasetup
+    with _RA(RA_STD, counts):
+        run = _run(tree, base / "run-uncommitted", "base")
+        _install(wl)
+        dwl = _default_pair()[0]
+        with open(dwl, "a") as f:
+            f.write("# an uncommitted edit\n")
+        try:
+            before = _ra_paths()[0].read_bytes()
+            rc, rec, out = _diff(run, wl, "--emit-run-anyway",
+                                 str(_ra_paths()[0]), install=False)
+            assert rc == 2 and "committed" in out, out
+            assert _ra_paths()[0].read_bytes() == before
+        finally:
+            _install(wl)
+
+
+def test_ra1_listed_file_outside_the_selection(rasetup):
+    """(fix 2 / R7d) a listed file the run did not select: INCOMPLETE outside
+    --smoke, and the emit refuses (no traceback)."""
+    base, tree, wl, counts = rasetup
+    other = f"{PIN}/tests/nosuch_test.py::G::test_x  # gate nosuch_test.py:3 " \
+            f"@jtu.run_on_devices(\"cpu\") | synthetic"
+    with _RA(RA_STD + [other], counts):
+        run = _run(tree, base / "run-unselected", "base")
+        rc, rec, out = _diff(run, wl)
+        assert (rc, rec["status"]) == (3, "INCOMPLETE"), out
+        assert any("not in the run's selection" in x
+                   for x in rec["incomplete"]), out
+        rc, rec, out = _diff(run, wl, "--emit-run-anyway", str(_ra_paths()[0]))
+        assert rc == 2 and "REFUSED" in out and "Traceback" not in out, out
+
+
+def test_ra1_emit_drops_no_metal_and_cpu_own(rasetup):
+    """(R7c) the two probe drops of --emit-run-anyway."""
+    base, tree, wl, counts = rasetup
+    for mode, why in (("cpuonly", "passed without touching the metal device"),
+                      ("cpumixed", "ran something on the CPU device of its "
+                                   "own")):
+        with _RA(RA_STD, counts):
+            run = _run(tree, base / f"run-emit-{mode}", mode)
+            rc, rec, out = _diff(run, wl, "--emit-run-anyway",
+                                 str(_ra_paths()[0]))
+            assert rc == 0, out
+            assert f"REMOVED {DECO_ID}: {why}" in out, out
+            assert "::G::test_deco" not in _ra_paths()[0].read_text()
+
+
+def test_ra1_non_default_reference_outside_smoke(rasetup):
+    """(fix 3) naming another list or table -- even a missing one -- never
+    switches the pin's own off outside --smoke."""
+    base, tree, wl, counts = rasetup
+    run = base / "run-off"                       # made without the pass
+    with _RA(RA_STD, counts):
+        rc, rec, out = _diff(run, wl)
+        assert (rc, rec["status"]) == (3, "INCOMPLETE"), out
+        for flag in ("--run-anyway", "--helpers"):
+            rc, rec, out = _diff(run, wl, flag, "/nonexistent/x.txt")
+            assert (rc, rec["status"]) == (3, "INCOMPLETE"), (flag, out)
+            assert any("not the pin's" in x for x in rec["incomplete"]), out
+
+
+def test_ra1_fixed_in_the_second_pass_leaves_the_whitelist(rasetup):
+    """(fix 4) a whitelisted listed id that passes is removed by
+    --emit-whitelist, so its later failure is a REGRESSION again."""
+    base, tree, wl, counts = rasetup
+    known = _write_wl(base / "pinned-RAF-failures.txt", f"{PIN}/tests",
+                      [(DECO_ID, KNOWN)], _baseline_rows(base / "run-on"))
+    with _RA(RA_STD, counts):
+        rc, rec, out = _diff(base / "run-on", known)
+        assert rec["run_anyway"]["fixed"] == [DECO_ID], out
+        rc, rec, out = _diff(base / "run-on", known, "--emit-whitelist",
+                             str(_default_pair()[0]), install=False)
+        assert rc == 0, out
+        assert f"REMOVED {DECO_ID}: FIXED in the run-anyway pass" in out, out
+        assert DECO_ID not in _default_pair()[0].read_text()
+        _commit_all(_GROOT[0], "regenerated")
+        run = _run(tree, base / "run-fixed-then-fail", "decofail")
+        rc, rec, out = _diff(run, None, install=False)
+        assert (rc, rec["status"]) == (1, "REGRESSION"), out
+
+
+def test_ra1_accepted_regression_is_named_everywhere(rasetup):
+    """(fix 6 / R4) a run-anyway failure carried on a sign-off."""
+    base, tree, wl, counts = rasetup
+    signoff = "ACCEPTED-REGRESSION: notes/x.md (Oleg, 2026-11-30)"
+    run = _run_ra(rasetup, "run-acc", "decofail", counts)
+    acc = _write_wl(base / "pinned-RAA-failures.txt", f"{PIN}/tests",
+                    [(DECO_ID, signoff)], _baseline_rows(run))
+    with _RA(RA_STD, counts):
+        rc, rec, out = _diff(run, acc)
+    assert (rc, rec["status"]) == (4, "REGRESSION-ACCEPTED"), out
+    want = {"id": DECO_ID, "signoff": "notes/x.md (Oleg, 2026-11-30)"}
+    assert rec["accepted_regressions"] == [want], out       # summary.py's
+    assert rec["run_anyway"]["accepted_regressions"] == [want], out
+    md = rec["markdown"]
+    assert "1 failing test(s) are carried" in md, md
+    assert "ACCEPTED REGRESSIONS: 1**" in md, md
+    assert md.count(DECO_ID) >= 2, md
+    assert "1 accepted regressions" in rec["headline"], rec["headline"]
+    # the headline counts the run-anyway failures too
+    with _RA(RA_STD, counts):
+        rc, rec, out = _diff(run, wl)
+    assert "1 new failures" in rec["headline"], rec["headline"]
+
+
+def _run_ra(rasetup, name, mode, counts, entries=None):
+    base, tree, wl, _ = rasetup
+    with _RA(RA_STD if entries is None else entries, counts):
+        return _run(tree, base / name, mode)
+
+
+def test_ra1_smoke_selecting_no_listed_file_reads_as_without(rasetup):
+    """(fix 7) with the list committed, a smoke whose filter selects no
+    listed file is exactly the run without a list."""
+    base, tree, wl, counts = rasetup
+
+    def smoke_run(out):
+        env = _clean_env(FAKE_MODE="base")
+        r = subprocess.run([sys.executable, str(_paths(_GROOT[0])[0]),
+                            str(out), "--tests", str(tree), "--python",
+                            sys.executable, "--filter", "beta_test.py"],
+                           capture_output=True, text=True, env=env,
+                           timeout=600)
+        assert r.returncode == 0, r.stdout + r.stderr
+        meta = json.loads((out / "run.json").read_text())
+        rec = {"identity": "feedface" * 8, "problems": [], "images": [],
+               "metallib": None,
+               "python": {"digest": "ab" * 32, "loader": "/fake/loader.py",
+                          "files": {}}}
+        meta.update(metaljax_plugin_path="/fake/x.dylib",
+                    metaljax_plugin_sha256="0" * 64, plugin_identity=rec,
+                    plugin_identity_end=rec)
+        (out / "run.json").write_text(json.dumps(meta))
+        return out
+    off = smoke_run(base / "smoke-off")
+    with _RA(RA_STD, counts):
+        on = smoke_run(base / "smoke-on")
+        assert json.loads((on / "run.json").read_text())["run_anyway"]
+        assert (on / "run_anyway_summary.csv").read_text().startswith("file,")
+        rc_on, rec_on, out_on = _diff(on, wl, "--smoke")
+    rc_off, rec_off, out_off = _diff(off, wl, "--smoke")
+    assert rec_on["status"] == rec_off["status"], (out_on, out_off)
+    assert "run_anyway" not in rec_on, out_on
+    norm = lambda m: re.sub(r"HEAD `[0-9a-f]+`", "HEAD", m.replace(
+        str(on), "X").replace(str(off), "X"))
+    assert norm(rec_on["markdown"]) == norm(rec_off["markdown"])
+
+
+def test_ra1_stacked_decorators_lift_only_the_listed_one(rasetup):
+    """(fix 8) a second, unlisted run_on_devices on the same def stays
+    truthful: the test skips, COVERAGE LOST."""
+    entries = RA_STD + [_ra_entry("test_stacked", RA_STACK)]
+    rc, rec, out, run = _ra_case(rasetup, "run-stacked", entries=entries)
+    assert (rc, rec["status"]) == (1, "REGRESSION"), out
+    g = json.loads((run / R.ra_gates_name("gated_test.py")).read_text())
+    t = g["tests"][_id("G::test_stacked", "gated_test.py")]
+    assert [x["devices"] for x in t["admitted"]] == [["cpu"]], t
+    assert t["admitted"][0]["listed_devices"] == ["cpu"], t
+    assert [x["devices"] for x in t["refused"]] == [["gpu"]], t
+    assert any("test_stacked" in x and "['gpu']" in x
+               for x in rec["run_anyway"]["coverage_lost"]), \
+        rec["run_anyway"]["coverage_lost"]
+
+
+@pytest.mark.parametrize("what", ["errors", "origins"])
+def test_ra1_probe_failures_fail_closed(rasetup, what):
+    """(fix 9) probe errors, or a CPU count its origins do not explain."""
+    def mutate(run):
+        p = run / R.ra_gates_name("gated_test.py")
+        d = json.loads(p.read_text())
+        t = d["tests"][DECO_ID]
+        if what == "errors":
+            t["probe_errors"] = ["origin: RuntimeError('x')"]
+        else:
+            t["compiles"]["cpu"] = 1          # no origin recorded for it
+        p.write_text(json.dumps(d))
+    rc, rec, out, run = _ra_case(rasetup, f"run-probe-{what}", mutate=mutate)
+    assert (rc, rec["status"]) == (3, "INCOMPLETE"), out
+    assert DECO_ID in rec["run_anyway"]["probe_unverified"], out
+    # and an origin the plugin could not compute counts as the test's own
+    D = _load("jsd_probe", _paths(_GROOT[0])[1])
+    for kind in ("compiles", "transfers"):
+        assert D._ra_cpu_own({"origins": {kind: {"cpu": {"unknown": 1}}}})
+
+
+@pytest.mark.parametrize("what", ["patch_error", "listed", "stray",
+                                  "extra_id"])
+def test_ra1_gates_record_integrity(rasetup, what):
+    """(R6) the lever's own record must match the pass."""
+    unl = _id("G::test_unlisted", "gated_test.py")
+
+    def mutate(run):
+        p = run / R.ra_gates_name("gated_test.py")
+        d = json.loads(p.read_text())
+        if what == "patch_error":
+            d["patch_error"] = "ImportError('x')"
+        elif what == "listed":
+            d["listed"] = d["listed"][:1]
+        elif what == "stray":
+            d["tests"][unl] = {"admitted": [{"site": "x", "kind": "call",
+                                             "devices": ["cpu"]}]}
+        else:
+            o = run / R.ra_outcomes_name("gated_test.py")
+            rec = json.loads(o.read_text())
+            rec["reports"].append({"cat": "passed", "id": unl,
+                                   "when": "call", "sub": False})
+            o.write_text(json.dumps(rec))
+            lg = run / R.ra_log_name("gated_test.py")
+            lines = lg.read_text().splitlines()
+            k = max(n for n, l in enumerate(lines)
+                    if R.FINAL_RE.match(l.strip()))
+            lines[k] = lines[k].replace("2 passed", "3 passed")
+            lg.write_text("\n".join(lines) + "\n")
+            sm = run / "run_anyway_summary.csv"
+            sm.write_text(sm.read_text().replace("gated_test.py,2,",
+                                                 "gated_test.py,3,"))
+        p.write_text(json.dumps(d))
+    rc, rec, out, run = _ra_case(rasetup, f"run-integrity-{what}",
+                                 mutate=mutate)
+    assert (rc, rec["status"]) == (3, "INCOMPLETE"), out
+    want = {"patch_error": "could not install its lever",
+            "listed": "another id list", "stray": "admitted a gate for",
+            "extra_id": "ran 1 unlisted test"}[what]
+    assert any(want in x for x in rec["incomplete"]), out
+
+
+def test_ra1_xfailed_listed_test_is_executed(rasetup):
+    """(M25) an expected failure in the second pass is not a new failure."""
+    entries = RA_STD + [_ra_entry("test_xfail", RA_XFAIL)]
+    rc, rec, out, run, _ = _ra_self(rasetup, "run-xfail", entries)
+    assert (rc, rec["status"]) == (0, "PASS"), out
+    assert rec["run_anyway"]["test_totals"]["xfailed"] == 1, out
+
+
+def test_ra1_baseline_without_a_row_for_a_listed_file(rasetup):
+    """(item 20) a listed file with no row reads INCOMPLETE, not smoke."""
+    base, tree, wl, counts = rasetup
+    header = counts.splitlines()[0] + "\n"
+    rc, rec, out, run = _ra_case(rasetup, "run-norow", counts=header)
+    assert (rc, rec["status"]) == (3, "INCOMPLETE"), out
+    assert any("gated_test.py: no baseline row" in x
+               for x in rec["incomplete"]), out
+
+
+def test_ra1_runner_override_and_comment_only_list(rasetup, tmp_path):
+    """(R7a, R7e) --run-anyway LIST is the list the runner records; a list
+    of comments only records nothing."""
+    base, tree, wl, counts = rasetup
+    other = tmp_path / "other-run-anyway.txt"
+    other.write_text("# other\n" + "".join(e + "\n" for e in RA_STD[:1]))
+    env = _clean_env(FAKE_MODE="base")
+    runner = _paths(_GROOT[0])[0]
+    out = tmp_path / "run-override"
+    r = subprocess.run([sys.executable, str(runner), str(out), "--tests",
+                        str(tree), "--python", sys.executable, "--run-anyway",
+                        str(other)], capture_output=True, text=True, env=env,
+                       timeout=600)
+    assert r.returncode == 0, r.stdout + r.stderr
+    m = json.loads((out / "run.json").read_text())
+    assert m["run_anyway"]["list"] == str(other.resolve())
+    assert m["run_anyway"]["sha256"] == R.sha256(other)
+    assert m["run_anyway"]["n_ids"] == 1
+    with _RA(["# nothing listed"]):
+        out2 = _run(tree, tmp_path / "run-comments", "base")
+    assert "run_anyway" not in json.loads((out2 / "run.json").read_text())
+    assert not (out2 / "run_anyway_summary.csv").exists()
+
+
+HELPGATED = '''
+import unittest
+from jax._src import mj_synthetic_helper as h
+import jax._src.test_util as jtu
+jtu._get_device_tags = lambda: {"metal"}
+
+class H(unittest.TestCase):
+    @jtu.run_on_devices("cpu")
+    def test_h(self):
+        from jax._src import compiler
+        class B:
+            platform = "metal"
+        try:
+            compiler.compile_or_get_cached(B(), None, None, None, None, None)
+        except Exception:
+            pass
+        self.assertEqual(h.VALUE, 41)
+'''
+
+
+def test_ra1_helpers_reach_the_second_pass(rasetup, tmp_path):
+    """(R7b) a file in both tables gets its helpers in the second pass too."""
+    tree = _make_tree(tmp_path, PIN, {"helpgated_test.py": HELPGATED})
+    srcdir = tree.parent / "jax" / "_src"
+    srcdir.mkdir(parents=True)
+    (srcdir / "mj_synthetic_helper.py").write_text(HELPER_SRC)
+    table = ("helpgated_test.py\tjax._src.mj_synthetic_helper\tsynthetic\n")
+    hid = _id("H::test_h", "helpgated_test.py")
+    line = next(n for n, l in enumerate(HELPGATED.split("\n"), 1)
+                if "run_on_devices" in l)
+    entry = (f"{hid}  # gate helpgated_test.py:{line} "
+             f"@jtu.run_on_devices(\"cpu\") | synthetic")
+    with _RA([entry], helpers=table):
+        run = _run(tree, tmp_path / "run", "base")
+    o = R.load_outcomes(run / R.ra_outcomes_name("helpgated_test.py"))
+    assert o["tests"] == {hid: "passed"}, o
+    h = json.loads((run / "helpgated_test.run-anyway.helpers.json")
+                   .read_text())
+    assert h["modules"]["jax._src.mj_synthetic_helper"]["imported"]
+
+
+def test_ra1_installed_has_unknown_never_injects(tmp_path, monkeypatch):
+    """(fix 11) a failed probe is 'unknown': not injected, recorded."""
+    monkeypatch.setattr(R, "PY", tmp_path / "no-such-python")
+    assert R.installed_has(["jax._src.x"]) == {"jax._src.x": None}
+    tree = _make_tree(tmp_path, PIN, {"a_test.py": BETA})
+    (tree.parent / "jax" / "_src").mkdir(parents=True)
+    (tree.parent / "jax" / "_src" / "x.py").write_text("V = 1\n")
+    rec = R.resolve_helpers({"files": {"a_test.py": ["jax._src.x"]},
+                             "reasons": {}, "malformed": []},
+                            tree, [Path("a_test.py")])
+    assert rec["a_test.py"]["jax._src.x"]["injected"] is False
+    assert "unknown" in rec["a_test.py"]["jax._src.x"]["why"]
+    # the finder defers to an installed module even when it is mapped
+    monkeypatch.setenv("MJ_HELPER_MODULES",
+                       json.dumps({"json.decoder": str(tree / "x.py")}))
+    H = _load("mj_helpers_t", ROOT / "scripts" / "pytest_plugin" /
+              "mj_helpers.py")
+    try:
+        assert H._HelperFinder().find_spec("json.decoder") is None
+        assert "json.decoder" in H._DEFERRED
+    finally:
+        sys.meta_path[:] = [f for f in sys.meta_path
+                            if type(f).__name__ != "_HelperFinder"]
+
+
+# ---- run-anyway, review round 2 (2026-11-30) ------------------------------
+
+@pytest.mark.parametrize("what", ["list-deleted", "list-comments",
+                                  "baseline-deleted", "helpers-deleted"])
+@pytest.mark.parametrize("which", ["run-off", "run-on"])
+def test_ra2_pin_files_always_pinned_by_content(rasetup, what, which):
+    """(J2) deleting or emptying a committed pin file (uncommitted) never
+    switches the second pass off silently: INCOMPLETE, on a run that made
+    no second pass and on one that did."""
+    base, tree, wl, counts = rasetup
+    table = "beta_test.py\tjax._src.test_util\tsynthetic\n"
+    lst, cnt, hlp = _ra_paths()
+    with _RA(RA_STD, counts, helpers=table if what == "helpers-deleted"
+             else None):
+        _install(wl)
+        run = _run(tree, base / f"run-j2-{what}-{which}",
+                   "base") if which == "run-on" else base / "run-off"
+        if what == "list-deleted":
+            lst.unlink()
+        elif what == "list-comments":
+            lst.write_text("# nothing listed any more\n")
+        elif what == "baseline-deleted":
+            cnt.unlink()
+        else:
+            hlp.unlink()
+        rc, rec, out = _diff(run, wl, install=False)
+        assert (rc, rec["status"]) == (3, "INCOMPLETE"), out
+        name = {"list-deleted": "run_anyway", "list-comments": "run_anyway",
+                "baseline-deleted": "run_anyway_baseline",
+                "helpers-deleted": "helpers"}[what]
+        assert rec["references"][name]["problem"], rec["references"]
+
+
+def test_ra2_summary_requires_the_run_anyway_references(tmp_path, groot,
+                                                         rasetup):
+    """(J2) once HEAD holds the list, a jax record without its pinned
+    references is not a consistent gate."""
+    base, tree, wl, counts = rasetup
+    with _RA(RA_STD, counts):
+        gd = _gate_dir(tmp_path, "a" * 64)
+        js = json.loads((gd / "jax_suite.json").read_text())
+        head = _git(groot, "rev-parse", "HEAD").strip()   # judged here
+        for r in js["references"].values():
+            r["head"] = head
+        (gd / "jax_suite.json").write_text(json.dumps(js))
+        r = _summary(gd)
+        assert r.returncode == 3 and "run_anyway" in r.stdout, r.stdout
+
+
+def test_ra2_error_entry_of_a_listed_id_is_fixed_and_removed(rasetup):
+    """(J1, J6) an 'ERROR <listed id>' whose test now runs clean is FIXED,
+    counted in the headline, and removed by --emit-whitelist."""
+    base, tree, wl, counts = rasetup
+    run = base / "run-on"
+    known = _write_wl(base / "pinned-RAJ1-failures.txt", f"{PIN}/tests",
+                      [(f"ERROR {DECO_ID}", KNOWN)], _baseline_rows(run))
+    with _RA(RA_STD, counts):
+        rc, rec, out = _diff(run, known)
+        assert (rc, rec["status"]) == (0, "PASS"), out
+        assert rec["run_anyway"]["fixed"] == [f"ERROR {DECO_ID}"], out
+        assert rec["run_anyway_fixed"] == [f"ERROR {DECO_ID}"], out
+        assert "1 fixed (run-anyway pass included)" in rec["headline"]
+        rc, rec, out = _diff(run, known, "--emit-whitelist",
+                             str(_default_pair()[0]), install=False)
+        assert rc == 0, out
+        assert f"REMOVED ERROR {DECO_ID}: FIXED in the run-anyway pass" in out
+        assert DECO_ID not in _default_pair()[0].read_text()
+
+
+def test_ra2_whitelisted_failure_that_now_xfails_is_not_ignored(rasetup):
+    """(J1) like judge()'s skipped_now: coverage lost, not FIXED."""
+    base, tree, wl, _ = rasetup
+    xid = _id("G::test_xfail", "gated_test.py")
+    entries = RA_STD + [_ra_entry("test_xfail", RA_XFAIL)]
+    with _RA(entries, ""):
+        run = _run(tree, base / "run-j1-xfail", "base")
+    counts = _ra_counts_text(run)
+    known = _write_wl(base / "pinned-RAX-failures.txt", f"{PIN}/tests",
+                      [(xid, KNOWN)], _baseline_rows(run))
+    with _RA(entries, counts):
+        rc, rec, out = _diff(run, known)
+    assert (rc, rec["status"]) == (1, "REGRESSION"), out
+    assert any("test_xfail" in x and "not verified fixed" in x
+               for x in rec["run_anyway"]["coverage_lost"]), out
+    assert xid not in rec["run_anyway"]["fixed"], out
+
+
+def test_ra2_fixed_only_after_the_probe_checks(rasetup):
+    """(J3) a whitelisted listed id that passes without touching Metal is
+    not FIXED, and --emit-whitelist keeps its entry."""
+    base, tree, wl, counts = rasetup
+    run = _run_ra(rasetup, "run-j3-cpuonly", "cpuonly", counts)
+    known = _write_wl(base / "pinned-RAJ3-failures.txt", f"{PIN}/tests",
+                      [(DECO_ID, KNOWN)], _baseline_rows(run))
+    with _RA(RA_STD, counts):
+        rc, rec, out = _diff(run, known)
+        assert rec["run_anyway"]["fixed"] == [], out
+        assert rec["run_anyway"]["no_metal"] == [DECO_ID], out
+        rc, rec, out = _diff(run, known, "--emit-whitelist",
+                             str(_default_pair()[0]), install=False)
+        assert DECO_ID in _default_pair()[0].read_text(), out
+
+
+def test_ra2_emit_refuses_a_helper_incomplete(rasetup):
+    """(J4) the step's helper judgment blocks --emit-run-anyway too."""
+    base, tree, wl, counts = rasetup
+    run = _run_ra(rasetup, "run-j4", "base", counts)        # no helpers
+    table = "beta_test.py\tjax._src.mj_none\tsynthetic\n"
+    with _RA(RA_STD, counts, helpers=table):
+        rc, rec, out = _diff(run, wl)
+        assert (rc, rec["status"]) == (3, "INCOMPLETE"), out
+        before = _ra_paths()[0].read_bytes()
+        rc, rec, out = _diff(run, wl, "--emit-run-anyway",
+                             str(_ra_paths()[0]), install=False)
+        assert rc == 2 and "REFUSED --emit-run-anyway" in out, out
+        assert _ra_paths()[0].read_bytes() == before
+
+
+@pytest.mark.parametrize("field", ["probe", "patched"])
+def test_ra2_gates_record_without_probe_or_lever(rasetup, field):
+    """(J5) a record without the probe (or the lever) cannot vouch."""
+    def mutate(run):
+        p = run / R.ra_gates_name("gated_test.py")
+        d = json.loads(p.read_text())
+        d[field] = False
+        for t in d["tests"].values():
+            t["compiles"], t["transfers"] = {"cpu": 5}, {}
+        p.write_text(json.dumps(d))
+    rc, rec, out, run = _ra_case(rasetup, f"run-j5-{field}", mutate=mutate)
+    assert (rc, rec["status"]) == (3, "INCOMPLETE"), out
+    assert any(f"{field}=False" in x for x in rec["incomplete"]), out
+
+
+def test_ra2_first_baseline_of_a_committed_list(rasetup):
+    """(T1) pin-move step 3: a committed list without its csv reads
+    INCOMPLETE, and --emit-run-anyway writes the csv (rc 0)."""
+    base, tree, wl, _ = rasetup
+    lst, cnt, _h = _ra_paths()
+    with _RA(RA_STD):
+        assert not cnt.exists()
+        run = _run(tree, base / "run-t1", "base")
+        rc, rec, out = _diff(run, wl)
+        assert (rc, rec["status"]) == (3, "INCOMPLETE"), out
+        rc, rec, out = _diff(run, wl, "--emit-run-anyway", str(lst),
+                             install=False)
+        assert rc == 0, out
+        assert cnt.read_text().count("gated_test.py,") == 1, cnt.read_text()
+        _commit_all(_GROOT[0], "first baseline")
+        # the emit rewrote the list (its provenance line): the next gate run
+        # judges against the committed pair of list + csv
+        run2 = _run(tree, base / "run-t1-after", "base")
+        rc, rec, out = _diff(run2, wl, install=False)
+        assert (rc, rec["status"]) == (0, "PASS"), out
+    # an uncommitted list is still refused
+    with _RA(RA_STD):
+        lst.write_text(lst.read_text() + "# an edit\n")
+        rc, rec, out = _diff(base / "run-t1", wl, "--emit-run-anyway",
+                             str(lst), install=False)
+        assert rc == 2, out
+
+
+@pytest.mark.parametrize("test,line", [("test_dup", "RA_DUP"),
+                                       ("test_alias", "RA_ALIAS")])
+def test_ra2_second_gate_with_the_same_list_stays_truthful(rasetup, test,
+                                                          line):
+    """(T5, L1-a) two run_on_devices("cpu") on one def, one listed: the
+    same-line guard (test_dup: nothing admitted) and the once-per-site rule
+    (test_alias: the alias is invisible to the line parser) keep it
+    skipped, with a refusal recorded."""
+    entries = RA_STD + [_ra_entry(test, globals()[line])]
+    rc, rec, out, run = _ra_case(rasetup, f"run-t5-{test}", entries=entries)
+    assert (rc, rec["status"]) == (1, "REGRESSION"), out
+    g = json.loads((run / R.ra_gates_name("gated_test.py")).read_text())
+    t = g["tests"][_id(f"G::{test}", "gated_test.py")]
+    assert t["refused"], t
+    if test == "test_dup":
+        assert t["admitted"] == [], t
+    else:
+        assert len(t["admitted"]) == 1, t
+        assert t["refused"][0]["why"].startswith(
+            "listed site already admitted"), t
+    o = R.load_outcomes(run / R.ra_outcomes_name("gated_test.py"))
+    assert o["tests"][_id(f"G::{test}", "gated_test.py")] == "skipped"
+
+
+@pytest.mark.parametrize("how", ["concurrent", "unmarked"])
+def test_ra2_double_admission_in_a_record_is_incomplete(rasetup, how):
+    """(L1-a, L3-2) the judge reads a decorator admission made while
+    another of the same site was active -- marked concurrent, or, from a
+    record without the marker, the site admitted twice -- as INCOMPLETE."""
+    def mutate(run):
+        p = run / R.ra_gates_name("gated_test.py")
+        d = json.loads(p.read_text())
+        t = d["tests"][DECO_ID]
+        a = dict(t["admitted"][0])
+        if how == "concurrent":
+            a["concurrent"] = True
+            t["admitted"] = t["admitted"] + [a]
+        else:
+            a.pop("concurrent", None)
+            t["admitted"] = [a, dict(a)]
+        p.write_text(json.dumps(d))
+    rc, rec, out, run = _ra_case(rasetup, f"run-l1a-{how}", mutate=mutate)
+    assert (rc, rec["status"]) == (3, "INCOMPLETE"), out
+    assert any("more than once" in x for x in rec["incomplete"]), out
+
+
+def test_ra2_unknown_platform_is_unverified(rasetup):
+    """(L2-a) work on a platform the probe could not read."""
+    D = _load("jsd_l2a", _paths(_GROOT[0])[1])
+    g = {"compiles": {"metal": 1}, "transfers": {"?": 1},
+         "origins": {"transfers": {"?": {"jax": 1}}}}
+    assert D._ra_probe_unverified(g)
+    assert D._ra_probe_unverified({"compiles": {"metal": 1}}) is None
+
+
+def test_ra2_helper_finder_defers_a_top_level_module(tmp_path, monkeypatch):
+    """(L4-a) a top-level name the environment provides is not shadowed."""
+    (tmp_path / "x.py").write_text("V = 1\n")
+    monkeypatch.setenv("MJ_HELPER_MODULES",
+                       json.dumps({"json": str(tmp_path / "x.py")}))
+    H = _load("mj_helpers_l4a", ROOT / "scripts" / "pytest_plugin" /
+              "mj_helpers.py")
+    try:
+        assert H._HelperFinder().find_spec("json") is None
+        assert "json" in H._DEFERRED
+    finally:
+        sys.meta_path[:] = [f for f in sys.meta_path
+                            if type(f).__name__ != "_HelperFinder"]
+
+
+def test_ra2_pin_move_sequence_of_item_5a(tmp_path, rasetup):
+    """(T1) notes/jax-0.12-pin.md item 5a, walked end to end in a scratch
+    gate root whose pin is a fake second one: (1) hand-written list
+    committed; (2) gate run; the pair bootstrapped and committed; the step
+    then reads INCOMPLETE for the missing run-anyway baseline only; (3)
+    --emit-run-anyway writes the baseline; (4) committed, the next gate run
+    PASSes."""
+    pin2 = "jax-v0.12.0.2"
+    root = _make_gateroot(tmp_path / "g2")
+    rn = root / "scripts" / "run_jax_tests.py"
+    rn.write_text(rn.read_text().replace(f'PIN_DIR = "{PIN}"',
+                                         f'PIN_DIR = "{pin2}"'))
+    _commit_all(root, "a fake second pin")
+    tree = _make_tree(tmp_path, pin2, {"gated_test.py": GATED,
+                                       "beta_test.py": BETA,
+                                       "fail_test.py": "def test_f():\n"
+                                       "    assert False, 'a normal-pass "
+                                       "failure of the new tree'\n"})
+    data = root / "notes" / "data"
+    lst = data / "pinned-0.12.0.2-run-anyway.txt"
+    lst.write_text("# hand re-keyed list (step 1)\n" + "".join(
+        e.replace(f"{PIN}/tests", f"{pin2}/tests") + "\n" for e in RA_STD))
+    _commit_all(root, "step 1: the hand-written list")
+
+    def gate_run(name):
+        out = _run(tree, tmp_path / name, "base", root=root)
+        m = json.loads((out / "run.json").read_text())
+        m["versions"] = ["0.12.0.2", "0.12.0.2"] + (m.get("versions") or
+                                                     [])[2:]
+        (out / "run.json").write_text(json.dumps(m))
+        return out
+
+    def diff(run, *extra):
+        js = run.parent / (run.name + f"-{len(extra)}.json")
+        js.unlink(missing_ok=True)
+        r = subprocess.run([sys.executable, str(root / "scripts" / "release"
+                                                / "jax_suite_diff.py"),
+                            str(run), "--json", str(js), *extra],
+                           capture_output=True, text=True, env=_clean_env(),
+                           timeout=600)
+        rec = json.loads(js.read_text()) if js.exists() else {}
+        return r.returncode, rec, r.stdout + r.stderr
+
+    run = gate_run("pm-run1")                                  # step 2
+    old = tmp_path / "pinned-0.12.0.1-failures.txt"
+    old.write_text("# the previous pin's (empty) whitelist\n")
+    wl2 = data / "pinned-0.12.0.2-failures.txt"
+    rc, rec, out = diff(run, "--emit-whitelist", str(wl2), "--bootstrap",
+                        "--previous", str(old))
+    assert rc == 0, out
+    _commit_all(root, "the bootstrapped pair")
+    # the bootstrap wrote the new tree's failure UNCLASSIFIED: REGRESSION,
+    # and step 3 is refused until every entry is classed (item 5)
+    rc, rec, out = diff(run)
+    assert (rc, rec["status"]) == (1, "REGRESSION"), out
+    rc, rec, out = diff(run, "--emit-run-anyway", str(lst))
+    assert rc == 2 and "REFUSED" in out, out
+    wl2.write_text(re.sub(r"# UNCLASSIFIED[^\n]*", f"# {KNOWN}",
+                          wl2.read_text()))
+    _commit_all(root, "the pair, every entry classed and reviewed")
+    rc, rec, out = diff(run)
+    assert (rc, rec["status"]) == (3, "INCOMPLETE"), out
+    assert rec["incomplete"] and all(
+        "run-anyway baseline" in x for x in rec["incomplete"]), \
+        rec["incomplete"]
+    rc, rec, out = diff(run, "--emit-run-anyway", str(lst))    # step 3
+    assert rc == 0, out
+    assert (data / "pinned-0.12.0.2-run-anyway-counts.csv").exists()
+    _commit_all(root, "step 4: list + baseline, reviewed")     # step 4
+    rc, rec, out = diff(gate_run("pm-run2"))
+    assert (rc, rec["status"]) == (0, "PASS"), out
+
+
+# ---- run-anyway, review round 3 (2026-11-30) ------------------------------
+
+def _ra_self_pass(rasetup, name, entries, mode="base"):
+    rc, rec, out, run, _ = _ra_self(rasetup, name, entries, mode)
+    return rc, rec, out, run
+
+
+def test_ra3_in_body_gate_evaluated_twice_passes(rasetup):
+    """(L3-1) an in-body gate admitted each time its line runs is healthy."""
+    e = _ra_entry("test_body_twice", RA_TWICE_BODY,
+                  text='test_device_matches(["cpu", "gpu"])')
+    rc, rec, out, run = _ra_self_pass(rasetup, "run-l31", RA_STD + [e])
+    assert (rc, rec["status"]) == (0, "PASS"), out
+    g = json.loads((run / R.ra_gates_name("gated_test.py")).read_text())
+    t = g["tests"][_id("G::test_body_twice", "gated_test.py")]
+    assert [x["kind"] for x in t["admitted"]] == ["call", "call"], t
+
+
+def test_ra3_sequential_reevaluation_is_admitted(rasetup):
+    """(L3-2) a wrapper that calls the test function twice evaluates the
+    listed gate twice in sequence: both admitted, the test passes; the
+    nested alias case stays refused (test_ra2_second_gate_...)."""
+    e = _ra_entry("test_twocalls", RA_TWOCALLS)
+    rc, rec, out, run = _ra_self_pass(rasetup, "run-l32", RA_STD + [e])
+    assert (rc, rec["status"]) == (0, "PASS"), out
+    g = json.loads((run / R.ra_gates_name("gated_test.py")).read_text())
+    t = g["tests"][_id("G::test_twocalls", "gated_test.py")]
+    assert len(t["admitted"]) == 2 and not t["refused"], t
+    assert all(x["concurrent"] is False for x in t["admitted"]), t
+
+
+def test_ra3_memory_space_put_is_not_unknown_work(rasetup):
+    """(L3-3) a device_put to a jax.memory.Space is not counted as '?'."""
+    e = _ra_entry("test_memspace", RA_MEMSPACE)
+    rc, rec, out, run = _ra_self_pass(rasetup, "run-l33", RA_STD + [e])
+    assert (rc, rec["status"]) == (0, "PASS"), out
+    g = json.loads((run / R.ra_gates_name("gated_test.py")).read_text())
+    t = g["tests"][_id("G::test_memspace", "gated_test.py")]
+    assert "?" not in t["transfers"], t
+    # and an unknown platform's INCOMPLETE says what to do
+    D = _load("jsd_l33", _paths(_GROOT[0])[1])
+    why = D._ra_probe_unverified({"transfers": {"?": 1},
+                                  "origins": {"transfers": {"?": {"jax": 1}}}})
+    assert "first_stack" in why and "drop the id" in why, why
+
+
+def test_ra3_two_listed_ids_on_one_decorator_site(rasetup):
+    """(L3-4a) the active-admission rule is per test: two parameterized ids
+    sharing one decorator site are both admitted and pass."""
+    ids = [f"{PIN}/tests/gated_test.py::P::test_param{k}" for k in (0, 1)]
+    entries = RA_STD + [f"{i}  # gate gated_test.py:{RA_PARAM} "
+                        f"@jtu.run_on_devices(\"cpu\") | synthetic"
+                        for i in ids]
+    rc, rec, out, run = _ra_self_pass(rasetup, "run-l34a", entries)
+    assert (rc, rec["status"]) == (0, "PASS"), out
+    o = R.load_outcomes(run / R.ra_outcomes_name("gated_test.py"))
+    assert all(o["tests"][i] == "passed" for i in ids), o["tests"]
+
+
+def test_ra3_error_entry_still_erroring_is_kept(rasetup):
+    """(L3-4b) a whitelisted 'ERROR <listed id>' whose call passes and whose
+    teardown still errors is not FIXED, and --emit-whitelist keeps it."""
+    base, tree, wl, counts = rasetup
+    run = _run_ra(rasetup, "run-l34b", "tderr", counts)
+    known = _write_wl(base / "pinned-RAL34-failures.txt", f"{PIN}/tests",
+                      [(f"ERROR {DECO_ID}", KNOWN)], _baseline_rows(run))
+    with _RA(RA_STD, counts):
+        rc, rec, out = _diff(run, known)
+        assert (rc, rec["status"]) == (0, "PASS"), out
+        assert rec["run_anyway_fixed"] == [], out
+        rc, rec, out = _diff(run, known, "--emit-whitelist",
+                             str(_default_pair()[0]), install=False)
+        assert rc == 0 and "REMOVED" not in out, out
+        assert f"ERROR {DECO_ID}" in _default_pair()[0].read_text()
+
+
+def test_ra3_summary_keys_on_the_judged_head(tmp_path, groot, rasetup):
+    """(G1) the run-anyway references are required of a record only when
+    the HEAD it was judged at held the list."""
+    base, tree, wl, counts = rasetup
+    before = _git(groot, "rev-parse", "HEAD").strip()
+    with _RA(RA_STD, counts):
+        after = _git(groot, "rev-parse", "HEAD").strip()
+        for head, want in ((before, 0), (after, 3)):
+            gd = _gate_dir(tmp_path / head[:8], "a" * 64)
+            js = json.loads((gd / "jax_suite.json").read_text())
+            for r in js["references"].values():
+                r["head"] = head
+            (gd / "jax_suite.json").write_text(json.dumps(js))
+            r = _summary(gd)
+            assert r.returncode == want, (head, r.stdout)

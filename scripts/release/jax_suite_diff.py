@@ -9,6 +9,10 @@
         [--emit-whitelist NEW.txt [--accept-coverage-drop FILE]...
                                   [--accept-baseline-drift]]
         [--emit-whitelist NEW.txt --bootstrap --previous OLD-PIN.txt]
+        [--run-anyway notes/data/pinned-<pin>-run-anyway.txt]
+        [--helpers notes/data/pinned-<pin>-test-helpers.tsv]
+        [--emit-run-anyway notes/data/pinned-<pin>-run-anyway.txt
+                           [--accept-baseline-drift]]
 
 <run-outdir> is what scripts/run_jax_tests.py wrote (run.json, selection.txt,
 per test file a .log and an .outcomes.json, summary.csv).  The pin -- which
@@ -118,6 +122,37 @@ Verdict (release rule 2: never PASS over a regression):
               status and exit code; the report names every such id.
   PASS        none of the above.
 
+RUN-ANYWAY PASS (2026-11-30; run_jax_tests.py header).  With the pin's list
+(--run-anyway, default notes/data/pinned-<pin>-run-anyway.txt, its baseline
+the sibling -run-anyway-counts.csv; another file only with --smoke, both
+committed like the pair) the second pass is judged as strictly as the
+normal one, and folded into the step's status, headline and
+accepted_regressions:
+  REGRESSION  a listed id that fails, or errors (setup, teardown or
+              collection), and is not whitelisted with a vetted class
+              (UNCLASSIFIED / MALFORMED: unvetted); a listed id not
+              collected, or collected and skipped; a listed file executing
+              fewer tests or subtests than its baseline row.
+  INCOMPLETE  a selected listed file without its log, outcomes, gates
+              record or csv row (or with records that disagree); the run's
+              list sha256 not this list's; a malformed, duplicate or
+              foreign entry; a listed file outside a non-smoke selection;
+              an id the normal pass now runs; one that touched no metal
+              device, or ran something on the CPU device of its own; one
+              the probe cannot vouch for (probe errors, or CPU work with no
+              recorded origin); the plugin's record not matching the pass
+              (patch error, another id list, an admission or a test for an
+              unlisted id); baseline drift, a missing baseline or row, stale
+              rows; a run that made the pass judged without a list.
+  REGRESSION-ACCEPTED  a listed id failing under ACCEPTED-REGRESSION.
+The helper table (--helpers, default notes/data/pinned-<pin>-test-helpers.tsv)
+must match the run's "helpers" record, else INCOMPLETE.  No list and no
+table, or a smoke run selecting no listed file: exactly the verdict and
+output without this feature.  --emit-run-anyway regenerates the list and its
+baseline (drops: ids gone, run upstream, without metal, with their own CPU
+work; refuses everything else the gate would flag, drift unless
+--accept-baseline-drift, recorded in the csv).
+
 FIXED -- a whitelisted FAILED id whose own report is PASSED (or XPASS) with no
 failed AND no skipped subtest, a whitelisted "ERROR <id>" that ran without an error, a
 whitelisted collection error whose file now collects -- never fails the
@@ -125,7 +160,7 @@ gate: listed for removal from the whitelist when Oleg approves the release.
 Ids of incomplete files are reported as unverified, never as fixed.
 
 Exit: 0 PASS, 1 REGRESSION, 3 INCOMPLETE, 4 REGRESSION-ACCEPTED,
-2 harness/usage error or a refused --emit-whitelist.
+2 harness/usage error or a refused --emit-whitelist / --emit-run-anyway.
 
 --emit-whitelist NEW.txt regenerates the whitelist (annotations carried over
 by id) AND its per-file baseline (<stem minus -failures>-counts.csv, test-
@@ -185,6 +220,10 @@ PI = _load("plugin_identity", ROOT / "scripts" / "release" /
            "plugin_identity.py")
 PIN_VERSION = R.PIN_DIR.removeprefix("jax-v")
 DEFAULT_WHITELIST = ROOT / "notes" / "data" / f"pinned-{PIN_VERSION}-failures.txt"
+# the run-anyway list (its baseline: ra_counts_path_for) and the helper
+# table, derived from the same pin (run_jax_tests.DEFAULT_*)
+DEFAULT_RUN_ANYWAY = R.DEFAULT_RUN_ANYWAY
+DEFAULT_HELPERS = R.DEFAULT_HELPERS
 
 EXIT = {"PASS": 0, "REGRESSION": 1, "INCOMPLETE": 3,
         "REGRESSION-ACCEPTED": 4}
@@ -210,6 +249,12 @@ def counts_path_for(whitelist):
     p = Path(whitelist)
     stem = p.name.removesuffix(".txt").removesuffix("-failures")
     return p.with_name(f"{stem}-counts.csv")
+
+
+def ra_counts_path_for(ra_list):
+    """pinned-<pin>-run-anyway.txt -> pinned-<pin>-run-anyway-counts.csv"""
+    p = Path(ra_list)
+    return p.with_name(p.name.removesuffix(".txt") + "-counts.csv")
 
 
 def entry_class(note):
@@ -377,12 +422,111 @@ def check_pin(meta, inc):
                    f"{R.PIN_DIR} says {PIN_VERSION!r}")
 
 
+def analyse_file(log, outcomes, row, have_csv, prefix, want_loader):
+    """One pytest process's records: its log (pytest's own text) and its
+    mj_outcomes record, cross-checked, plus its summary csv row.  ->
+    (problems, data) with data None when there is no log; data = {c (report
+    counts), tc (test-level counts), failed, errors, rc, p (parsed text), o
+    (load_outcomes or None)}."""
+    problems = []
+    if not log.exists():
+        return problems, None
+    p = R.parse_pytest_output(log.read_text(errors="replace"))
+    c = p["counts"]
+    o = R.load_outcomes(outcomes)
+    rc = int(row["rc"]) if row and row.get("rc") not in (None, "") else None
+    if not p["complete"]:
+        problems.append("no pytest final line (crash, timeout or "
+                        "truncated log)")
+    if p["unknown"]:
+        problems.append(f"unknown count words {p['unknown']}")
+    if row is None:
+        if have_csv:
+            problems.append("missing from summary.csv")
+    else:
+        for k in R.COLUMNS:
+            if k in row and int(row[k]) != c[k]:
+                problems.append(f"summary.csv {k}={row[k]} but the log "
+                                f"says {c[k]}")
+    if rc is not None:
+        if rc < 0:
+            problems.append(f"rc={rc} (timeout or signal)")
+        elif rc in (3, 4):
+            problems.append(f"rc={rc} (pytest internal/usage error)")
+        elif rc == 2 and c["errors"] == 0:
+            problems.append("rc=2 (interrupted) without a collection "
+                            "error")
+    n_fail_lines = len(p["failed_ids"]) + p["n_subfailed"]
+    if n_fail_lines != c["failed"]:
+        problems.append(f"pytest counted {c['failed']} failed but "
+                        f"listed {n_fail_lines}")
+    if len(p["error_ids"]) != c["errors"]:
+        problems.append(f"pytest counted {c['errors']} errors but "
+                        f"listed {len(p['error_ids'])}")
+    # the second source: exact ids and counts from the outcomes plugin
+    if o is None:
+        problems.append("no per-id outcomes record (.outcomes.json): "
+                        "PASSED ids and exact failing ids unknown")
+        failed, errors = set(p["failed_ids"]), set(p["error_ids"])
+        tc = file_counts(c)
+    else:
+        # report counts: pytest's final line counts every report,
+        # subtest reports included -- so does the record
+        for k in ("passed", "failed", "skipped", "errors", "xfailed",
+                  "xpassed", "subtests_passed"):
+            if o["counts"][k] != c[k]:
+                problems.append(f"outcomes plugin counts {k}="
+                                f"{o['counts'][k]}, pytest's final line "
+                                f"{c[k]}")
+        if set(p["failed_ids"]) != o["failed_reports"]:
+            d1 = sorted(set(p["failed_ids"]) - o["failed_reports"])
+            d2 = sorted(o["failed_reports"] - set(p["failed_ids"]))
+            problems.append(f"FAILED ids parsed from the log differ from "
+                            f"the outcomes plugin's: log-only {d1[:2]}, "
+                            f"plugin-only {d2[:2]}")
+        # SUBFAILED lines <-> the plugin's failed subtest reports, by
+        # parent id (each line names exactly one such parent)
+        sub = o["subfailed"]
+        named = {i: 0 for i in sub}
+        for line in p["subfailed_lines"]:
+            hits = [i for i in sub if R.subfailed_line_names(line, i)]
+            if len(hits) != 1:
+                problems.append(f"SUBFAILED line names {len(hits)} of the "
+                                f"plugin's subtest-failed tests: "
+                                f"{line[:120]!r}")
+                continue
+            named[hits[0]] += 1
+        off = {i: (n, sub[i]) for i, n in named.items() if n != sub[i]}
+        if off:
+            problems.append(f"SUBFAILED lines per test differ from the "
+                            f"outcomes plugin's failed subtest reports: "
+                            f"{sorted(off.items())[:2]}")
+        problems.extend(PI.loader_problems(
+            o.get("loader"), want_loader, "the pytest process"))
+        failed, errors = o["failed"], o["errors"]
+        if set(p["error_ids"]) != errors:
+            d1 = sorted(set(p["error_ids"]) - errors)
+            d2 = sorted(errors - set(p["error_ids"]))
+            problems.append(f"ERROR ids parsed from the log differ from "
+                            f"the outcomes plugin's: log-only {d1[:2]}, "
+                            f"plugin-only {d2[:2]}")
+        tc = o["test_counts"]
+    bad_ids = [i for i in failed | errors
+               if not i.startswith(prefix + "/")]
+    if bad_ids:
+        problems.append(f"{len(bad_ids)} id(s) outside {prefix}/: "
+                        f"{bad_ids[:2]}")
+    return problems, {"c": c, "tc": tc, "failed": failed, "errors": errors,
+                      "rc": rc, "p": p, "o": o}
+
+
 def analyse(outdir, smoke):
     """Parse a run directory.  -> dict (never raises on bad runs)."""
     outdir = Path(outdir)
     a = {"incomplete": [], "failures": set(), "errors": set(),
          "files": [], "complete_files": set(), "rows": [], "meta": {},
-         "ran": {}, "collect": {}, "subfailed": {}, "subskipped": {}}
+         "ran": {}, "collect": {}, "subfailed": {}, "subskipped": {},
+         "tests": {}}
     inc = a["incomplete"]
     meta_p = outdir / "run.json"
     if not meta_p.exists():
@@ -402,6 +546,7 @@ def analyse(outdir, smoke):
     # fix round 5: the loader each pytest process RAN (mj_outcomes' stamp,
     # taken inside that process) must be the identity's
     want_loader = PI.loader_sha256(meta.get("plugin_identity"))
+    a["want_loader"] = want_loader
 
     if not smoke:
         check_pin(meta, inc)
@@ -437,104 +582,23 @@ def analyse(outdir, smoke):
                 csv_rows[r["file"]] = r
 
     for rel in selection:
-        problems = []
-        log = outdir / R.log_name(rel)
-        if not log.exists():
+        row = csv_rows.get(rel)
+        problems, d = analyse_file(outdir / R.log_name(rel),
+                                   outdir / R.outcomes_name(rel), row,
+                                   bool(csv_rows), prefix, want_loader)
+        if d is None:
             inc.append(f"{rel}: no log (file never ran)")
             continue
-        p = R.parse_pytest_output(log.read_text(errors="replace"))
-        c = p["counts"]
-        o = R.load_outcomes(outdir / R.outcomes_name(rel))
-        row = csv_rows.get(rel)
-        rc = int(row["rc"]) if row and row.get("rc") not in (None, "") else None
-        if not p["complete"]:
-            problems.append("no pytest final line (crash, timeout or "
-                            "truncated log)")
-        if p["unknown"]:
-            problems.append(f"unknown count words {p['unknown']}")
-        if row is None:
-            if csv_rows:
-                problems.append("missing from summary.csv")
-        else:
-            for k in R.COLUMNS:
-                if k in row and int(row[k]) != c[k]:
-                    problems.append(f"summary.csv {k}={row[k]} but the log "
-                                    f"says {c[k]}")
-        if rc is not None:
-            if rc < 0:
-                problems.append(f"rc={rc} (timeout or signal)")
-            elif rc in (3, 4):
-                problems.append(f"rc={rc} (pytest internal/usage error)")
-            elif rc == 2 and c["errors"] == 0:
-                problems.append("rc=2 (interrupted) without a collection "
-                                "error")
-        n_fail_lines = len(p["failed_ids"]) + p["n_subfailed"]
-        if n_fail_lines != c["failed"]:
-            problems.append(f"pytest counted {c['failed']} failed but "
-                            f"listed {n_fail_lines}")
-        if len(p["error_ids"]) != c["errors"]:
-            problems.append(f"pytest counted {c['errors']} errors but "
-                            f"listed {len(p['error_ids'])}")
-        # the second source: exact ids and counts from the outcomes plugin
-        if o is None:
-            problems.append("no per-id outcomes record (.outcomes.json): "
-                            "PASSED ids and exact failing ids unknown")
-            failed, errors = set(p["failed_ids"]), set(p["error_ids"])
-            tc = file_counts(c)
-        else:
-            # report counts: pytest's final line counts every report,
-            # subtest reports included -- so does the record
-            for k in ("passed", "failed", "skipped", "errors", "xfailed",
-                      "xpassed", "subtests_passed"):
-                if o["counts"][k] != c[k]:
-                    problems.append(f"outcomes plugin counts {k}="
-                                    f"{o['counts'][k]}, pytest's final line "
-                                    f"{c[k]}")
-            if set(p["failed_ids"]) != o["failed_reports"]:
-                d1 = sorted(set(p["failed_ids"]) - o["failed_reports"])
-                d2 = sorted(o["failed_reports"] - set(p["failed_ids"]))
-                problems.append(f"FAILED ids parsed from the log differ from "
-                                f"the outcomes plugin's: log-only {d1[:2]}, "
-                                f"plugin-only {d2[:2]}")
-            # SUBFAILED lines <-> the plugin's failed subtest reports, by
-            # parent id (each line names exactly one such parent)
-            sub = o["subfailed"]
-            named = {i: 0 for i in sub}
-            for line in p["subfailed_lines"]:
-                hits = [i for i in sub if R.subfailed_line_names(line, i)]
-                if len(hits) != 1:
-                    problems.append(f"SUBFAILED line names {len(hits)} of the "
-                                    f"plugin's subtest-failed tests: "
-                                    f"{line[:120]!r}")
-                    continue
-                named[hits[0]] += 1
-            off = {i: (n, sub[i]) for i, n in named.items() if n != sub[i]}
-            if off:
-                problems.append(f"SUBFAILED lines per test differ from the "
-                                f"outcomes plugin's failed subtest reports: "
-                                f"{sorted(off.items())[:2]}")
-            problems.extend(PI.loader_problems(
-                o.get("loader"), want_loader, "the pytest process"))
-            failed, errors = o["failed"], o["errors"]
-            if set(p["error_ids"]) != errors:
-                d1 = sorted(set(p["error_ids"]) - errors)
-                d2 = sorted(errors - set(p["error_ids"]))
-                problems.append(f"ERROR ids parsed from the log differ from "
-                                f"the outcomes plugin's: log-only {d1[:2]}, "
-                                f"plugin-only {d2[:2]}")
+        o = d["o"]
+        if o is not None:
             a["ran"].update(o["ids"])
             a["collect"].update(o["collect"])
-            a["subfailed"].update(sub)
+            a["subfailed"].update(o["subfailed"])
             a["subskipped"].update(o.get("subskipped") or {})
-            tc = o["test_counts"]
-        bad_ids = [i for i in failed | errors
-                   if not i.startswith(prefix + "/")]
-        if bad_ids:
-            problems.append(f"{len(bad_ids)} id(s) outside {prefix}/: "
-                            f"{bad_ids[:2]}")
-        a["failures"].update(failed)
-        a["errors"].update(errors)
-        a["rows"].append({"file": rel, **c, "rc": rc, "tc": tc,
+            a["tests"].update(o["tests"])
+        a["failures"].update(d["failed"])
+        a["errors"].update(d["errors"])
+        a["rows"].append({"file": rel, **d["c"], "rc": d["rc"], "tc": d["tc"],
                           "seconds": float(row["seconds"]) if row else None,
                           "complete": not problems})
         if problems:
@@ -595,7 +659,7 @@ def coverage(a, baseline, smoke):
     return lost, drift, inc
 
 
-def judge(a, wl, baseline, smoke, collected=None):
+def judge(a, wl, baseline, smoke, collected=None, ra_ids=frozenset()):
     """The verdict of analysed run `a` against whitelist `wl` (load_whitelist)
     and `baseline` (load_counts()[0]).  -> dict (see main)."""
     inc = list(a["incomplete"])
@@ -646,6 +710,9 @@ def judge(a, wl, baseline, smoke, collected=None):
     for i in sorted(wl_fail - failures):
         if not (in_sel(i) and file_of(i) in complete and i in ran):
             continue
+        if i in ra_ids:
+            continue             # skipped upstream by design: judged by the
+                                 # run-anyway pass (judge_run_anyway)
         cats = ran[i]
         if cats & {"failed", "error"}:
             continue
@@ -662,6 +729,10 @@ def judge(a, wl, baseline, smoke, collected=None):
     for i in sorted(wl_err - errors):
         if not (in_sel(i) and file_of(i) in complete):
             continue
+        if i in ra_ids:
+            continue             # skipped upstream by design: an 'ERROR
+                                 # <listed id>' is judged by the run-anyway
+                                 # pass, never FIXED by the normal pass's skip
         if i in failures:
             bogus_err.append(i)            # it fails, it does not error
         elif is_file_id(i):
@@ -733,6 +804,454 @@ def judge(a, wl, baseline, smoke, collected=None):
             "out_of_scope": out_of_scope}
 
 
+# ---- the run-anyway pass ------------------------------------------------
+
+RA_EXECUTED = {"passed", "failed", "xfailed", "xpassed"}
+
+
+def _ra_metal(g):
+    """Did the listed test touch the metal device (mj_run_anyway's probe:
+    an executable compiled for, or a transfer to, platform "metal")?"""
+    g = g or {}
+    return bool((g.get("compiles") or {}).get("metal")
+                or (g.get("transfers") or {}).get("metal"))
+
+
+def _ra_cpu_own(g):
+    """Did the listed test run something on the CPU device of its own
+    (mj_run_anyway's origins): a CPU compile from anywhere but a host
+    callback, or a CPU transfer its own code or a DLPack import asked for?
+    jax's own staging (callback operands, scan's numpy constants) is not."""
+    o = (g or {}).get("origins") or {}
+    comp = (o.get("compiles") or {}).get("cpu") or {}
+    tran = (o.get("transfers") or {}).get("cpu") or {}
+    return bool(sum(n for k, n in comp.items() if k != "callback")
+                or sum(n for k, n in tran.items()
+                       if k in ("test", "dlpack", "other", "unknown")))
+
+
+def _ra_nested_admission(admitted):
+    """A listed DECORATOR site admitted while another admission of it was
+    still active (a nested second gate under the listed one's name): an
+    admission marked concurrent, or -- from a record without the marker --
+    the same decorator site admitted more than once.  In-body gates are an
+    exact file:line, admitted each time that line runs (a loop, a helper
+    called twice): never counted here."""
+    deco = [x for x in admitted if x.get("kind") == "decorator"]
+    if any(x.get("concurrent") for x in deco):
+        return True
+    unmarked = [x["site"] for x in deco if "concurrent" not in x]
+    return len(set(unmarked)) < len(unmarked)
+
+
+def _ra_probe_unverified(g):
+    """Why the probe cannot vouch for a listed test, or None: it recorded
+    errors, or a non-metal compile / transfer count exceeds the origins it
+    recorded for it (missing evidence is never read as 'no CPU work')."""
+    g = g or {}
+    if g.get("probe_errors"):
+        return f"probe errors ({g['probe_errors'][0][:120]})"
+    o = g.get("origins") or {}
+    for kind in ("compiles", "transfers"):
+        for plat, n in (g.get(kind) or {}).items():
+            if plat == "metal":
+                continue
+            if plat != "cpu":
+                return (f"{n} {kind} on platform {plat!r}: the probe could "
+                        f"not tell where that work ran -- read the call "
+                        f"chain in the record's first_stack[{plat!r}], then "
+                        f"either teach mj_run_anyway's probe that device "
+                        f"kind or drop the id from the list")
+            got = sum(((o.get(kind) or {}).get(plat) or {}).values())
+            if got < n:
+                return (f"{n} {kind} on {plat} but origins for {got}: the "
+                        f"probe lost track of who asked")
+    return None
+
+
+def judge_run_anyway(a, outdir, ra, ra_path, ra_base, wl, smoke):
+    """The RUN-ANYWAY pass of run `a` against the list `ra`
+    (run_jax_tests.load_run_anyway) and its baseline `ra_base`.  -> None when
+    the feature is off (no list or an empty one, and the run made no such
+    pass: the verdict is exactly the one without this feature), else a dict
+    (keys below)."""
+    meta = a["meta"]
+    rec = meta.get("run_anyway")
+    on = ra is not None and bool(ra["ids"])
+    r = {"on": on, "incomplete": [], "drift": [], "new_fail": [],
+         "new_err": [], "lost": [], "unvetted": [], "accepted": [],
+         "still": [], "fixed": [], "upstream_runs": [], "no_metal": [],
+         "cpu_own": [],
+         "unverified": [], "files": [], "rows": [], "status": {},
+         "queries": {}, "complete_files": set(), "n_ids": 0,
+         "list": str(ra_path), "lost_ids": {}, "list_problems": [],
+         # coverage(): {file: text} kept apart from the per-id losses (the
+         # emit tells them apart); inc_regen: the INCOMPLETE items a
+         # regeneration of the list resolves (drops, a missing baseline)
+         "cov_lost": {}, "inc_regen": [], "probe_unverified": {},
+         # FIXED whitelist entries of listed ids (decided after the probe
+         # checks, see the end of the file loop): FAILED ids / ERROR ids
+         "fixed_err": [], "_fixed_cand": [], "_fixed_err_cand": []}
+    inc = r["incomplete"]
+    if not on:
+        if rec and rec.get("n_ids"):
+            inc.append(f"the run made a run-anyway pass over "
+                       f"{rec['n_ids']} id(s) of {rec.get('list')}, but the "
+                       f"reference {ra_path} lists none: a stale run or a "
+                       f"removed list")
+            return r
+        return None
+    ids_all = ra["ids"]
+    r["n_ids"] = len(ids_all)
+    prefix = a.get("prefix") or f"{R.PIN_DIR}/tests"
+    if smoke and not any(file_of(i)[len(prefix) + 1:] in set(a["files"])
+                         for i in ids_all if i.startswith(prefix + "/")):
+        # a smoke run whose filter selects no listed file: the feature has
+        # nothing to judge, the step reads exactly as without a list
+        return None
+    if ra["dups"]:
+        r["list_problems"].append(f"run-anyway list lists {len(ra['dups'])} id(s) twice "
+                   f"(e.g. {ra['dups'][0]!r})")
+    if ra["malformed"]:
+        n, t = ra["malformed"][0]
+        r["list_problems"].append(f"run-anyway list has {len(ra['malformed'])} entr(y/ies) "
+                   f"without a '# gate <file>:<line> <text> | <reason>' "
+                   f"annotation (line {n}: {t!r})")
+    foreign = sorted(i for i in ids_all if not i.startswith(prefix + "/"))
+    if foreign:
+        r["list_problems"].append(f"run-anyway list has {len(foreign)} id(s) outside "
+                   f"{prefix}/ (e.g. {foreign[0]}): wrong pin?")
+    if rec is None:
+        r["list_problems"].append("run.json records no run-anyway pass: the runner ran "
+                   "without this list")
+    elif rec.get("sha256") != R.sha256(ra_path):
+        r["list_problems"].append(f"the run's run-anyway pass used {rec.get('list')} "
+                   f"(sha256 {(rec.get('sha256') or '?')[:16]}), not this "
+                   f"list (sha256 {R.sha256(ra_path)[:16]})")
+    inc.extend(r["list_problems"])
+    by_file = {}
+    for i in ids_all:
+        if i.startswith(prefix + "/"):
+            by_file.setdefault(i[len(prefix) + 1:].split("::")[0], []).append(i)
+    ra_csv = {}
+    csv_p = outdir / "run_anyway_summary.csv"
+    selected = set(a["files"])
+    if csv_p.exists():
+        with open(csv_p) as f:
+            ra_csv = {row["file"]: row for row in csv.DictReader(f)}
+    elif rec is not None and any(f in selected for f in by_file):
+        inc.append("no run_anyway_summary.csv: the second pass did not "
+                   "finish")
+    wl_fail, wl_err, notes = wl["fails"], wl["errs"], wl["notes"]
+    for rel in sorted(by_file):
+        ids = by_file[rel]
+        if rel not in selected:
+            if not smoke:
+                inc.append(f"{rel}: has run-anyway ids but is not in the "
+                           f"run's selection")
+            continue
+        r["files"].append(rel)
+        problems, d = analyse_file(
+            outdir / R.ra_log_name(rel), outdir / R.ra_outcomes_name(rel),
+            ra_csv.get(rel), bool(ra_csv), prefix, a.get("want_loader"))
+        if d is None:
+            inc.append(f"{rel}: no run-anyway log (the second pass of this "
+                       f"file never ran)")
+            r["unverified"].extend(ids)
+            continue
+        try:
+            g = json.loads((outdir / R.ra_gates_name(rel)).read_text())
+        except (OSError, ValueError):
+            g = None
+            problems.append("no readable gates record (.run-anyway.gates."
+                            "json): what the plugin admitted is unknown")
+        o = d["o"]
+        if g is not None:
+            if g.get("patch_error"):
+                problems.append(f"mj_run_anyway could not install its lever: "
+                                f"{g['patch_error']}")
+            if sorted(g.get("listed") or []) != sorted(ids):
+                problems.append("the plugin was handed another id list than "
+                                "this file's entries")
+            stray = sorted(i for i, t in (g.get("tests") or {}).items()
+                           if i not in ids and (t.get("admitted")))
+            if stray:
+                problems.append(f"the plugin admitted a gate for {len(stray)}"
+                                f" unlisted test(s) (e.g. {stray[0]})")
+            if not smoke and (g.get("probe") is not True
+                              or g.get("patched") is not True):
+                # without the probe the no-metal / own-CPU / probe-error
+                # checks cannot run; without the lever nothing was lifted
+                problems.append(f"the gates record has probe="
+                                f"{g.get('probe')!r}, patched="
+                                f"{g.get('patched')!r}: a gate's second pass "
+                                f"runs with both")
+            twice = sorted(i for i, t in (g.get("tests") or {}).items()
+                           if i in ids and _ra_nested_admission(
+                               t.get("admitted") or []))
+            if twice:
+                problems.append(f"{len(twice)} listed id(s) had one listed "
+                                f"gate site admitted more than once (e.g. "
+                                f"{twice[0]}): a second gate was lifted "
+                                f"under the listed one's name")
+        if o is not None:
+            extra = sorted(set(o["tests"]) - set(ids))
+            if extra:
+                problems.append(f"the pass ran {len(extra)} unlisted "
+                                f"test(s) (e.g. {extra[0]})")
+        r["rows"].append({"file": rel, **d["c"], "tc": d["tc"],
+                          "listed": len(ids), "complete": not problems})
+        if problems:
+            inc.extend(f"{rel} (run-anyway pass): {x}" for x in problems)
+            r["unverified"].extend(ids)
+            continue
+        r["complete_files"].add(rel)
+        tests = o["tests"]
+        gt = (g or {}).get("tests") or {}
+        for i in ids:
+            st = tests.get(i)
+            r["status"][i] = st or "not collected"
+            q = (gt.get(i) or {}).get("queries") or []
+            if q:
+                r["queries"][i] = q
+            if a["ran"].get(i, set()) & RA_EXECUTED:
+                r["upstream_runs"].append(i)
+            if st is None:
+                gone = i not in a["ran"]
+                r["lost_ids"][i] = "gone" if gone else "not collected"
+                r["lost"].append(
+                    f"{i}: not collected by the run-anyway pass"
+                    + (" (nor by the normal pass: it no longer exists)"
+                       if gone else ""))
+            elif st == "skipped":
+                r["lost_ids"][i] = "skipped"
+                ref = (gt.get(i) or {}).get("refused") or []
+                adm = (gt.get(i) or {}).get("admitted") or []
+                q0 = [x for x in (gt.get(i) or {}).get("queries") or []
+                      if x.get("answer") is False and
+                      x.get("call", "").startswith("test_device_matches")]
+                why = (f"its listed gate was admitted, another "
+                       f"run_on_devices was refused ({ref[0]['site']} "
+                       f"{ref[0].get('devices')})" if adm and ref else
+                       "its listed gate was admitted, then it skipped for "
+                       "another reason" if adm else
+                       "no listed gate was admitted"
+                       + (f" (refused {ref[0]['site']} "
+                          f"{ref[0].get('devices')})" if ref else
+                          f" (an unlisted check answered False: "
+                          f"{q0[0]['call']} at {q0[0]['site']})" if q0
+                          else ""))
+                r["lost"].append(f"{i}: collected by the run-anyway pass "
+                                 f"but not run (skipped; {why})")
+            elif st in ("failed", "error"):
+                key = i if st == "failed" else f"ERROR {i}"
+                if (st == "failed" and i in wl_fail) or \
+                        (st == "error" and i in wl_err):
+                    kind, detail = entry_class(notes.get(key))
+                    if kind in ("UNCLASSIFIED", "MALFORMED"):
+                        r["unvetted"].append(key)
+                    elif kind == ACCEPTED:
+                        r["accepted"].append((key, detail))
+                    else:
+                        r["still"].append(key)
+                else:
+                    (r["new_fail"] if st == "failed" else
+                     r["new_err"]).append(i)
+            else:                                  # passed / xpassed / xfailed
+                if i in wl_fail and st in ("passed", "xpassed") and \
+                        not o["subskipped"].get(i):
+                    r["_fixed_cand"].append(i)
+                elif i in wl_fail:
+                    # a whitelisted failure that now xfails (or passes with
+                    # a skipped subtest): judge()'s skipped_now -- not
+                    # verified fixed, coverage lost
+                    r["lost_ids"][i] = "whitelisted failure not verified"
+                    r["lost"].append(f"{i}: whitelisted failure now "
+                                     f"{st}" + (" with skipped subtests"
+                                                if st != "xfailed" else "")
+                                     + " in the run-anyway pass: not "
+                                     f"verified fixed")
+                if i in wl_err and i not in d["errors"]:
+                    r["_fixed_err_cand"].append(i)
+                pu = _ra_probe_unverified(gt.get(i)) \
+                    if (g or {}).get("probe") else None
+                if pu:
+                    r["probe_unverified"][i] = pu
+                elif (g or {}).get("probe") and not _ra_metal(gt.get(i)):
+                    r["no_metal"].append(i)
+                elif (g or {}).get("probe") and _ra_cpu_own(gt.get(i)):
+                    r["cpu_own"].append(i)
+        # error reports (setup, teardown, collection) of this pass: a test
+        # whose call passed and whose teardown errored is "passed" at test
+        # level but an ERROR node all the same (judge() does this for the
+        # normal pass through a["errors"]); a setup error is st == "error"
+        # above and is not counted twice
+        for e in sorted(d["errors"]):
+            if r["status"].get(e) == "error":
+                continue
+            key = f"ERROR {e}"
+            if e in wl_err:
+                kind, detail = entry_class(notes.get(key))
+                if kind in ("UNCLASSIFIED", "MALFORMED"):
+                    r["unvetted"].append(key)
+                elif kind == ACCEPTED:
+                    r["accepted"].append((key, detail))
+                else:
+                    r["still"].append(key)
+            else:
+                r["new_err"].append(e)
+    regen = r["inc_regen"]
+    if r["upstream_runs"]:
+        regen.append(f"{len(r['upstream_runs'])} run-anyway id(s) are no "
+                     f"longer skipped upstream: the normal pass ran them "
+                     f"(e.g. {r['upstream_runs'][0]}) -- drop the entries "
+                     f"(--emit-run-anyway)")
+    if r["no_metal"]:
+        regen.append(f"{len(r['no_metal'])} run-anyway id(s) passed without "
+                     f"touching the metal device (nothing compiled for or "
+                     f"transferred to it; e.g. {r['no_metal'][0]}): they add "
+                     f"no Metal coverage -- drop the entries")
+    if r["cpu_own"]:
+        regen.append(f"{len(r['cpu_own'])} run-anyway id(s) ran something "
+                     f"on the CPU device of their own (a CPU computation "
+                     f"outside host callbacks, or a transfer the test asked "
+                     f"for; e.g. {r['cpu_own'][0]}): not a Metal test -- "
+                     f"drop the entries")
+    inc.extend(regen)
+    if r["probe_unverified"]:
+        i0, why = sorted(r["probe_unverified"].items())[0]
+        inc.append(f"{len(r['probe_unverified'])} run-anyway id(s) the "
+                   f"probe cannot vouch for (e.g. {i0}: {why}): where their "
+                   f"work ran is unknown")
+        r["unverified"].extend(sorted(r["probe_unverified"]))
+    # the list's own per-file baseline, judged like the main one's
+    pseudo = {"rows": r["rows"], "complete_files": r["complete_files"],
+              "files": r["files"]}
+    # FIXED only what this pass verifies: not failing / erroring in the
+    # normal pass, not run upstream, vouched for by the probe, on metal and
+    # without CPU work of its own (J3)
+    bad = (set(a["failures"]) | set(a["errors"]) | set(r["upstream_runs"])
+           | set(r["probe_unverified"]) | set(r["no_metal"])
+           | set(r["cpu_own"]))
+    r["fixed"] = [i for i in r["_fixed_cand"] if i not in bad]
+    r["fixed_err"] = [i for i in r["_fixed_err_cand"] if i not in bad]
+    if ra_base is None:
+        x = (f"no run-anyway baseline ({ra_counts_path_for(ra_path).name}):"
+             f" its coverage cannot be checked")
+        inc.append(x)
+        regen.append(x)
+    else:
+        # smoke=True here is right in every mode: coverage()'s smoke flag
+        # only switches off ITS check that every baseline row is in the
+        # run's selection, which the main baseline needs; for this baseline
+        # the same rule is the stale-row check below, and a listed file
+        # outside a non-smoke selection is INCOMPLETE above.  A listed file
+        # with no row still reads "no baseline row" (INCOMPLETE).
+        lost, drift, cinc = coverage(pseudo, ra_base, True)
+        r["cov_lost"] = dict(lost)
+        r["lost"] = list(lost.values()) + r["lost"]
+        r["drift"] = drift
+        inc.extend(cinc)
+        regen.extend(cinc)
+        stale = sorted(set(ra_base) - set(by_file))
+        if stale:
+            x = (f"run-anyway baseline has {len(stale)} row(s) for files "
+                 f"the list does not name (e.g. {stale[0]})")
+            inc.append(x)
+            regen.append(x)
+    return r
+
+
+def combined_status(j, rj, hj):
+    """The step's status from the main judgment `j` and the run-anyway /
+    helper judgments (None = off): the same precedence as judge's."""
+    if j["foreign"]:
+        return "INCOMPLETE"
+    rj = rj or {}
+    if j["status"] == "REGRESSION" or rj.get("new_fail") or \
+            rj.get("new_err") or rj.get("lost") or rj.get("unvetted"):
+        return "REGRESSION"
+    if j["status"] == "INCOMPLETE" or rj.get("incomplete") or \
+            rj.get("drift") or (hj or {}).get("incomplete"):
+        return "INCOMPLETE"
+    if j["status"] == "REGRESSION-ACCEPTED" or rj.get("accepted"):
+        return "REGRESSION-ACCEPTED"
+    return "PASS"
+
+
+def ra_unexplained_loss(rj, ra_base):
+    """The run-anyway losses a regeneration may NOT absorb -> [text]: every
+    per-id loss but kind "gone" (collected by neither pass), a file whose
+    executed SUBTESTS fell below its baseline row, and a file whose
+    executed tests fell by more than its "gone" ids explain."""
+    out = [f"{i}: {k}" for i, k in sorted((rj or {}).get("lost_ids", {})
+                                          .items()) if k != "gone"]
+    if not rj or ra_base is None:
+        return out
+    gone = {}
+    for i, k in rj.get("lost_ids", {}).items():
+        if k == "gone":
+            f = file_of(i).split("/tests/", 1)[-1]
+            gone[f] = gone.get(f, 0) + 1
+    for r in rj.get("rows", []):
+        if r["file"] not in rj.get("complete_files", ()):
+            continue
+        b, n = ra_base.get(r["file"]), r["tc"]
+        if not b:
+            continue
+        if "sub_executed" in b and n["sub_executed"] < b["sub_executed"]:
+            out.append(f"{r['file']}: executed {n['sub_executed']} "
+                       f"subtests, baseline {b['sub_executed']}")
+        short = b.get("executed", 0) - n["executed"]
+        if short > gone.get(r["file"], 0):
+            out.append(f"{r['file']}: executed {n['executed']} tests, "
+                       f"baseline {b['executed']}, {gone.get(r['file'], 0)} "
+                       f"listed id(s) gone")
+    return out
+
+
+def judge_helpers(a, table, table_path, smoke):
+    """The helper modules the run injected (run.json "helpers") against the
+    pin's table.  -> None when neither has any (feature off), else
+    {"incomplete": [...], "files": {rel: {module: record}}}."""
+    rec = a["meta"].get("helpers")
+    if table is None and rec is None:
+        return None
+    out = {"incomplete": [], "files": (rec or {}).get("files") or {},
+           "table": str(table_path)}
+    inc = out["incomplete"]
+    if table is None:
+        inc.append(f"the run injected helper modules from "
+                   f"{rec.get('table')}, but the reference has no table "
+                   f"({table_path}): its normal pass is not the reference's")
+        return out
+    if rec is None:
+        inc.append(f"the helper table {table_path} names files, but the run "
+                   f"recorded no helpers: it ran without them")
+        return out
+    if rec.get("sha256") != R.sha256(table_path):
+        inc.append(f"the run's helper table {rec.get('table')} is not "
+                   f"{table_path} (sha256 differs)")
+    if table["malformed"]:
+        inc.append(f"helper table has {len(table['malformed'])} malformed "
+                   f"row(s) (e.g. {table['malformed'][0]!r})")
+    for rel, mods in sorted(table["files"].items()):
+        if rel not in set(a["files"]):
+            if not smoke:
+                inc.append(f"helper table names {rel}, not in the run's "
+                           f"selection")
+            continue
+        got = (rec.get("files") or {}).get(rel) or {}
+        for m in mods:
+            mr = got.get(m)
+            if mr is None:
+                inc.append(f"{rel}: helper {m} not recorded by the run")
+            elif not mr.get("injected") and mr.get("why") != \
+                    "the installed jax provides it":
+                inc.append(f"{rel}: helper {m} not injected ({mr.get('why')})")
+    return out
+
+
 def _header(a, run_dir, path, kind):
     meta = a["meta"]
     ident = (meta.get("plugin_identity") or {}).get("identity") or "?"
@@ -776,7 +1295,8 @@ def write_counts(path, a, run_dir, drops):
     return cp
 
 
-def emit_regular(path, a, wl, j, run_dir, drops):
+def emit_regular(path, a, wl, j, run_dir, drops, ra_fixed=(),
+                 ra_fixed_err=()):
     """Every whitelisted entry with its annotation EXCEPT the FIXED ones
     (fix round 5: an entry whose test is now skipped, or whose failing
     subtest iteration is skipped, is unverified, not fixed -- it stays).  A
@@ -790,11 +1310,18 @@ def emit_regular(path, a, wl, j, run_dir, drops):
                         f"{today}: no longer fails, SKIPPED; "
                         f"--accept-coverage-drop]")
     fixed_f, fixed_e = set(j["fixed_fail"]), set(j["fixed_err"])
+    ra_f = set(ra_fixed) - fixed_f
+    ra_fe = set(ra_fixed_err) - fixed_e
     removed = ([(i, "FIXED: its own report PASSED, no failed or skipped "
                     "subtest") for i in sorted(fixed_f)]
+               + [(i, "FIXED in the run-anyway pass") for i in sorted(ra_f)]
+               + [(f"ERROR {i}", "FIXED in the run-anyway pass (ran without "
+                                 "an error)") for i in sorted(ra_fe)]
                + [(f"ERROR {i}", "FIXED: ran without an error")
                   for i in sorted(fixed_e)])
     lines = _header(a, run_dir, path, "regenerated")
+    fixed_f |= ra_f
+    fixed_e = fixed_e | ra_fe
     lines += [f"{i}  # {notes.get(i) or 'UNCLASSIFIED'}"
               for i in sorted(wl["fails"] - fixed_f)]
     lines += [f"ERROR {i}  # {notes.get('ERROR ' + i) or 'UNCLASSIFIED'}"
@@ -843,6 +1370,11 @@ def emit_bootstrap(path, a, prev, prev_path, run_dir):
                  f"reviewed by nobody for this tree -- review them too.")
     Path(path).write_text("\n".join(lines + out) + "\n")
     return write_counts(path, a, run_dir, []), n_uncl, n_carried
+
+
+_REF_NAMES = {"run_anyway": "run-anyway list",
+              "run_anyway_baseline": "run-anyway baseline",
+              "helpers": "helper table"}
 
 
 def _full(p):
@@ -908,12 +1440,22 @@ def main():
                     metavar="FILE", help="with --emit-whitelist: keep FILE's "
                     "lower executed count (recorded in the csv)")
     ap.add_argument("--accept-baseline-drift", action="store_true",
-                    help="with --emit-whitelist: absorb collected-count "
-                    "drift (recorded in the csv header)")
+                    help="with --emit-whitelist or --emit-run-anyway: absorb "
+                    "collected-count drift (recorded in the csv header)")
     ap.add_argument("--bootstrap", action="store_true",
                     help="with --emit-whitelist and --previous: a pin move")
     ap.add_argument("--previous", default=None,
                     help="--bootstrap: the previous pin's whitelist")
+    ap.add_argument("--run-anyway", default=str(DEFAULT_RUN_ANYWAY),
+                    metavar="LIST", help="the run-anyway list (default: the "
+                    "pin's; another file only with --smoke); its baseline is "
+                    "the sibling -counts.csv")
+    ap.add_argument("--helpers", default=str(DEFAULT_HELPERS),
+                    metavar="TABLE", help="the helper-module table (default: "
+                    "the pin's; another file only with --smoke)")
+    ap.add_argument("--emit-run-anyway", default=None, metavar="LIST",
+                    help="regenerate the run-anyway list (= --run-anyway, "
+                    "the pin's) and its baseline from this run")
     ns = ap.parse_args()
 
     outdir = Path(ns.outdir)
@@ -924,9 +1466,19 @@ def main():
         print("HARNESS ERROR: --bootstrap needs --emit-whitelist and "
               "--previous")
         return 2
-    if (ns.accept_coverage_drop or ns.accept_baseline_drift) and \
-            not ns.emit_whitelist:
-        print("HARNESS ERROR: --accept-* only qualify --emit-whitelist")
+    if ns.emit_whitelist and ns.emit_run_anyway:
+        print("HARNESS ERROR: --emit-whitelist and --emit-run-anyway are "
+              "separate regenerations; run one, review, commit, then the "
+              "other")
+        return 2
+    if ns.accept_coverage_drop and not ns.emit_whitelist:
+        print("HARNESS ERROR: --accept-coverage-drop only qualifies "
+              "--emit-whitelist")
+        return 2
+    if ns.accept_baseline_drift and not (ns.emit_whitelist
+                                         or ns.emit_run_anyway):
+        print("HARNESS ERROR: --accept-baseline-drift only qualifies "
+              "--emit-whitelist / --emit-run-anyway")
         return 2
     wl_exists = Path(ns.whitelist).exists()
     if not wl_exists and not ns.bootstrap:
@@ -944,8 +1496,31 @@ def main():
     if ns.collected:
         listing = {l.strip() for l in Path(ns.collected).read_text()
                    .splitlines() if l.strip()}
-    j = judge(a, wl, baseline, ns.smoke, listing)
+    ra_path = Path(ns.run_anyway)
+    ra = R.load_run_anyway(ra_path)
+    ra_base, _ = load_counts(ra_counts_path_for(ra_path))
+    ra_ids = frozenset(ra["ids"]) if ra else frozenset()
+    j = judge(a, wl, baseline, ns.smoke, listing, ra_ids)
     inc = j["incomplete"]
+    j["main_incomplete"] = list(inc)
+    rj = judge_run_anyway(a, outdir, ra, ra_path, ra_base, wl, ns.smoke)
+    hp_path = Path(ns.helpers)
+    hj = judge_helpers(a, R.load_helpers(hp_path), hp_path, ns.smoke)
+    if rj is not None or hj is not None:
+        j["status"] = combined_status(j, rj, hj)
+        added = ((rj["incomplete"] + rj["drift"]) if rj is not None else []) \
+            + (hj["incomplete"] if hj is not None else [])
+        inc.extend(added)
+        # the whitelist's regeneration is judged on the normal pass alone
+        # (the run-anyway list has its own, --emit-run-anyway)
+        j["ra_items"] = list(rj["incomplete"] + rj["drift"]) \
+            if rj is not None else []
+        # (D2) a listed id that no longer exists is list maintenance
+        # (--emit-run-anyway drops it), not a regression the whitelist's
+        # regeneration must wait for; every other run-anyway loss is
+        j["ra_regression"] = bool(rj and (rj["new_fail"] or rj["new_err"]
+                                          or rj["unvetted"]
+                                          or ra_unexplained_loss(rj, ra_base)))
     if ns.driver_rc not in (0, None):
         inc.append(f"driver rc={ns.driver_rc}")
         run_problems.append(f"driver rc={ns.driver_rc}")
@@ -955,7 +1530,56 @@ def main():
     # verdict against any other whitelist / baseline file is not a gate's
     ref_problems = reference_problems(ns.whitelist, counts_p, ns.smoke)
     refs, content_problems = reference_content(ns.whitelist, counts_p)
+    extra_refs = {}
+    if rj is not None and rj["on"]:
+        extra_refs["run_anyway"] = ra_path
+        extra_refs["run_anyway_baseline"] = ra_counts_path_for(ra_path)
+    if hj is not None and Path(ns.helpers).exists():
+        extra_refs["helpers"] = hp_path
     if not ns.smoke:
+        # (J2) the pin's own run-anyway list, its baseline and the helper
+        # table are checked ALWAYS: one HEAD holds that is missing or edited
+        # on disk (deleting or emptying the list switches the second pass
+        # off) is not the committed reference, whether or not the feature
+        # is on; a file neither HEAD nor the disk has is simply off
+        for name, path in (
+                ("run_anyway", DEFAULT_RUN_ANYWAY),
+                ("run_anyway_baseline", ra_counts_path_for(DEFAULT_RUN_ANYWAY)),
+                ("helpers", DEFAULT_HELPERS)):
+            if name in extra_refs:
+                continue
+            _, rec0 = PI.tracked_unmodified(path, ROOT)
+            if rec0.get("git_blob") or Path(path).exists():
+                extra_refs[name] = path
+    emit_exempt = []
+    list_ok = None
+    for name, path in extra_refs.items():
+        why, rec = PI.tracked_unmodified(path, ROOT)
+        rec["problem"] = why
+        refs[name] = rec
+        if name == "run_anyway":
+            list_ok = why is None
+        if why:
+            msg = (f"the {_REF_NAMES[name]} is not the committed "
+                   f"reference: {why} (commit the change, reviewed, or "
+                   f"revert it)")
+            content_problems.append(msg)
+            # (T1) the first baseline of a hand-written, committed list is
+            # what --emit-run-anyway writes: a missing or untracked one does
+            # not stop that emit (the judgment still reads INCOMPLETE)
+            if name == "run_anyway_baseline" and not rec.get("git_blob"):
+                emit_exempt.append(msg)
+    if not list_ok:
+        emit_exempt = []
+    if not ns.smoke:
+        # unconditionally, as for the whitelist: naming any other file
+        # (a missing one included) must not switch the pin's list off
+        for name, path, want in (
+                ("run-anyway list", ra_path, DEFAULT_RUN_ANYWAY),
+                ("helper table", hp_path, DEFAULT_HELPERS)):
+            if _full(path) != _full(want):
+                ref_problems.append(f"judged against {name} {_full(path)}, "
+                                    f"not the pin's {_full(want)}")
         ref_problems += content_problems
     if ref_problems:
         inc.extend(ref_problems)
@@ -979,6 +1603,17 @@ def main():
     mlx = next((i for i in ident.get("images", [])
                 if i.get("name", "").startswith("libmlx")), {})
     fixed = j["fixed_fail"] + [f"ERROR {i}" for i in j["fixed_err"]]
+    # (release rule 2) the counts of the step include the run-anyway pass:
+    # a regression accepted there is named in the banner, the headline and
+    # the top-level accepted_regressions summary.py reads, like any other
+    acc_all = j["accepted"] + (rj["accepted"] if rj is not None else [])
+    n_new_fail = len(new_fail) + (len(rj["new_fail"]) if rj else 0)
+    n_new_err = len(new_err) + (len(rj["new_err"]) if rj else 0)
+    n_unvetted = len(j["unvetted"]) + (len(rj["unvetted"]) if rj else 0)
+    n_lost = len(lost) + (len(rj["lost"]) if rj else 0)
+    with_ra = " (run-anyway pass included)" if rj is not None else ""
+    ra_fixed = ((rj["fixed"] + [f"ERROR {i}" for i in rj["fixed_err"]])
+                if rj is not None else [])
 
     L = []
     L.append(f"### Step 2 — JAX pinned suite (`{prefix}`): **{status}**")
@@ -987,7 +1622,7 @@ def main():
         L.append("> SMOKE RUN — a filtered subset, not a release-valid gate.")
         L.append("")
     if status == "REGRESSION-ACCEPTED":
-        L.append(f"> **REGRESSION-ACCEPTED — not a PASS.** {len(j['accepted'])} "
+        L.append(f"> **REGRESSION-ACCEPTED — not a PASS.** {len(acc_all)} "
                  f"failing test(s) are carried into the release as known "
                  f"regressions on Oleg's recorded sign-off (release rule 2); "
                  f"they are listed below and in the gate summary.")
@@ -1030,11 +1665,11 @@ def main():
              f"`{_full(counts_p)}`"
              f"{'' if baseline is not None else ' MISSING'}"
              + ("" if not ref_problems else " -- **NOT the pin's own**"))
-    L.append(f"- **NEW failures: {len(new_fail)} · NEW errors: "
-             f"{len(new_err)} · UNVETTED: {len(j['unvetted'])} · COVERAGE "
-             f"LOST: {len(lost)} · ACCEPTED REGRESSIONS: "
-             f"{len(j['accepted'])}** · fixed (remove from whitelist): "
-             f"{len(fixed)} · still failing: {len(j['still'])} · unverified "
+    L.append(f"- **NEW failures: {n_new_fail} · NEW errors: "
+             f"{n_new_err} · UNVETTED: {n_unvetted} · COVERAGE "
+             f"LOST: {n_lost} · ACCEPTED REGRESSIONS: "
+             f"{len(acc_all)}**{with_ra} · fixed (remove from whitelist): "
+             f"{len(fixed) + len(ra_fixed)} · still failing: {len(j['still'])} · unverified "
              f"(incomplete files): {len(j['unverified'])}")
     L.append("")
     if inc or j["drift"]:
@@ -1086,12 +1721,12 @@ def main():
         for x in lost[:40]:
             L.append(f"- {x}")
         L.append("")
-    if j["accepted"]:
+    if acc_all:
         L.append("**ACCEPTED REGRESSIONS (known regressions carried into the "
                  "release; each entry names where Oleg's sign-off is "
                  "recorded):**")
         L.append("")
-        for k, where in j["accepted"]:
+        for k, where in acc_all:
             L.append(f"- `{k}` — sign-off: {where}")
         L.append("")
     if j["skip_accepted"]:
@@ -1125,6 +1760,10 @@ def main():
                      f"{r['skipped']} | {r['errors']} | "
                      f"{(r['seconds'] or 0):.0f} |")
         L.append("")
+    if rj is not None:
+        L.extend(ra_section(rj, refs, ns.smoke))
+    if hj is not None:
+        L.extend(helpers_section(hj))
     L.append(f"Raw: `{outdir}` (run.json, selection.txt, per-file logs and "
              f"outcomes, summary.csv, failures.txt, errors.txt)"
              + (f", driver log `{ns.driver_log}`" if ns.driver_log else ""))
@@ -1147,6 +1786,15 @@ def main():
                        if j["malformed"] else [])
                     + [f"coverage lost: {x}" for x in lost[:10]]
                     + [f"incomplete run: {x}" for x in (inc + j["drift"])[:10]])
+        if rj is not None:
+            problems += (
+                ([f"run-anyway pass: {len(rj['new_fail'])} new failing "
+                  f"test(s)"] if rj["new_fail"] else [])
+                + ([f"run-anyway pass: {len(rj['new_err'])} new error "
+                    f"node(s)"] if rj["new_err"] else [])
+                + ([f"run-anyway pass: {len(rj['unvetted'])} UNVETTED "
+                    f"whitelist entr(y/ies) failing"] if rj["unvetted"] else [])
+                + [f"run-anyway coverage lost: {x}" for x in rj["lost"][:10]])
         Path(ns.json).write_text(json.dumps({
             "step": "jax_suite",
             "title": "Step 2 — JAX pinned suite",
@@ -1154,11 +1802,11 @@ def main():
             "smoke": ns.smoke,
             "seconds": float(ns.seconds) if ns.seconds else None,
             "headline": (f"{tot['passed']} passed / {tot['failed']} failed "
-                         f"({pct:.2f}%), {len(new_fail)} new failures, "
-                         f"{len(new_err)} new errors, {len(j['unvetted'])} "
-                         f"unvetted, {len(lost)} coverage lost, "
-                         f"{len(j['accepted'])} accepted regressions, "
-                         f"{len(fixed)} fixed"
+                         f"({pct:.2f}%), {n_new_fail} new failures, "
+                         f"{n_new_err} new errors, {n_unvetted} "
+                         f"unvetted, {n_lost} coverage lost, "
+                         f"{len(acc_all)} accepted regressions, "
+                         f"{len(fixed) + len(ra_fixed)} fixed{with_ra}"
                          + (f", INCOMPLETE ({len(inc) + len(j['drift'])})"
                             if inc or j["drift"] else "")),
             "totals": tot,
@@ -1167,10 +1815,11 @@ def main():
             "new_errors": new_err,
             "unvetted": j["unvetted"],
             "accepted_regressions": [{"id": k, "signoff": w}
-                                     for k, w in j["accepted"]],
+                                     for k, w in acc_all],
             "coverage_lost": lost,
             "baseline_drift": j["drift"],
             "fixed": fixed,
+            **({"run_anyway_fixed": ra_fixed} if rj is not None else {}),
             "unverified": j["unverified"],
             "skipped_accepted": j["skip_accepted"],
             "unresolved_whitelist_ids": j["unresolved"],
@@ -1194,22 +1843,291 @@ def main():
                 ns.whitelist, counts_p, False),
             "references": refs,
             "malformed_entries": [k for k, _ in j["malformed"]],
+            **({"run_anyway": ra_record(rj)} if rj is not None else {}),
+            **({"helpers": hj} if hj is not None else {}),
             "markdown": md,
             "logs": {"run_dir": str(outdir), "driver_log": ns.driver_log},
         }, indent=1) + "\n")
 
+    if ns.emit_run_anyway:
+        return emit_run_anyway(
+            ns, a, j, rj, ra, ra_path, run_problems, outdir, ra_base,
+            [x for x in ref_problems if x not in emit_exempt],
+            [x for x in j["incomplete"] if x not in emit_exempt])
     if not ns.emit_whitelist:
         return EXIT[status]
     return emit(ns, a, wl, j, status, run_problems, baseline, base_drops,
-                outdir)
+                outdir, rj)
 
 
-def refuse(msg):
-    print(f"\nREFUSED --emit-whitelist (nothing written): {msg}")
+def _ra_totals(rj):
+    tot = {k: sum(r[k] for r in rj["rows"]) for k in R.COLUMNS}
+    ttot = {k: sum(r["tc"][k] for r in rj["rows"]) for k in COUNT_FIELDS}
+    return tot, ttot
+
+
+def ra_record(rj):
+    tot, ttot = _ra_totals(rj)
+    return {"list": rj["list"], "on": rj["on"], "n_ids": rj["n_ids"],
+            "files": rj["files"], "totals": tot, "test_totals": ttot,
+            "new_failures": rj["new_fail"], "new_errors": rj["new_err"],
+            "unvetted": rj["unvetted"],
+            "accepted_regressions": [{"id": k, "signoff": w}
+                                     for k, w in rj["accepted"]],
+            "coverage_lost": rj["lost"], "baseline_drift": rj["drift"],
+            "upstream_runs_now": rj["upstream_runs"],
+            "no_metal": rj["no_metal"], "cpu_own": rj["cpu_own"],
+            "probe_unverified": rj["probe_unverified"],
+            "coverage_lost_files": rj["cov_lost"],
+            "fixed": rj["fixed"] + [f"ERROR {i}" for i in rj["fixed_err"]],
+            "still_failing": rj["still"], "unverified": rj["unverified"],
+            "incomplete": rj["incomplete"],
+            "device_queries": rj["queries"]}
+
+
+def ra_section(rj, refs, smoke):
+    """The step report's run-anyway section (separate from the headline)."""
+    tot, ttot = _ra_totals(rj)
+    rr = refs.get("run_anyway") or {}
+    rb = refs.get("run_anyway_baseline") or {}
+    L = [f"#### Run-anyway pass — tests upstream skips on this backend, run "
+         f"anyway (`{Path(rj['list']).name}`)", ""]
+    L.append(f"- list `{_full(rj['list'])}`: {rj['n_ids']} ids in "
+             f"{len(rj['files'])} files; sha256 "
+             f"`{(rr.get('sha256') or '?')[:16]}`, baseline sha256 "
+             f"`{(rb.get('sha256') or '?')[:16]}`")
+    L.append(f"- totals of the second pass (NOT in the headline above): "
+             f"{tot['passed']:,} passed / {tot['failed']:,} failed / "
+             f"{tot['skipped']:,} skipped / {tot['errors']} errors; tests: "
+             f"{ttot['executed']:,} executed of {rj['n_ids']:,} listed")
+    L.append(f"- **NEW failures: {len(rj['new_fail'])} · NEW errors: "
+             f"{len(rj['new_err'])} · UNVETTED: {len(rj['unvetted'])} · "
+             f"COVERAGE LOST: {len(rj['lost'])}** · no longer skipped "
+             f"upstream (drop): {len(rj['upstream_runs'])} · touched no "
+             f"Metal device: {len(rj['no_metal'])} · ran on the CPU "
+             f"device: {len(rj['cpu_own'])} · accepted: "
+             f"{len(rj['accepted'])} · still failing (whitelisted): "
+             f"{len(rj['still'])} · fixed: {len(rj['fixed'])} · unverified: "
+             f"{len(rj['unverified'])}")
+    L.append("")
+    for title, items in (
+            ("Run-anyway NEW failures (REGRESSION)", rj["new_fail"]),
+            ("Run-anyway NEW error nodes (REGRESSION)", rj["new_err"]),
+            ("Run-anyway UNVETTED whitelist entries failing (REGRESSION)",
+             rj["unvetted"]),
+            ("Run-anyway COVERAGE LOST (REGRESSION -- a listed id did not "
+             "run)", rj["lost"]),
+            ("No longer skipped upstream (INCOMPLETE -- drop the entries)",
+             rj["upstream_runs"]),
+            ("Passed without touching the metal device (INCOMPLETE -- drop "
+             "the entries)", rj["no_metal"]),
+            ("Ran something on the CPU device of their own (INCOMPLETE -- "
+             "drop the entries)", rj["cpu_own"]),
+            ("Run-anyway ACCEPTED REGRESSIONS (carried into the release on "
+             "Oleg's recorded sign-off)",
+             [f"`{k}` — sign-off: {w}" for k, w in rj["accepted"]]),
+            ("Probe cannot vouch (INCOMPLETE)",
+             [f"`{i}`: {w}" for i, w in sorted(rj["probe_unverified"].items())]),
+            ("Whitelisted, now passing in the run-anyway pass (FIXED -- "
+             "--emit-whitelist removes them)",
+             rj["fixed"] + [f"ERROR {i}" for i in rj["fixed_err"]])):
+        if not items:
+            continue
+        L.append(f"**{title}:**")
+        L.append("")
+        for x in items[:40]:
+            L.append(f"- `{x}`" if "::" in x and ": " not in x else f"- {x}")
+        if len(items) > 40:
+            L.append(f"- … {len(items) - 40} more")
+        L.append("")
+    return L
+
+
+def helpers_section(hj):
+    L = [f"#### Helper modules injected (`{Path(hj['table']).name}`)", ""]
+    for rel, mods in sorted((hj.get("files") or {}).items()):
+        L.append(f"- `{rel}`: " + ", ".join(
+            f"`{m}` " + ("injected from the pinned source tree" if r.get(
+                "injected") else f"NOT injected ({r.get('why')})")
+            for m, r in sorted(mods.items())))
+    if not hj.get("files"):
+        L.append("- none recorded")
+    L.append("")
+    return L
+
+
+RA_HEADER = [
+    "# Run-anyway list: tests UPSTREAM SKIPS on this backend that metaljax",
+    "# runs anyway (scripts/run_jax_tests.py's second pass, plugin",
+    "# scripts/pytest_plugin/mj_run_anyway.py; judged by",
+    "# scripts/release/jax_suite_diff.py against the sibling -counts.csv).",
+    "# Format: one node id per line, then",
+    "#   # gate <file>:<line>[,<file>:<line>] <gate text> | <reason>",
+    "# <file>:<line> is the upstream gate the id bypasses (a",
+    "# @jtu.run_on_devices(...) decorator line, or the line of an in-body",
+    "# `if not jtu.test_device_matches([...]): skipTest` check), relative to",
+    "# the pinned tests tree; the plugin admits exactly that gate for exactly",
+    "# that id, and every other device question in the test answers truly",
+    "# (the metal device).  <reason>: why the test is meaningful on Metal,",
+    "# and anything its body does with the device.  Grouped by file.",
+    "# A listed test must ASSERT something that reaches the plugin: a Metal",
+    "# compile or transfer in its setup is not enough (a test whose only",
+    "# assertion is a trace-time jax error, or that asserts nothing the",
+    "# plugin does, is left out).",
+    "# Maintained from a full gate run of THIS pin with",
+    "#   jax_suite_diff.py <run> --emit-run-anyway <this file>",
+    "# which carries annotations over, drops ids that no longer exist,",
+    "# upstream now runs, that touched no Metal device or that ran something",
+    "# on the CPU device of their own, writes the baseline, and refuses a run",
+    "# with a failing, erroring or skipped listed id or an unexplained",
+    "# coverage loss (a human decides those).  At a pin move the new pin's",
+    "# list is re-keyed by hand first (notes/jax-0.12-pin.md, item 5a).",
+]
+
+
+def write_run_anyway(path, entries, header_extra):
+    """entries: {id: note} (file order kept within each file) -> the list,
+    grouped by file."""
+    by = {}
+    for i, note in entries.items():
+        by.setdefault(file_of(i), []).append((i, note))
+    lines = list(RA_HEADER) + [f"# {x}" for x in header_extra]
+    for f in sorted(by):
+        lines += ["", f"# --- {rel_id(f)} ({len(by[f])})"]
+        lines += [f"{i}  # {note}" for i, note in by[f]]
+    Path(path).write_text("\n".join(lines) + "\n")
+
+
+def ra_file_counts(outcomes_path, keep):
+    """TEST-level counts of one run-anyway outcomes record restricted to
+    the ids in `keep` (run_jax_tests.load_outcomes on the filtered reports)."""
+    import tempfile
+    d = json.loads(Path(outcomes_path).read_text())
+    d["reports"] = [x for x in d.get("reports", [])
+                    if x.get("when") == "collect" or x.get("id") in keep]
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+        json.dump(d, f)
+    try:
+        return R.load_outcomes(f.name)["test_counts"]
+    finally:
+        os.unlink(f.name)
+
+
+def refuse_ra(msg):
+    return refuse(msg, "--emit-run-anyway")
+
+
+def emit_run_anyway(ns, a, j, rj, ra, ra_path, run_problems, outdir,
+                    ra_base=None, ref_problems=(), step_incomplete=()):
+    out = Path(ns.emit_run_anyway)
+    if ns.smoke:
+        return refuse_ra("a --smoke run is a filtered subset; the run-anyway "
+                      "list and its baseline come only from the full run")
+    if run_problems:
+        return refuse_ra(f"the run itself is incomplete ({len(run_problems)} "
+                      f"problem(s), first: {run_problems[0]})")
+    want = _full(DEFAULT_RUN_ANYWAY)
+    if _full(out) != want or _full(ra_path) != want:
+        return refuse_ra(f"--emit-run-anyway {_full(out)} / --run-anyway "
+                      f"{_full(ra_path)}: only the pin's own list {want} is "
+                      f"regenerated, from a run judged against it")
+    if rj is None or not rj["on"]:
+        return refuse_ra(f"no run-anyway list at {ra_path}: nothing to "
+                      f"regenerate (a first list is written by hand, "
+                      f"reviewed, and committed)")
+    if ref_problems:
+        return refuse_ra(f"the references are not the pin's committed ones "
+                      f"({len(ref_problems)}, first: {ref_problems[0]})")
+    if j["new_fail"] or j["new_err"] or j["unvetted"] or j["lost_items"] \
+            or j["main_incomplete"] or j["drift"]:
+        return refuse_ra("the normal pass is not clean (REGRESSION or "
+                      "INCOMPLETE against the whitelist + baseline): "
+                      "regenerate the whitelist first")
+    if rj["list_problems"] or rj["unverified"]:
+        return refuse_ra(f"the run-anyway pass cannot vouch for itself "
+                      f"({(rj['list_problems'] + rj['unverified'])[:1]})")
+    unexplained = ra_unexplained_loss(rj, ra_base)
+    if rj["new_fail"] or rj["new_err"] or rj["unvetted"] or unexplained:
+        return refuse_ra(
+            f"the run-anyway pass is a REGRESSION ({len(rj['new_fail'])} new "
+            f"failures, {len(rj['new_err'])} new errors, "
+            f"{len(rj['unvetted'])} unvetted, {len(unexplained)} coverage "
+            f"loss(es) that no gone id explains, e.g. "
+            f"{(unexplained or ['-'])[0]}): a human fixes it, whitelists "
+            f"it with a class, or removes the entry -- regeneration never "
+            f"absorbs it")
+    # INCOMPLETE items a regeneration resolves: the drops below, a missing
+    # baseline or row, stale rows; anything else refuses
+    # (J4) any item of the STEP's incomplete list (the helper judgment, the
+    # references, the run) beyond what a regeneration resolves refuses;
+    # drift is decided by the flag below
+    ok = set(rj["inc_regen"]) | set(rj["drift"])
+    other = [x for x in list(rj["incomplete"]) + list(step_incomplete)
+             if x not in ok]
+    if other:
+        return refuse_ra(f"the run-anyway pass is INCOMPLETE beyond what a "
+                      f"regeneration resolves ({len(other)}, first: "
+                      f"{other[0]})")
+    if rj["drift"] and not ns.accept_baseline_drift:
+        return refuse_ra(f"run-anyway BASELINE DRIFT in {len(rj['drift'])} "
+                      f"file(s) (first: {rj['drift'][0]}); pass "
+                      f"--accept-baseline-drift to absorb it deliberately")
+    drop = {}
+    for i, k in rj["lost_ids"].items():
+        drop[i] = "no longer exists (collected by neither pass)"
+    for i in rj["upstream_runs"]:
+        drop.setdefault(i, "upstream no longer skips it (the normal pass "
+                           "ran it)")
+    for i in rj["no_metal"]:
+        drop.setdefault(i, "passed without touching the metal device")
+    for i in rj["cpu_own"]:
+        drop.setdefault(i, "ran something on the CPU device of its own")
+    keep = {i: e["note"] for i, e in ra["ids"].items() if i not in drop}
+    today = time.strftime("%Y-%m-%d")
+    ident = ((a["meta"].get("plugin_identity") or {}).get("identity") or "?")
+    # the list's own provenance lines are carried over (the format text
+    # and the per-file group lines are rewritten)
+    std = set(RA_HEADER)
+    carried = [h[2:] if h.startswith("# ") else h.lstrip("#")
+               for h in ra["header"]
+               if h not in std and not re.match(r"^# --- .* \(\d+\)$", h)]
+    write_run_anyway(out, keep, carried + [
+        f"regenerated {today} from {outdir} (identity {ident[:16]}): "
+        f"{len(keep)} ids kept, {len(drop)} removed (each named in the "
+        f"emit output and the git diff)"])
+    prefix = a.get("prefix")
+    cp = ra_counts_path_for(out)
+    files = sorted({file_of(i)[len(prefix) + 1:] for i in keep})
+    with open(cp, "w", newline="") as f:
+        f.write(f"# per-file TEST-level baseline of {out.name} (the "
+                f"run-anyway pass: listed ids only), generated {today} from "
+                f"{outdir} (identity {ident[:16]})\n")
+        if rj["drift"]:
+            f.write(f"# BASELINE-DRIFT absorbed {today} "
+                    f"(--accept-baseline-drift): "
+                    + "; ".join(d.split(" (")[0] for d in rj["drift"][:20])
+                    + "\n")
+            print(f"ABSORBED BASELINE DRIFT in {len(rj['drift'])} file(s)")
+        w = csv.DictWriter(f, fieldnames=["file", *COUNT_FIELDS])
+        w.writeheader()
+        for rel in files:
+            ids = {i for i in keep if file_of(i) == f"{prefix}/{rel}"}
+            tc = ra_file_counts(outdir / R.ra_outcomes_name(rel), ids)
+            w.writerow({"file": rel, **{k: tc[k] for k in COUNT_FIELDS}})
+    for i, why in sorted(drop.items()):
+        print(f"REMOVED {i}: {why}")
+    print(f"\nwrote {out} ({len(keep)} ids in {len(files)} files; removed "
+          f"{len(drop)}) and {cp}")
+    return 0
+
+
+def refuse(msg, what="--emit-whitelist"):
+    print(f"\nREFUSED {what} (nothing written): {msg}")
     return 2
 
 
-def emit(ns, a, wl, j, status, run_problems, baseline, base_drops, outdir):
+def emit(ns, a, wl, j, status, run_problems, baseline, base_drops, outdir,
+         rj=None):
     out = Path(ns.emit_whitelist)
     if ns.smoke:
         return refuse("a --smoke run is a filtered subset; a whitelist and "
@@ -1277,6 +2195,10 @@ def emit(ns, a, wl, j, status, run_problems, baseline, base_drops, outdir):
                      for i in j["skipped_now"]
                      if i not in j["skip_accepted"]}
     unaccepted = sorted((lost_files | skipped_files) - accept)
+    if j.get("ra_regression"):
+        return refuse("the run-anyway pass is a REGRESSION (new failures, "
+                      "unvetted entries or coverage lost); a regression is "
+                      "fixed or whitelisted with a class by a human")
     if j["new_fail"] or j["new_err"] or j["unvetted"] or unaccepted:
         return refuse(
             f"the run is a REGRESSION against {Path(ns.whitelist).name} + "
@@ -1285,9 +2207,10 @@ def emit(ns, a, wl, j, status, run_problems, baseline, base_drops, outdir):
             f"coverage lost in {unaccepted[:3]}); a regression is fixed or "
             f"whitelisted with a class by a human -- regeneration never "
             f"absorbs it")
-    if j["incomplete"]:
-        return refuse(f"the verdict is INCOMPLETE ({len(j['incomplete'])}, "
-                      f"first: {j['incomplete'][0]})")
+    main_inc = [x for x in j["incomplete"] if x not in j.get("ra_items", ())]
+    if main_inc:
+        return refuse(f"the verdict is INCOMPLETE ({len(main_inc)}, "
+                      f"first: {main_inc[0]})")
     if j["drift"] and not ns.accept_baseline_drift:
         return refuse(f"BASELINE DRIFT in {len(j['drift'])} file(s) (first: "
                       f"{j['drift'][0]}); pass --accept-baseline-drift to "
@@ -1308,15 +2231,17 @@ def emit(ns, a, wl, j, status, run_problems, baseline, base_drops, outdir):
                      f"(--accept-baseline-drift): "
                      + "; ".join(d.split(" (")[0] for d in j["drift"][:20]))
         print(f"ABSORBED BASELINE DRIFT in {len(j['drift'])} file(s)")
-    cp, removed = emit_regular(out, a, wl, j, outdir, drops)
+    cp, removed = emit_regular(out, a, wl, j, outdir, drops,
+                               (rj or {}).get("fixed") or [],
+                               (rj or {}).get("fixed_err") or [])
     for k, why in removed:
         print(f"REMOVED {k}: {why}")
     kept = sorted(set(j["skipped_now"]))
     for i in kept:
         print(f"KEPT {i} [{wl['notes'].get(i) or 'UNCLASSIFIED'}]: no longer "
               f"fails but is (partly) SKIPPED -- unverified, not fixed")
-    print(f"\nwrote {out} ({len(wl['fails']) - len(j['fixed_fail'])} "
-          f"failure entries, {len(wl['errs']) - len(j['fixed_err'])} error "
+    print(f"\nwrote {out} ({len(wl['fails']) - len([k for k, _ in removed if not k.startswith('ERROR ')])} "
+          f"failure entries, {len(wl['errs']) - len([k for k, _ in removed if k.startswith('ERROR ')])} error "
           f"entries; removed {len(removed)}, each named above, all FIXED; "
           f"kept {len(kept)} skipped-now entr(y/ies)) and {cp} "
           f"({len(a['rows'])} files); verdict of this run was {status}")

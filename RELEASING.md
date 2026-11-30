@@ -298,6 +298,39 @@ parent PASSED) is a FAILED test, keyed by its parent id. Verdicts:
 - **PASS** — none of the above. Listed ids whose own result PASSED (with no
   failed subtest) are reported FIXED, for removal on approval.
 
+**Run-anyway pass** (2026-11-30). `notes/data/pinned-<pin>-run-anyway.txt`
+lists tests upstream skips on this backend only because of a device
+allow-list (`@jtu.run_on_devices("cpu")`, `if not jtu.test_device_matches([...]):
+skipTest`), each annotated with the gate it bypasses and why it is
+meaningful on Metal. After the normal pass the runner runs exactly those ids
+in a second pytest process per file (`scripts/pytest_plugin/mj_run_anyway.py`:
+it admits each listed gate for its own id only, and every other device
+question in the test keeps its true answer). The headline counts above are
+the normal pass's alone; the second pass has its own records
+(`<file>.run-anyway.*`, `run_anyway_summary.csv`), its own baseline
+`notes/data/pinned-<pin>-run-anyway-counts.csv` (committed, like the pair) and
+its own section in `jax_suite.md` (its failures, errors, losses and accepted
+regressions are counted in the step's headline and named in the report and in
+`accepted_regressions`). A listed id that fails or errors (a teardown error
+of a passing test included) and is not whitelisted with a class is a NEW
+failure (REGRESSION); one that is not collected, or is collected and skipped,
+or a file executing fewer tests or subtests than its baseline row, is
+COVERAGE LOST (REGRESSION); one the normal pass now runs (upstream dropped the
+gate), one that passed without compiling for or transferring to the metal
+device, one that ran something on the CPU device of its own (a CPU
+computation outside host callbacks, or a transfer its own code or a DLPack
+import asked for), one the probe cannot vouch for, baseline drift, and a
+missing or unreadable second-pass record, are INCOMPLETE. No list (or an empty
+one), or a smoke run whose filter selects no listed file: the step is exactly
+what it was before. **Helper modules**:
+`notes/data/pinned-<pin>-test-helpers.tsv` (absent for 0.12.0.1) names test
+files that import a module of jax's source tree the wheel does not ship
+(`jax._src.hypothesis_test_util`); the runner makes exactly those modules
+importable for those files, records it in run.json, and the diff requires
+the record to be the committed table's. This changes the normal pass of those
+files, so the table is created together with the references it was measured
+with.
+
 New failures are not automatically fatal to the *release* — they are fatal to
 the gate: discuss with Oleg; a carried regression is entered BY HAND with the
 class `ACCEPTED-REGRESSION: <where the sign-off is recorded>`.
@@ -329,6 +362,36 @@ closed vocabulary (`jax_suite_diff.py` VETTED_CLASSES,
 (INCOMPLETE, and REGRESSION when its test fails). A test whose subtests
 turn into skips loses coverage at the subtest level: the baseline carries
 `sub_executed` / `sub_skipped` per file.
+The run-anyway list and its baseline are regenerated the same way, as a
+separate step after the pair (the pair's regeneration ignores listed ids that
+no longer exist -- that is list maintenance -- and run-anyway baseline drift;
+every other run-anyway regression refuses it). Review and COMMIT the
+regenerated pair first: `--emit-run-anyway` refuses an uncommitted whitelist
+or baseline (and `--emit-whitelist` always rewrites the pair's provenance
+lines, so the commit is never optional). Then, on the same run:
+
+```bash
+.venv/bin/python scripts/release/jax_suite_diff.py <gate-dir>/jaxtests \
+    --emit-run-anyway notes/data/pinned-0.12.0.1-run-anyway.txt
+```
+
+It keeps every entry with its annotation and drops (printing `REMOVED <id>:
+<why>`) only ids that no longer exist, that upstream now runs, that touched
+no Metal device, or that ran something on the CPU device of their own; it
+refuses (exit 2) a smoke or incomplete run, references that are not the
+committed ones, a normal pass that is not clean, any listed id that fails,
+errors or is skipped, a coverage loss (tests or subtests) that the dropped
+ids do not explain, any other INCOMPLETE item (a listed file outside the
+selection, a record the plugin could not vouch for), and baseline drift
+unless `--accept-baseline-drift` is given (recorded in the csv) — a human
+fixes, whitelists or removes the rest. A whitelisted listed id now passing in
+the second pass is removed from the whitelist by `--emit-whitelist`
+(`REMOVED <id>: FIXED in the run-anyway pass`). A new entry is written by
+hand, with its gate and reason, and reviewed; a listed test must assert
+something that reaches the plugin (a Metal compile or transfer in its setup
+alone is not enough). Review and commit the list and its csv afterwards; the
+rewritten list no longer matches the run it came from, so the next gate run is
+the one that must PASS.
 `scripts/release/gatetools_test.py` is the tooling's self-test (no GPU).
 
 #### Step 3 — texmo (`scripts/release/texmo_gate.sh`, ~18 min)
@@ -673,7 +736,9 @@ and `TEXMO_PREV_RELEASE=` empty):
 | `GATE_DATE` | today | just the directory name (use for re-runs: `2026-08-04-rerun`) |
 
 Fixed policy (change it by editing the tracked default, reviewed like code):
-jax whitelist / baseline = `notes/data/pinned-<pin>-{failures.txt,counts.csv}`
+jax whitelist / baseline = `notes/data/pinned-<pin>-{failures.txt,counts.csv}`,
+run-anyway list / baseline `notes/data/pinned-<pin>-run-anyway{.txt,-counts.csv}`,
+helper table `notes/data/pinned-<pin>-test-helpers.tsv`
 (`jax_suite_diff.py` calls a verdict against any other file INCOMPLETE);
 texmo suite CSV `benchmarks/texmo-suite.csv` (106 configs), `top_confs.jsonl`
 (223), anchor `notes/data/topconfs16k-metal-2026-08-22.jsonl`, geomean
@@ -682,7 +747,8 @@ certified-benign token rows `gemma4-e2b-bf16,llama31-8b-bf16`.  The
 `TEXMO_*` / `MODEL_*` / `JAX_SUITE_*` overrides (`TEXMO_GEOMEAN_TOL`,
 `TEXMO_CONFIG_TOL`, `TEXMO_ANCHOR`, `TEXMO_SUITE_CSV`, `MODEL_REGRESS_TOL`,
 `MODEL_TOKEN_KNOWN`, `MODEL_RUN_JSONL`, `JAX_SUITE_WHITELIST`,
-`JAX_SUITE_COUNTS`, `JAX_SUITE_TESTS`, `JAX_SUITE_JOBS`, the smoke filters)
+`JAX_SUITE_COUNTS`, `JAX_SUITE_RUN_ANYWAY`, `JAX_SUITE_TESTS`,
+`JAX_SUITE_JOBS`, the smoke filters)
 work in `--smoke` runs only.  `MODEL_REGRESS_FAIL` no longer exists:
 carrying a known regression into a release is a recorded sign-off stated in
 the gate report (jax: a whitelist entry classed

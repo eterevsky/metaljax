@@ -199,6 +199,30 @@ Pallas backend) is open for Oleg.
    until the pair is committed (a verdict is judged against HEAD's content).
    `scripts/release/gatetools_test.py` is the tooling's own self-test (synthetic trees, real pytest
    processes, no GPU).
+5a. Rebuild the RUN-ANYWAY list for the new tree (`notes/data/pinned-<version>-run-anyway.txt` + its
+   `-counts.csv`; format and lever: the runner's header and `scripts/pytest_plugin/mj_run_anyway.py`).  It is
+   keyed by the tree's ids and gate lines, and upstream adds and moves device gates between releases, so nothing
+   is carried over automatically, and `--emit-run-anyway` cannot do it (it regenerates only the pin's own list).
+   The working sequence (walked end to end by gatetools_test.py::test_ra2_pin_move_sequence_of_item_5a):
+   (1) by hand, write the new pin's list at its default path -- the old pin's entries re-keyed to the new tree
+   with every gate line re-read from the new source, plus the new tree's device-gated skips that CPU passes --
+   keeping only tests whose ASSERTED behaviour reaches the plugin (a test whose only assertion is a trace-time
+   jax error, or that asserts nothing the plugin does, is out even if its setup touches Metal), and COMMIT it
+   (every reference is judged by its committed content); (2) run the gate on the candidate bundle, bootstrap
+   the pair from that run (item 5), class every UNCLASSIFIED entry the bootstrap wrote (item 5: until then
+   the step reads REGRESSION and step 3 is refused) and commit it: only then does the step read INCOMPLETE for
+   the missing run-anyway baseline alone -- a listed id that fails in the second pass reads as a NEW failure
+   until it is removed from the list (back to step 1) or whitelisted with a class; (3) `jax_suite_diff.py <run> --emit-run-anyway <list>` on the same run (a missing or
+   untracked baseline of a committed list does not stop it) drops the ids that fail the probe rules -- not
+   touching the metal device, or running something on the CPU device of their own outside host callbacks --
+   or that no longer exist / run upstream, and writes the baseline; it refuses failures, skips and coverage
+   losses, which a human resolves by editing the list (back to step 1); (4) review and commit the list and its
+   csv, and run the gate again (the emit rewrote the list's provenance line, so the run of step 2 no longer
+   matches it): it must PASS.  The left-out candidates go into
+   `notes/data/pinned-<version>-run-anyway-leftout.tsv` with their reasons.  Also decide
+   `notes/data/pinned-<version>-test-helpers.tsv` (test files that import a source-tree-only helper such as
+   `jax._src.hypothesis_test_util`): it changes the NORMAL pass, so it is created before the bootstrap run whose
+   whitelist and baseline it shapes, never added to a pin whose references were made without it.
 6. `pyproject.toml` dependency range and version, `src/metaljax/__init__.py`, the venvs (snapshot first), the
    benchmark stacks (`scripts/model_bench/versions.lock.md`), then the docs (CLAUDE.md, README, STATUS,
    RELEASING) -- never by global replace: metaljax's own 0.11.x versions share jax's number space.
