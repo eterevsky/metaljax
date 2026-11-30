@@ -79,7 +79,8 @@ EXTRA=()
 if [ $SMOKE -eq 1 ]; then
   OUTDIR=$GATE_DIR/jaxtests-smoke
   LOG=$GATE_DIR/jax_suite-smoke.log
-  # JAX_SMOKE_FILTER: comma-separated substrings of file paths (any matches)
+  # JAX_SMOKE_FILTER: comma-separated file paths (an exact relative path
+  # selects that file alone) or substrings of them (any matches)
   IFS=, read -r -a _SMOKE_F <<< "${JAX_SMOKE_FILTER:-aot_test}"
   for _f in "${_SMOKE_F[@]}"; do EXTRA+=(--filter "$_f"); done
   gate_say "SMOKE mode: file filter '${JAX_SMOKE_FILTER:-aot_test}'"

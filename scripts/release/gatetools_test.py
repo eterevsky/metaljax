@@ -4717,9 +4717,17 @@ def test_helpers_table_injects_exactly_its_modules(rasetup, tmp_path):
 def test_filter_names_a_file_exactly(tmp_path):
     tree = _make_tree(tmp_path, PIN, {"lax_test.py": BETA,
                                       "random_lax_test.py": BETA,
-                                      "aot_test.py": BETA})
+                                      "aot_test.py": BETA,
+                                      "api_test.py": BETA,
+                                      "array_api_test.py": BETA,
+                                      "custom_api_test.py": BETA})
     pick = lambda *f: [str(p) for p in R.select_files(tree, list(f))]
     assert pick("lax_test.py") == ["lax_test.py"]
+    # the port's case (0.12.1 port.md 8.1): api_test.py is a substring of
+    # array_api_test.py and custom_api_test.py
+    assert pick("api_test.py") == ["api_test.py"]
+    assert pick("api_test") == ["api_test.py", "array_api_test.py",
+                                "custom_api_test.py"]
     assert pick("lax_test") == ["lax_test.py", "random_lax_test.py"]
     assert pick("aot_test") == ["aot_test.py"]
     assert pick("lax_test.py", "aot") == ["aot_test.py", "lax_test.py"]

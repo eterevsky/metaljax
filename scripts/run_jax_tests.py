@@ -1,6 +1,6 @@
 """Run the pinned upstream jax test suite against metaljax, one process per file.
 
-    .venv/bin/python scripts/run_jax_tests.py <outdir> [--jobs N] [--filter SUBSTR]...
+    .venv/bin/python scripts/run_jax_tests.py <outdir> [--jobs N] [--filter FILE|SUBSTR]...
                                              [--tests DIR] [--collect-only]
                                              [--python PY]
                                              [--run-anyway LIST] [--helpers TABLE]
@@ -834,8 +834,9 @@ def main():
     ap.add_argument("--jobs", type=int, default=1,
                     help="parallel files (default 1; a gate must use 1)")
     ap.add_argument("--filter", action="append", default=None,
-                    help="only files whose relative path contains this "
-                         "(repeatable: any of them)")
+                    help="only the file whose relative path IS this, "
+                         "else files whose path contains it (repeatable: "
+                         "any of them)")
     ap.add_argument("--timeout", type=int, default=3600)
     ap.add_argument("--tests", default=None,
                     help=f"tests tree (default: {PIN_DIR}/tests)")
