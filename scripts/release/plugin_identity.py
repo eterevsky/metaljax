@@ -268,7 +268,7 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 
 def pin_version(root=ROOT):
     """The jax / jaxlib version every gate interpreter must have (fix round
-    5): "0.12.0.1" from <root>/scripts/run_jax_tests.py PIN_DIR (the single
+    5): "0.12.1" from <root>/scripts/run_jax_tests.py PIN_DIR (the single
     place the pin is named), or None."""
     try:
         text = (Path(root) / "scripts" / "run_jax_tests.py").read_text()

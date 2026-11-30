@@ -4,7 +4,7 @@
 
 Drives scripts/run_jax_tests.py over synthetic pinned trees (plain pytest /
 unittest files whose behaviour an environment variable switches; the trees
-are named like the pin, jax-v0.12.0.1/tests, with a jax/version.py) and
+are named like the pin, jax-v0.12.1/tests, with a jax/version.py) and
 judges each run with scripts/release/jax_suite_diff.py, covering the verdict
 rules a release gate depends on:
 
@@ -345,7 +345,7 @@ def _no_dev_shim_tools():
 R = _load("run_jax_tests", ROOT / "scripts" / "run_jax_tests.py")
 PI = _load("plugin_identity", ROOT / "scripts" / "release" /
            "plugin_identity.py")
-PIN = R.PIN_DIR                                  # "jax-v0.12.0.1"
+PIN = R.PIN_DIR                                  # "jax-v0.12.1"
 PIN_VERSION = PIN.removeprefix("jax-v")
 KNOWN = "harness [synthetic]: a fixture failure"
 
@@ -1319,7 +1319,7 @@ def test_summary_refuses_jax_record_of_another_identity(tmp_path, groot):
 def test_summary_regression_accepted_is_not_pass(tmp_path, groot):
     _GROOT[:] = [groot]
     gd = _gate_dir(tmp_path, "a" * 64, "REGRESSION-ACCEPTED",
-                   accepted=["jax-v0.12.0.1/tests/x_test.py::T::t"])
+                   accepted=[f"{PIN}/tests/x_test.py::T::t"])
     r = _summary(gd)
     head = next(l for l in r.stdout.splitlines() if l.startswith("**Overall"))
     assert r.returncode == 4, r.stdout

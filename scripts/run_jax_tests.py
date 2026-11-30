@@ -5,11 +5,11 @@
                                              [--python PY]
                                              [--run-anyway LIST] [--helpers TABLE]
 
-The suite is the PINNED release's test tree, `jax-v0.12.0.1/tests` (a
-read-only checkout of the jax-v0.12.0.1 tag next to this repo's root; the
+The suite is the PINNED release's test tree, `jax-v0.12.1/tests` (a
+read-only checkout of the jax-v0.12.1 tag next to this repo's root; the
 pin and how to move it: notes/jax-0.12-pin.md).  --tests points at another
 tree (an older pin, a scout checkout); the node ids it produces are prefixed
-by that tree's checkout directory name, e.g. "jax-v0.12.0.1/tests/...".
+by that tree's checkout directory name, e.g. "jax-v0.12.1/tests/...".
 
 Each file runs in its own process with JAX_PLATFORMS=metal,cpu (metal the
 default device, CPU available for comparisons), sequentially by default:
@@ -155,6 +155,17 @@ run_file, JAX_PLATFORMS=metal,cpu -- logs in
   considered and adds nothing: its only test files are examples/ffi/tests/*,
   which upstream's own pytest config excludes (jax-v0.12.0.1/pyproject.toml
   addopts `--ignore='examples/ffi'`).
+  Re-decided for jax-v0.12.1 (2026-12-01; collect-only per file with the
+  gate interpreter, ~/.cache/metaljax-bench/logs/jax0121/suite-step/
+  subdirs/collect-0121.{out,json}, against the 0.12.0.1 collect.json above):
+  the same subdirectories, no decision changed.  third_party/ 1 file, 7
+  collected (unchanged); pallas/ 60 files, 9,892 collected, 16 erroring
+  (the five Triton / GPU files are gone, fuser_shard_map_test is new);
+  mosaic/ 11 files, 199; multiprocess/ 18 files, 197 (ppermute_test new);
+  thunky/ 3 files, 50; numerics/ now fails to collect (its files import
+  `jax.tests.numerics`, a Bazel-only path), and upstream's own pytest
+  config ignores it (jax-v0.12.1/pyproject.toml addopts
+  `--ignore='tests/numerics'`).
 
 A subdirectory that appears in a future pinned tree and is in neither list
 stops the runner with an error: decide it here, with evidence, rather than
@@ -177,7 +188,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-PIN_DIR = "jax-v0.12.0.1"           # the pinned checkout (notes/jax-0.12-pin.md)
+PIN_DIR = "jax-v0.12.1"             # the pinned checkout (notes/jax-0.12-pin.md)
 
 SUBDIRS_INCLUDED = ("third_party",)
 SUBDIRS_EXCLUDED = {   # reasons and evidence: the module docstring
@@ -185,7 +196,8 @@ SUBDIRS_EXCLUDED = {   # reasons and evidence: the module docstring
     "mosaic": "Mosaic GPU: CUDA-only dialect and runtime",
     "multiprocess": "needs jax's multi-process launcher; all skip",
     "thunky": "XLA:GPU ThunkExecutor programs; all skip",
-    "numerics": "module-level skip 'Only runs under Bazel'",
+    "numerics": "Bazel-only (0.12.0.1: module-level skip; 0.12.1: imports "
+                "jax.tests.numerics, ignored by upstream's pytest config)",
     "filecheck": "lit/FileCheck *.filecheck.py; not pytest-collectable",
 }
 

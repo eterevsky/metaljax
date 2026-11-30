@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Release gate step 2 — the pinned jax test suite (jax-v0.12.0.1/tests).
+# Release gate step 2 — the pinned jax test suite (jax-v0.12.1/tests).
 #
 #   METALJAX_PLUGIN_PATH=~/.cache/metaljax-bench/frozen-<tag>-<sha8>/libmetal_pjrt_native.dylib \
 #       scripts/release/jax_suite.sh [--smoke]
@@ -17,9 +17,9 @@
 # --jobs 1 is load-bearing: parallel (3/4-job) runs UNDER-report failures
 # (campaign lesson, CLAUDE.md item 20 — fft_test showed 3 failures at 4 jobs
 # vs 5 sequentially); jax_suite_diff.py calls a --jobs != 1 run INCOMPLETE.
-# Node ids read "jax-v0.12.0.1/tests/<file>.py::..." (the runner runs pytest
+# Node ids read "jax-v0.12.1/tests/<file>.py::..." (the runner runs pytest
 # from the directory that contains the checkout), which is how the whitelist
-# notes/data/pinned-0.12.0.1-failures.txt is keyed.
+# notes/data/pinned-0.12.1-failures.txt is keyed.
 #
 # Run-anyway pass: when notes/data/pinned-<pin>-run-anyway.txt lists ids, the
 # runner runs them in a second pytest process per file after the normal pass
@@ -41,7 +41,7 @@
 # Verdict (jax_suite_diff.py): PASS / REGRESSION (a failing or erroring test
 # not in the whitelist -- a test with a failed subtest counts, keyed by its
 # parent id -- an UNCLASSIFIED whitelist entry whose test fails, or coverage
-# lost against the per-file baseline notes/data/pinned-0.12.0.1-counts.csv)
+# lost against the per-file baseline notes/data/pinned-0.12.1-counts.csv)
 # / INCOMPLETE (the run cannot vouch for itself) / REGRESSION-ACCEPTED (only
 # entries classed "ACCEPTED-REGRESSION: <sign-off>" fail; never a PASS).
 # Fix round 5: the whitelist and baseline must be COMMITTED (byte-identical

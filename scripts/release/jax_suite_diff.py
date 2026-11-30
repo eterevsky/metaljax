@@ -17,7 +17,7 @@
 <run-outdir> is what scripts/run_jax_tests.py wrote (run.json, selection.txt,
 per test file a .log and an .outcomes.json, summary.csv).  The pin -- which
 tests tree, which whitelist -- has ONE source: run_jax_tests.PIN_DIR (today
-"jax-v0.12.0.1"); the default whitelist is notes/data/pinned-<version>-
+"jax-v0.12.1"); the default whitelist is notes/data/pinned-<version>-
 failures.txt derived from it, its per-file baseline the sibling
 pinned-<version>-counts.csv.  Outside --smoke the run must BE that pin: its
 tests_prefix PIN_DIR/tests and its jax and jaxlib both the pinned version
