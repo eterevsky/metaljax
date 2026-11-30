@@ -867,12 +867,14 @@ main's structure was kept and the guard's rule carried into it
 suite on the fourth round's): no test fails on the fork that passes on
 vanilla.
 
-OPEN at this commit: texmo's big10-b8l256 (`bits.4.oh+bp|gru.1024`), run
-alone with a new model per draw, returned every Metal output NaN against a
-finite CPU reference in 2 of 100 draws on v0.32.5 bundles (c152aaff 1 of
-50, 320fc1ea 1 of 50) and in 0 of 50 on the released 0.12.0; the counts do
-not establish a regression by themselves.  Under investigation with saved
-draws: `~/.cache/metaljax-bench/logs/jax0121/big10-nan/`.
+texmo's big10-b8l256 (`bits.4.oh+bp|gru.1024`), run alone with a new model
+per draw, returned every Metal output NaN against a finite CPU reference in
+2 of 100 draws on v0.32.5 bundles and in 0 of 50 on the released 0.12.0.
+RESOLVED 2026-12-01, not a regression: 300 saved draws replayed on both
+give bit-identical outputs on 0.12.0 and on the final v0.32.5 bundle, the
+one NaN draw is NaN on both, and the cause is the model's gradients
+overflowing (the CPU backend does the same on other draws).
+`notes/texmo-unstable-draws-2026-12.md`.
 
 Not checked: model rows on any v0.32.5 bundle except row 7 (gate cell,
 bundle 216eb6a1) and the small MaxText rows; the jax suite on this commit's
