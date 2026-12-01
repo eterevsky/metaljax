@@ -267,6 +267,39 @@ OPTIONAL_DEPS = {
                   "without it)",
     "mpmath": "numerics/ accuracy references",
 }
+# The selected files (tests-dir-relative) that are COLLECTION ERRORS without
+# the package -- they import it at module level.  A pin baseline row that
+# collected tests in one of them was made WITH the package, so a run whose
+# preflight names it missing cannot be compared with that baseline
+# (jax_suite_diff.py: INCOMPLETE, naming the package).  jax 0.12.1:
+# tests/state_test.py:24 and hypothesis_test_util_test.py:21.  (flatbuffers
+# is not here: export_serialization_back_compat_test imports it under
+# try/except since at least jax 0.12.0.1.)
+OPTIONAL_DEPS_COLLECT = {
+    "hypothesis": ("hypothesis_test_util_test.py", "state_test.py"),
+}
+PREFLIGHT = "preflight.txt"
+PREFLIGHT_HEAD = ("MISSING OPTIONAL TEST DEPENDENCIES — the tests below cannot "
+                  "run; counts are not comparable to a run that has them:")
+
+
+def preflight_text(missing, py):
+    """The preflight record (and console banner) for {name: what}."""
+    lines = [PREFLIGHT_HEAD]
+    lines += [f"  {n}: affects {what}" for n, what in missing.items()]
+    lines.append(f"  install with: VIRTUAL_ENV={Path(py).parent.parent} "
+                 f"uv pip install {' '.join(missing)}")
+    return "\n".join(lines)
+
+
+def preflight_missing(outdir):
+    """The packages a run's preflight record names missing ([] when the
+    runner wrote none: nothing was missing)."""
+    p = Path(outdir) / PREFLIGHT
+    if not p.exists():
+        return []
+    return [m.group(1) for m in re.finditer(r"^  (\S+): affects ",
+                                            p.read_text(), re.M)]
 
 # ---- pytest output parsing (shared with scripts/release/jax_suite_diff.py)
 
@@ -936,14 +969,9 @@ def main():
 
     missing = missing_optional_deps()
     if missing:
-        lines = ["MISSING OPTIONAL TEST DEPENDENCIES — the tests below cannot "
-                 "run; counts are not comparable to a run that has them:"]
-        lines += [f"  {n}: affects {what}" for n, what in missing.items()]
-        lines.append(f"  install with: VIRTUAL_ENV={PY.parent.parent} "
-                     f"uv pip install {' '.join(missing)}")
-        banner = "\n".join(lines)
+        banner = preflight_text(missing, PY)
         print(f"\n{banner}\n", flush=True)
-        (outdir / "preflight.txt").write_text(banner + "\n")
+        (outdir / PREFLIGHT).write_text(banner + "\n")
 
     if args.collect_only:
         rows, all_ids = [], []

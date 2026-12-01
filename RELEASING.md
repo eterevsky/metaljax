@@ -276,9 +276,13 @@ subdirectories run, and why, is in the runner's header).
   `hypothesis` (with its dependency `sortedcontainers`; the `.venv` has
   6.170.24 / 2.4.0 since 2026-12-01) -- the helper table's `state_test.py`
   and `hypothesis_test_util_test.py` import it at module level, so without it
-  both are collection errors that the 0.12.1 whitelist no longer lists, and
-  a full run reads REGRESSION (new errors; the 187 + 9 tests they collect lost);
-  the runner only prints a banner and writes `preflight.txt`. `mpmath` -- the
+  both are collection errors that the 0.12.1 whitelist no longer lists (two
+  new errors, and the 187 + 9 tests they collect lost). The runner only
+  prints a banner and writes `preflight.txt`; `jax_suite_diff.py` reads
+  that record: a missing package the baseline was made with (a file that is
+  a collection error without it collected tests in its baseline row; the
+  runner's `OPTIONAL_DEPS_COLLECT`) makes the run INCOMPLETE, naming the
+  package, whatever else it shows. `mpmath` -- the
   `.venv` has 1.3.0, held below 1.4 by sympy 1.14.0 (which torch pulls in),
   and the nine `FunctionAccuracyTest::testSuccessOnComplexPlane_*_complex64`
   entries are classed CPU-also-fails because of it; jax 0.12.1's own test
@@ -308,7 +312,8 @@ parent PASSED) is a FAILED test, keyed by its parent id. Verdicts:
   committed one (tracked and byte-identical to HEAD; both sha256 and the
   HEAD commit go into `jax_suite.json` and the report), a whitelist id that
   names no test, a duplicate entry, an `ERROR` entry whose test fails without
-  erroring, baseline drift (collected count changed).
+  erroring, baseline drift (collected count changed), a `preflight.txt`
+  naming a package the baseline was made with (above).
 - **REGRESSION-ACCEPTED** (exit 4) — the only failing listed entries are
   classed `ACCEPTED-REGRESSION: <where Oleg's sign-off is recorded>`; never a
   PASS, the ids are printed in the step report and in the summary's overall

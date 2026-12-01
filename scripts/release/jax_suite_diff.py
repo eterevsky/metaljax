@@ -116,7 +116,14 @@ Verdict (release rule 2: never PASS over a regression):
               DRIFT: a file whose collected count (or skipped-subtest count)
               differs from its baseline row while executing no fewer tests
               (subtests), a file without a row, a row without the subtest
-              columns, or no baseline.  INCOMPLETE is never PASS.
+              columns, or no baseline; a run whose preflight.txt (the
+              runner's missing-optional-dependencies record) names a package
+              the baseline was made with -- a selected file that is a
+              collection error without it (run_jax_tests.
+              OPTIONAL_DEPS_COLLECT) collected tests in its baseline row --
+              which reads INCOMPLETE, naming the package, even over new
+              failures (as a whitelist of another tree does).  INCOMPLETE is
+              never PASS.
   REGRESSION-ACCEPTED  none of the above, and some failing test is
               whitelisted "ACCEPTED-REGRESSION: <sign-off>" -- its own
               status and exit code; the report names every such id.
@@ -526,7 +533,7 @@ def analyse(outdir, smoke):
     a = {"incomplete": [], "failures": set(), "errors": set(),
          "files": [], "complete_files": set(), "rows": [], "meta": {},
          "ran": {}, "collect": {}, "subfailed": {}, "subskipped": {},
-         "tests": {}}
+         "tests": {}, "preflight_missing": R.preflight_missing(outdir)}
     inc = a["incomplete"]
     meta_p = outdir / "run.json"
     if not meta_p.exists():
@@ -659,6 +666,27 @@ def coverage(a, baseline, smoke):
     return lost, drift, inc
 
 
+def env_missing(a, baseline):
+    """Optional packages the run's preflight names missing although the
+    baseline was made WITH them: a selected file that is a collection error
+    without the package (run_jax_tests.OPTIONAL_DEPS_COLLECT) has a baseline
+    row that collected tests.  -> [(package, [(file, collected)])].  Such a
+    run measured another environment, not the binary: INCOMPLETE, never a
+    REGRESSION of new collection errors and lost coverage."""
+    out = []
+    if not baseline:
+        return out
+    sel = set(a.get("files") or ())
+    for pkg in a.get("preflight_missing") or ():
+        hits = [(f, baseline[f].get("collected", 0))
+                for f in R.OPTIONAL_DEPS_COLLECT.get(pkg, ())
+                if f in sel and f in baseline
+                and baseline[f].get("collected", 0) > 0]
+        if hits:
+            out.append((pkg, hits))
+    return out
+
+
 def judge(a, wl, baseline, smoke, collected=None, ra_ids=frozenset()):
     """The verdict of analysed run `a` against whitelist `wl` (load_whitelist)
     and `baseline` (load_counts()[0]).  -> dict (see main)."""
@@ -670,6 +698,15 @@ def judge(a, wl, baseline, smoke, collected=None, ra_ids=frozenset()):
     if foreign:
         inc.append(f"whitelist has {len(foreign)} id(s) outside {prefix}/ "
                    f"(e.g. {foreign[0]}): wrong pin?")
+    # (a whitelist of another tree already makes the comparison
+    # meaningless; its report stays what it was)
+    missing_env = [] if foreign else env_missing(a, baseline)
+    for pkg, hits in missing_env:
+        inc.append(
+            f"the run's interpreter lacks {pkg} (preflight.txt), which the "
+            f"pin's baseline was made with: "
+            + ", ".join(f"{f} collected {n}" for f, n in hits)
+            + f" -- install {pkg} in the step interpreter and re-run")
     if wl["dups"]:
         inc.append(f"whitelist lists {len(wl['dups'])} entr(y/ies) twice "
                    f"(e.g. {wl['dups'][0]!r}): an unresolved whitelist")
@@ -779,9 +816,11 @@ def judge(a, wl, baseline, smoke, collected=None, ra_ids=frozenset()):
          f"{i}: whitelisted failure is now SKIPPED, not passing")
         for i in skipped_now if i not in skip_accepted]
 
-    if foreign:
-        # a whitelist for another tree: the comparison itself is meaningless
-        # (every failure would read "new", every pass "fixed")
+    if foreign or missing_env:
+        # a whitelist for another tree, or a run without a package the
+        # baseline had: the comparison itself is meaningless (every failure
+        # would read "new", every pass "fixed"; the package's files collect
+        # nothing)
         status = "INCOMPLETE"
     elif new_fail or new_err or lost_items or unvetted:
         status = "REGRESSION"
@@ -792,7 +831,8 @@ def judge(a, wl, baseline, smoke, collected=None, ra_ids=frozenset()):
     else:
         status = "PASS"
     return {"status": status, "incomplete": inc, "drift": drift,
-            "foreign": foreign, "new_fail": new_fail, "new_err": new_err,
+            "foreign": foreign, "missing_env": missing_env,
+            "new_fail": new_fail, "new_err": new_err,
             "lost": lost, "lost_items": lost_items, "skipped_now": skipped_now,
             "unvetted": unvetted, "accepted": accepted,
             "malformed": malformed,
@@ -1165,7 +1205,7 @@ def judge_run_anyway(a, outdir, ra, ra_path, ra_base, wl, smoke):
 def combined_status(j, rj, hj):
     """The step's status from the main judgment `j` and the run-anyway /
     helper judgments (None = off): the same precedence as judge's."""
-    if j["foreign"]:
+    if j["foreign"] or j.get("missing_env"):
         return "INCOMPLETE"
     rj = rj or {}
     if j["status"] == "REGRESSION" or rj.get("new_fail") or \

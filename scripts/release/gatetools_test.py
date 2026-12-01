@@ -78,6 +78,10 @@ rules a release gate depends on:
     record to be the committed table's; --filter naming a file exactly; and
     with neither list nor table, the diff's report and record on the 0.12.0
     release run byte-identical to the pre-feature diff's.
+  * (2026-12-01) a run whose preflight.txt names a package the baseline
+    was made with (hypothesis: state_test.py collected tests) is
+    INCOMPLETE, naming it; against a baseline made without it, the same
+    run is judged on its own merits.
   * no developer-tools shim: every environment handed to a script (and
     this process's own PATH) finds the real git and otool (resolved once,
     at import) before /usr/bin's xcrun shims.
@@ -1136,6 +1140,50 @@ def test_other_tree_or_jax_incomplete(setup, tmp_path):
     (run2 / "run.json").write_text(json.dumps(meta))
     rc, rec, out = _diff(run2, wl)
     assert (rc, rec["status"]) == (3, "INCOMPLETE"), out
+
+# a file that, like jax 0.12.1's state_test.py, imports an optional package
+# at module level: a collection error without it
+HYPO = '''
+import os
+if os.environ.get("FAKE_MODE") == "nohypothesis":
+    import mj_gatetools_absent_package     # `import hypothesis`, uninstalled
+def test_h():
+    pass
+'''
+
+
+def test_missing_package_the_baseline_had_is_incomplete(setup, tmp_path):
+    """A run whose preflight record (the runner's preflight.txt) names a
+    package the pin's baseline was made WITH -- state_test.py, a collection
+    error without hypothesis, collected tests in its row -- is INCOMPLETE
+    and names the package, not a REGRESSION of new errors / lost coverage.
+    Against a baseline made without the package the same run is judged on
+    its own merits."""
+    tree = _make_tree(tmp_path, PIN, {"state_test.py": HYPO,
+                                      "beta_test.py": BETA})
+    run0 = _run(tree, tmp_path / "run-with", "base")
+    wl = _write_wl(tmp_path / "pinned-HYP-failures.txt", f"{PIN}/tests", [],
+                   _baseline_rows(run0))
+    rc, rec, out = _diff(run0, wl)
+    assert (rc, rec["status"]) == (0, "PASS"), out
+    run = _run(tree, tmp_path / "run-without", "nohypothesis")
+    # what the runner writes when the interpreter lacks hypothesis (this
+    # test's interpreter has it, so the record is written by hand)
+    (run / "preflight.txt").write_text(
+        "MISSING OPTIONAL TEST DEPENDENCIES — the tests below cannot run; "
+        "counts are not comparable to a run that has them:\n"
+        "  hypothesis: affects hypothesis_test_util_test, state_test "
+        "(collection errors without it)\n"
+        "  install with: VIRTUAL_ENV=/x/.venv uv pip install hypothesis\n")
+    rc, rec, out = _diff(run, wl)
+    assert (rc, rec["status"]) == (3, "INCOMPLETE"), out
+    assert any("lacks hypothesis" in x for x in rec["incomplete"]), out
+    wl2 = _write_wl(tmp_path / "pinned-NOHYP-failures.txt", f"{PIN}/tests",
+                    [(f"ERROR {PIN}/tests/state_test.py", KNOWN)],
+                    _baseline_rows(run))
+    rc, rec, out = _diff(run, wl2)
+    assert (rc, rec["status"]) == (0, "PASS"), out
+    assert not any("lacks hypothesis" in x for x in rec["incomplete"]), out
 
 
 def _gatelib(script, tmp, **env):
