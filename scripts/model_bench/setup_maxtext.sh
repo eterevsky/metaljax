@@ -102,6 +102,8 @@ assert md.version("flax") == "0.12.12", "flax must be 0.12.12 (never 0.12.11)"
 # drjax 0.2.0 imports jax.experimental.shard_alike (gone since jax 0.11.2).
 assert md.version("drjax") != "0.2.0", "drjax 0.2.0 does not import on jax 0.12"
 assert md.version("tokamax") == "0.0.12", "tokamax 0.0.13+ drags in xprof"
+# qwix 0.1.8's QtProvider.dot_general rejects jax 0.12.1's reduction_order=.
+assert md.version("qwix") == "0.1.10", "qwix must be 0.1.10 (0.1.8 breaks on jax 0.12.1)"
 assert importlib.util.find_spec("xprof") is None, "xprof installed (grain clash)"
 PY
 

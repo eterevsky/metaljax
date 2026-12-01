@@ -29,13 +29,14 @@ except its first one: the editable metaljax install was written by hand
 the checkout's `pyproject.toml`), because `uv pip install -e` runs `hatch_build.py`, which
 writes into the checkout's `src/metaljax/lib/` (and builds with bazel when no
 dylib is there) while another job was rebuilding it. Its `uv pip freeze`
-matches venv012's line for line apart from jax and jaxlib.
+matches venv012's line for line apart from jax and jaxlib -- and, since the
+qwix bump below, qwix.
 
 | venv (under `~/.cache/metaljax-bench/`) | python | jax | changed in the move | other pins |
 |---|---|---|---|---|
 | `venvs/bench` | 3.13.5 | 0.12.1 | jax, jaxlib (from 0.12.0.1) | as in the jax 0.12 table below |
 | `venvs/gemma` | 3.13.5 | 0.12.1 | jax, jaxlib (from 0.12.0.1) | as below; the kauldron hand patch is still in place |
-| `maxtext/venv0121` | 3.13.5 | 0.12.1 | new venv: jax, jaxlib 0.12.1; every other package as `maxtext/venv012` | `constraints_maxtext.txt` |
+| `maxtext/venv0121` | 3.13.5 | 0.12.1 | new venv: jax, jaxlib 0.12.1; qwix 0.1.8 -> 0.1.10 (below); every other package as `maxtext/venv012` | `constraints_maxtext.txt` |
 | `maxtext/venv012` | 3.13.5 | **0.12.0.1** | unchanged: kept as the jax-0.12.0.1 comparison arm | flax 0.12.12, drjax 0.2.1 |
 | `maxtext/venv` | 3.13.5 | **0.11.0** | unchanged: the jax-0.11 comparison arm | flax 0.12.8, drjax 0.2.0 |
 | `venvs/gemma0120` | 3.13.5 | **0.12.0.1** | new: an APFS clone of `venvs/gemma` as it was before the move, with jax / jaxlib put back to 0.12.0.1 (freeze identical to the pre-move one); the jax-0.12.0.1 comparison arm | as `venvs/gemma`; run it with `PYTHONPATH=~/.cache/metaljax-bench/provenance/v0120/src` (the v0.12.0 loader, `git archive v0.12.0 src`) |
@@ -67,6 +68,45 @@ logits agree to 1.2e-5 and its bf16 logits differ by up to 0.33 (mean 0.016,
 median one bf16 ulp) on both stacks alike: the spread of a random-weights
 model, which grows with depth (0.17 at 2 layers); CPU's own bf16 result is
 0.39 from its f32 one.
+
+### qwix 0.1.8 -> 0.1.10 in `maxtext/venv0121` (2026-12-01)
+
+jax 0.12.1's `jnp.dot` passes `reduction_order=` to `lax.dot_general`;
+qwix 0.1.8's `QtProvider.dot_general` rejects it, so `maxtext-qwix-int8`
+(row 14) and `qwix-int8-qwen3-8b` (row 15) failed before reaching the plugin
+(README_maxtext.md, blocker 9). qwix 0.1.10 accepts it. Its requirements
+were already met (`uv pip install --dry-run` against the venv: only qwix
+changes), so it was installed with `uv pip install --no-deps qwix==0.1.10`,
+the one file fetched (`qwix-0.1.10-py3-none-any.whl`); `uv pip freeze`
+before and after differs in that line only
+(`logs/jax0121/venv-move/maxtext-venv0121.qwix-{before,after}.txt`).
+qwix is now a block-1 pin of `constraints_maxtext.txt` and asserted by
+`setup_maxtext.sh`. Only `maxtext/venv0121` carries qwix among the
+benchmark venvs; `maxtext/venv012` keeps 0.1.8.
+
+Row 14, `final_run.sh`'s maxtext cell (`MAXTEXT_PREFILL_LEN=64`,
+`--decode-tokens 64`), INDICATIVE (machine lock held, no other heavy process
+inside it, but another agent was running model rows between cells;
+`logs/jax0121/pregate/qwix/`). The 0.12.0 gate's record (qwix 0.1.8):
+Metal 25.61 ms/token decode, CPU 104.99, the same 64-token text on both.
+
+| stack | qwix | platform | decode ms/token | prefill ms | text vs the 0.12.0 gate |
+|---|---|---|---|---|---|
+| jax 0.12.1, `frozen-0121rc1-f537ce54` | 0.1.10 | metal, 3 draws | 26.21 / 26.20 / 26.19 | 31.5-31.7 | identical |
+| jax 0.12.1 | 0.1.10 | cpu, 2 draws | 137.4 / 138.0 | 175-177 | identical |
+| jax 0.12.0.1, `frozen-0120rc2-07ccf7b6`, v0.12.0 loader (`venv012`) | 0.1.8 | metal, 2 draws | 26.24 / 26.24 | 31.5-31.6 | identical |
+| same, APFS clone of `venv012` with only qwix changed | 0.1.10 | metal, 2 draws | 26.29 / 26.18 | 31.5-31.7 | identical |
+| `venv012` | 0.1.8 | cpu | 106.8 | 148 | identical |
+| clone of `venv012` | 0.1.10 | cpu | 110.5 | 153 | identical |
+
+So qwix 0.1.10 changes neither text nor Metal decode time on the 0.12.0
+stack, and the row's baseline (25.61, 10 % line 28.17) stays comparable;
+today's machine reads ~26.2 for the released stack too. CPU decode is ~29 %
+slower on jax 0.12.1 than on 0.12.0.1 with either qwix (jax/XLA:CPU, not
+qwix, not the plugin). Peak footprint (`/usr/bin/time -l`): 16.6 GiB on the
+jax 0.12.1 stack against 10.1 GiB on the 0.12.0 stack with either qwix,
+so the growth follows the stack (jax 0.12.1 and/or the rc1 plugin), not
+qwix; the plain `qwen3-06b-maxtext` row reads 17.8 GiB on 0.12.1 too.
 
 ## jax 0.12 move (2026-10-28)
 

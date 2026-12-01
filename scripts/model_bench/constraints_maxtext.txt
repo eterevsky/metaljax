@@ -11,18 +11,25 @@
 #                 0.11.2): the train row dies at import.
 #    tokamax      0.0.13+ imports xprof, whose native module SIGSEGVs after
 #                 grain (README_maxtext.md, blocker 7).
+#    qwix         0.1.8's QtProvider.dot_general rejects the reduction_order=
+#                 keyword jax 0.12.1's jnp.dot passes to lax.dot_general:
+#                 maxtext-qwix-int8 and qwix-int8-qwen3-8b die in the first
+#                 traced dot (README_maxtext.md, blocker 9). 0.1.10 accepts
+#                 it, and on jax 0.12.0.1 gives 0.1.8's text and decode time.
 jax==0.12.1
 jaxlib==0.12.1
 flax==0.12.12
 drjax==0.2.1
 tokamax==0.0.12
+qwix==0.1.10
 #
 # 2. Everything else, pinned to the measured environment: the 2026-08-02
 #    jax-0.11.0 maxtext venv (frozen 2026-10-28, before the jax-0.12 move)
 #    with only block 1 changed -- exactly what maxtext/venv012 (jax
-#    0.12.0.1) and maxtext/venv0121 (jax 0.12.1; this block unchanged)
-#    were built from. A rebuild therefore reproduces the rows' environment
-#    instead of resolving whatever PyPI serves that day. Bump deliberately and
+#    0.12.0.1) and maxtext/venv0121 (jax 0.12.1; this block unchanged
+#    except that qwix 0.1.8 moved to block 1 as 0.1.10) were built from. A
+#    rebuild therefore reproduces the rows' environment instead of
+#    resolving whatever PyPI serves that day. Bump deliberately and
 #    re-measure the maxtext rows when you do. (A constraint only binds a
 #    package that gets installed; listing one here does not install it.)
 absl-py==2.5.0
@@ -79,7 +86,6 @@ pydantic==2.13.4
 pydantic-core==2.46.4
 pygments==2.20.0
 pyyaml==6.0.3
-qwix==0.1.8
 regex==2026.7.19
 requests==2.34.2
 rich==15.0.0

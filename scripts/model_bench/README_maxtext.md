@@ -45,11 +45,11 @@ Both are idempotent. Defaults:
 * checkpoints: `~/.cache/metaljax-bench/maxtext/ckpt/<model>/0/items`
   (`$MAXTEXT_CKPT_ROOT`)
 
-**Versions.** `constraints_maxtext.txt` pins every package: first the five
+**Versions.** `constraints_maxtext.txt` pins every package: first the six
 that are load-bearing on jax 0.12 (jax/jaxlib 0.12.1, flax 0.12.12,
-drjax 0.2.1, tokamax 0.0.12 -- each with its reason), then the rest of the
-measured environment, so a rebuild reproduces it rather than whatever PyPI
-serves that day. The setup script asserts the five and that
+drjax 0.2.1, tokamax 0.0.12, qwix 0.1.10 -- each with its reason), then the
+rest of the measured environment, so a rebuild reproduces it rather than
+whatever PyPI serves that day. The setup script asserts the six and that
 `import grain, tokamax` survives (blocker 7).
 
 **Source revision.** The MaxText tree every published maxtext row ran on is
@@ -64,12 +64,12 @@ every maxtext row's baseline.
 
 | venv | jax | role |
 |---|---|---|
-| `maxtext/venv0121` | 0.12.1 (flax 0.12.12, drjax 0.2.1) | the benchmark env from metaljax 0.12.1 on; built by this script |
-| `maxtext/venv012` | 0.12.0.1 (flax 0.12.12, drjax 0.2.1) | the benchmark env of metaljax 0.12.0; kept as the jax-0.12.0.1 comparison arm |
+| `maxtext/venv0121` | 0.12.1 (flax 0.12.12, drjax 0.2.1, qwix 0.1.10) | the benchmark env from metaljax 0.12.1 on; built by this script |
+| `maxtext/venv012` | 0.12.0.1 (flax 0.12.12, drjax 0.2.1, qwix 0.1.8) | the benchmark env of metaljax 0.12.0; kept as the jax-0.12.0.1 comparison arm |
 | `maxtext/venv` | 0.11.0 (flax 0.12.8, drjax 0.2.0) | kept as the jax-0.11 comparison arm; `setup_maxtext.sh` refuses to re-run on a venv whose jax differs from the constraints (`MAXTEXT_ALLOW_JAX_MOVE=1` overrides) |
 
 All carry the same MaxText tree and checkpoints; venv0121 and venv012 differ
-only in jax/jaxlib.
+only in jax/jaxlib and qwix (blocker 9).
 
 Nothing is written into the repo and nothing is re-downloaded from HF: the
 converter reads the existing `~/.cache/huggingface` snapshots via
@@ -196,6 +196,21 @@ Debug knobs: `MAXTEXT_VERBOSE=1` (restore the ~900 config log lines),
    removed in jax 0.11.2, which kills the train row at import -- **drjax
    0.2.1**. With these, the pinned tree's decode, qwix-int8, train and tiny
    DeepSeek-V2 all run on jax 0.12.0.1, CPU and metal.
+
+9. **The jax 0.12.1 move needed a qwix bump.** jax 0.12.1's `jnp.dot` passes
+   `reduction_order=` to `lax.dot_general`, and qwix 0.1.8's interceptor
+   rejects it (`TypeError: QtProvider.dot_general() got an unexpected keyword
+   argument 'reduction_order'`), so `maxtext-qwix-int8` and
+   `qwix-int8-qwen3-8b` die in the first traced dot, before the plugin is
+   reached. qwix 0.1.10 (2026-11-13) accepts the keyword (and raises
+   `NotImplementedError` only for a non-None value); its requirements (`jax`,
+   `jaxlib`, `flax>=0.12.0`, `numpy`, `opt_einsum`, `absl-py`) were already
+   met, so it went in with `--no-deps` and nothing else moved. **qwix
+   0.1.10** is pinned in block 1. The library's own effect, measured on the
+   released 0.12.0 stack (jax 0.12.0.1, the 0.12.0 plugin, an APFS clone of
+   `maxtext/venv012` with only qwix changed): the same 64-token text as qwix
+   0.1.8 on Metal and CPU, and the same decode time (indicative numbers in
+   `versions.lock.md`), so the row's baseline does not move with the bump.
 
 ## Timing methodology
 
