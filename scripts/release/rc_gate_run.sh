@@ -119,7 +119,7 @@
 #     source around every phase;
 #   * the identity: plugin_identity.py check --probe over the four step
 #     interpreters (the tree's venv, venvs/gemma, venvs/bench,
-#     maxtext/venv012) inside the hold, before any phase; G and C3 get it as
+#     maxtext/venv0121) inside the hold, before any phase; G and C3 get it as
 #     METALJAX_GATE_IDENTITY (gatelib.sh refuses a step of another identity;
 #     stage_c3.sh writes it into every record);
 #   * HEAD and the tree's tracked state are recorded at the start (a tree
@@ -217,7 +217,7 @@ if has C3; then
   why=$(bash scripts/model_bench/stage_c3.sh --check-rows "$C3ROWS" 2>&1) || \
     die "C3 rows '$C3ROWS': $why"
 fi
-INTERPS=("$PY" "$B/venvs/gemma/bin/python" "$B/venvs/bench/bin/python" "$B/maxtext/venv012/bin/python")
+INTERPS=("$PY" "$B/venvs/gemma/bin/python" "$B/venvs/bench/bin/python" "$B/maxtext/venv0121/bin/python")
 for x in "${INTERPS[@]}"; do [ -x "$x" ] || die "no interpreter $x"; done
 # one run per driver directory (G/driver, or G/driver-cap for CAP alone): a
 # second run would mix its steps, phases and machine state into the first's

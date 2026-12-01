@@ -483,7 +483,7 @@ bundle, one guarded process per cell, each at the envelope Oleg approved
 compile-bytes cap, settle prechecks and sleeps, decode lengths,
 METALJAX_DEBUG: the 0.11.9 stage C3's, set per cell; an inherited one is
 refused), then row 7's two standalone re-draws (`c4r7`; `c4r3` and `c4r17b`
-on request). The maxtext rows run on `maxtext/venv012`. Row 20 is excluded
+on request). The maxtext rows run on `maxtext/venv0121`. Row 20 is excluded
 (2026-09-28) and does not exist there. Records and logs go to
 `<gate dir>/c3/`, indexed in `cells.tsv` (time, tag, bench id, exit status,
 outcome, identity, record, flight log); every record carries

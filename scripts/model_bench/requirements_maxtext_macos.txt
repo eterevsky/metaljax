@@ -3,13 +3,13 @@
 # Hand-built from maxtext's src/dependencies/requirements/requirements_decoupled_jax_0_7.1.txt
 # (pip has no "cpu" extra, and the generated tpu/cuda12 extras pull libtpu /
 # nvidia wheels). Install it together with constraints_maxtext.txt so nothing
-# can move jax/jaxlib off 0.12.0.1 -- setup_maxtext.sh does this for you.
+# can move jax/jaxlib off 0.12.1 -- setup_maxtext.sh does this for you.
 # The floors below are what the code needs; the exact versions of the
 # measured environment are pinned in constraints_maxtext.txt.
 #
 # REMOVED from the upstream list, with reasons:
-#   jax==0.7.1              metaljax 0.12 needs jax==0.12.0.x + jaxlib==0.12.0.x
-#                           (constraints_maxtext.txt: 0.12.0.1).
+#   jax==0.7.1              metaljax 0.12.1 needs jax + jaxlib >=0.12.1,<0.12.2
+#                           (constraints_maxtext.txt: 0.12.1).
 #   tensorflow              CANNOT be co-installed: `import grain; import
 #                           tensorflow` (and the reverse order) SEGFAULTs on
 #                           macOS/arm64 -- both ship their own protobuf/absl

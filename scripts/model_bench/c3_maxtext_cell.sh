@@ -4,8 +4,9 @@
 # cb_mx.sh): settle to claimed < MX_SETTLE_MAX GB (default 15; stage_c3.sh
 # passes 22, as 0.11.9 did) and swap < 2 GB, polled every 30 s for up to
 # 900 s, then 10 s; JAX_PLATFORMS=metal, METALJAX_DEBUG=1; mem_guard at the
-# cell's budget.  Changed: the interpreter is maxtext/venv012 (jax 0.12.0.1;
-# 0.11.9 ran maxtext/venv, jax 0.11.0), the log directory is $C3_DIR, the
+# cell's budget.  Changed: the interpreter is maxtext/venv0121 (jax 0.12.1;
+# the 0.12.0 gate ran maxtext/venv012, jax 0.12.0.1; 0.11.9 ran maxtext/venv,
+# jax 0.11.0), the log directory is $C3_DIR, the
 # tree is this script's own, the lock switch is METALJAX_GATE_LOCK
 # (c3_lock.sh; was MX_HOLDS_LOCK), the cell is indexed in $C3_DIR/cells.tsv.
 #
@@ -19,7 +20,7 @@ done
 . "$(dirname "$0")/c3_lock.sh"
 L=${C3_DIR:?set by stage_c3.sh: <gate dir>/c3}
 W=$C3_ROOT
-MAXT=$HOME/.cache/metaljax-bench/maxtext/venv012/bin/python
+MAXT=$HOME/.cache/metaljax-bench/maxtext/venv0121/bin/python
 mkdir -p "$L"
 cd "$W" || exit 2
 : "${METALJAX_PLUGIN_PATH:?pin the frozen binary}"

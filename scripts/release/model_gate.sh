@@ -37,7 +37,8 @@
 # (final_run.sh itself writes ~/.cache/metaljax-bench/logs/final_run.jsonl{,.maxtext}.)
 #
 # Venvs: final_run.sh picks them itself (venvs/bench, venvs/gemma and
-# maxtext/venv012, all jax 0.12.0.1 since 13f7ed0); METALJAX_PLUGIN_PATH is
+# maxtext/venv0121, all jax 0.12.1 since the 2026-12-01 move; 0.12.0.1 from
+# 13f7ed0 on); METALJAX_PLUGIN_PATH is
 # exported to every cell, so each venv's loader loads the gated binary, and
 # gate_require_plugin hashes the metaljax Python files each of the three
 # resolves into the identity (they must agree).  final_run.sh runs the
@@ -72,7 +73,7 @@ MODEL_PYS=()
 if [ $SMOKE -eq 0 ]; then
   MODEL_PYS=("$HOME/.cache/metaljax-bench/venvs/gemma/bin/python"
              "$HOME/.cache/metaljax-bench/venvs/bench/bin/python"
-             "$HOME/.cache/metaljax-bench/maxtext/venv012/bin/python")
+             "$HOME/.cache/metaljax-bench/maxtext/venv0121/bin/python")
 fi
 gate_require_plugin model_gate ${MODEL_PYS[@]+"${MODEL_PYS[@]}"} || exit 2
 BENCH_LOGS=$HOME/.cache/metaljax-bench/logs

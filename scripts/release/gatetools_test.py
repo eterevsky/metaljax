@@ -2540,7 +2540,7 @@ def test_relprep_a_final_run_runs_inside_a_callers_hold(tmp_path):
     _with_test_lock(ROOT / "scripts" / "model_bench" / "final_run.sh", fr, lock)
     home = tmp_path / "home"
     b = _fake_venvs(home, "venvs/gemma/bin/python", "venvs/bench/bin/python",
-                    "maxtext/venv012/bin/python")
+                    "maxtext/venv0121/bin/python")
     (b / "logs").mkdir(parents=True)
     _stub_tools(tmp_path)
     lock.mkdir()
@@ -2585,7 +2585,7 @@ def test_relprep_a_lock_switch_takes_0_or_1_only(tmp_path):
     _venv_link(root)
     home = tmp_path / "home"
     b = _fake_venvs(home, "venvs/gemma/bin/python", "venvs/bench/bin/python",
-                    "maxtext/venv012/bin/python")
+                    "maxtext/venv0121/bin/python")
     (b / "logs").mkdir(parents=True)
     _stub_tools(tmp_path)
     log = tmp_path / "cells.log"
@@ -2794,7 +2794,7 @@ C3_IDENT = "e" * 64
 # flight-log headers of the 0.11.9 cells (B/gate-0.11.9/models/*-0927-*,
 # B/head-final/*g0119*) confirm every budget / sys / rss guard.
 BENCH_PY = "venvs/bench/bin/python"
-MAXT_PY = "maxtext/venv012/bin/python"
+MAXT_PY = "maxtext/venv0121/bin/python"
 C3_EXPECT = [
     ("row15t", "92", MAXT_PY, ["scripts/model_bench/adapter_maxtext.py",
                                "qwix-int8-qwen3-8b", "--decode-tokens", "8"],
@@ -2919,7 +2919,7 @@ def test_relprep_d_stage_c3_every_row_once_with_its_envelope(tmp_path):
     """The big-memory rows' driver, stub interpreters, inside an OUTER hold
     of a test lock: every default row's cell is launched once, in the 0.11.9
     order, with the 0.11.9 envelope (budget, variables, interpreter, decode
-    length, sleeps), the maxtext rows on maxtext/venv012, the gate identity
+    length, sleeps), the maxtext rows on maxtext/venv0121, the gate identity
     in every record; a guard-killed and a failing cell do not stop the later
     rows; the outer lock is never touched; row 20 does not exist.  (The
     outer holder is this test process: an ancestor of the stage, as

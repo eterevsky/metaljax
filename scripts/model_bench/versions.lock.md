@@ -7,7 +7,57 @@ without a matching lock entry is not publishable.
 Recorded **2026-08-02**. Machine: Apple **M5 Max**, 137.4 GB unified memory
 (128 GiB), macOS **26.5.2** (build 25F84), Xcode 26.6.
 
-## jax 0.12 move (2026-10-28) -- current
+## jax 0.12.1 move (2026-12-01) -- current
+
+Host at the move: macOS **27.2.1** (build 26B131), Xcode **27.2** (27B52).
+
+Every benchmark venv the gate runs is now on **jax/jaxlib 0.12.1**, with
+metaljax installed editable from `/Users/oleg/metaljax` (the 0.12.1 loader).
+`bench` and `gemma` moved in place (`uv pip install --no-deps jax==0.12.1
+jaxlib==0.12.1`: jax 0.12.1's requirements -- ml_dtypes >= 0.5.0, numpy >=
+2.2, opt_einsum, scipy >= 1.15 -- were already met, so nothing else moved);
+maxtext got a new venv, `maxtext/venv0121`, built from
+`constraints_maxtext.txt` (block 2 unchanged), so it differs from
+`maxtext/venv012` in jax and jaxlib only. Freezes before and after:
+`~/.cache/metaljax-bench/logs/jax0121/venv-move/` (`*.freeze.txt`,
+`*.after.txt`).
+
+`maxtext/venv0121` was built with `setup_maxtext.sh`'s commands, offline,
+except its first one: the editable metaljax install was written by hand
+(`logs/jax0121/bench-stack/mk_editable.py`: a `.pth` naming the checkout's
+`src/`, and venv012's dist-info with the version, requirements and README of
+the checkout's `pyproject.toml`), because `uv pip install -e` runs `hatch_build.py`, which
+writes into the checkout's `src/metaljax/lib/` (and builds with bazel when no
+dylib is there) while another job was rebuilding it. Its `uv pip freeze`
+matches venv012's line for line apart from jax and jaxlib.
+
+| venv (under `~/.cache/metaljax-bench/`) | python | jax | changed in the move | other pins |
+|---|---|---|---|---|
+| `venvs/bench` | 3.13.5 | 0.12.1 | jax, jaxlib (from 0.12.0.1) | as in the jax 0.12 table below |
+| `venvs/gemma` | 3.13.5 | 0.12.1 | jax, jaxlib (from 0.12.0.1) | as below; the kauldron hand patch is still in place |
+| `maxtext/venv0121` | 3.13.5 | 0.12.1 | new venv: jax, jaxlib 0.12.1; every other package as `maxtext/venv012` | `constraints_maxtext.txt` |
+| `maxtext/venv012` | 3.13.5 | **0.12.0.1** | unchanged: kept as the jax-0.12.0.1 comparison arm | flax 0.12.12, drjax 0.2.1 |
+| `maxtext/venv` | 3.13.5 | **0.11.0** | unchanged: the jax-0.11 comparison arm | flax 0.12.8, drjax 0.2.0 |
+
+The editable installs in `bench` and `gemma` still carry the metadata of
+the metaljax 0.12.0 install (`metaljax-0.12.0.dist-info`, requiring jax
+< 0.12.1), so `uv pip check` reports metaljax's jax/jaxlib requirement as
+unmet there; the code they import is the checkout's (the 0.12.1 loader).
+Reinstalling the editable refreshes it, but runs `hatch_build.py` against
+the checkout.
+
+Checked after the move (plugin pinned to the jax-0.12.1 bundle
+`frozen-j0121-int2-9707130c`; logs `~/.cache/metaljax-bench/logs/jax0121/bench-stack/validate/`):
+each of the three venvs imports the loader from the checkout's `src/`, runs
+`2 * jnp.array([1, 2, 3])` on the metal device and a jit(grad) that matches
+CPU (1.6e-6). `bench`: the gemma4-e2b-bf16 metal cell gives the same 64
+token ids and 103 output tokens as the 0.12.0 gate's record. `maxtext/venv0121`:
+the qwen3-06b-maxtext metal decode gives the same 64-token text as the 0.12.0
+gate. `gemma` (every battery row there is over 20 GiB, so none was run): the
+tiny gemma-lib probe's bf16 logits on CPU are bit-identical to the jax-0.12.0.1
+record; its f32 logits move by 8.8e-6 (scale 2).
+
+## jax 0.12 move (2026-10-28)
 
 Host at the move: macOS **26.6.2** (build 25G83), Xcode **27.2** (27B52; the
 plugin is built with it from metaljax 0.12.0 on).

@@ -25,7 +25,7 @@ LOCK=/tmp/metaljax-bench.lock
 BENCH=$HOME/.cache/metaljax-bench/venvs/bench/bin/python
 # The maxtext rows need their own venv (omegaconf/orbax/flax the bench venv
 # does not carry) -- README_maxtext.md, and what final_run.sh uses.
-MAXT=$HOME/.cache/metaljax-bench/maxtext/venv012/bin/python
+MAXT=$HOME/.cache/metaljax-bench/maxtext/venv0121/bin/python
 # 0.11.2's src/metaljax, extracted read-only for the provenance arm:
 #   git archive v0.11.2 src/metaljax | tar -x -C $V0112
 V0112=$HOME/.cache/metaljax-bench/provenance/v0112

@@ -3,10 +3,10 @@
 #
 #   scripts/model_bench/setup_maxtext.sh [VENV_PATH]
 #
-# Creates a venv (default: $METALJAX_BENCH_HOME/maxtext/venv012), installs metaljax
+# Creates a venv (default: $METALJAX_BENCH_HOME/maxtext/venv0121), installs metaljax
 # editable from this checkout (or from $METALJAX_REPO), then MaxText and its
 # accelerator-free dependency set. Every install runs under
-# constraints_maxtext.txt, which pins jax/jaxlib 0.12.0.1 (MaxText's own
+# constraints_maxtext.txt, which pins jax/jaxlib 0.12.1 (MaxText's own
 # requirements pin jax==0.7.1 and would otherwise downgrade the plugin's ABI)
 # and every other package to the recorded jax-0.12 venv, so a rebuild
 # reproduces the measured environment instead of resolving whatever PyPI
@@ -30,7 +30,7 @@ MAXTEXT_REPO="${MAXTEXT_REPO:-$MAXTEXT_DIR/repo}"
 # git metadata; its files' mtimes (2026-08-02T02:53:44Z, all 1310 of them)
 # are the committer date of 9f9ac05, the main-branch merge of #4626.
 MAXTEXT_REF="${MAXTEXT_REF:-9f9ac051647f0f03eb93b64329802e5ecc1d3e37}"
-VENV="${1:-$MAXTEXT_DIR/venv012}"
+VENV="${1:-$MAXTEXT_DIR/venv0121}"
 PYTHON_VERSION="${PYTHON_VERSION:-3.13.5}"
 CONSTRAINTS="$HERE/constraints_maxtext.txt"
 
@@ -55,7 +55,8 @@ if [ ! -x "$VENV/bin/python" ]; then
   uv venv "$VENV" --python "$PYTHON_VERSION"
 else
   # Re-running on an existing venv must not silently move its jax: the
-  # jax-0.11.0 venv is kept as a comparison arm (README_maxtext.md).
+  # jax-0.11.0 venv and the jax-0.12.0.1 venv012 are kept as comparison
+  # arms (README_maxtext.md).
   have=$("$VENV/bin/python" -c "import importlib.metadata as m; print(m.version('jax'))" 2>/dev/null || true)
   want=$(sed -n 's/^jax==\([^ ]*\).*/\1/p' "$CONSTRAINTS")
   if [ -n "$have" ] && [ "$have" != "$want" ] && [ "${MAXTEXT_ALLOW_JAX_MOVE:-0}" != 1 ]; then
@@ -93,8 +94,8 @@ for p in ("jax", "jaxlib", "metaljax", "maxtext", "flax", "drjax", "tokamax",
         print(f"  {p:18s} {md.version(p)}")
     except md.PackageNotFoundError:
         print(f"  {p:18s} MISSING")
-assert md.version("jax") == "0.12.0.1", "jax was moved off 0.12.0.1"
-assert md.version("jaxlib") == "0.12.0.1", "jaxlib was moved off 0.12.0.1"
+assert md.version("jax") == "0.12.1", "jax was moved off 0.12.1"
+assert md.version("jaxlib") == "0.12.1", "jaxlib was moved off 0.12.1"
 # flax <= 0.12.9 subclasses the renamed hijax.HiPrimitive (import error on
 # jax >= 0.11.2); 0.12.11 shipped a traverse_util break that 0.12.12 reverted.
 assert md.version("flax") == "0.12.12", "flax must be 0.12.12 (never 0.12.11)"

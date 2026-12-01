@@ -36,8 +36,9 @@
 #     METALJAX_PLUGIN_SHA256 and plugin.txt when either is there;
 #   * the gate identity is exported to every cell, so run_bench.py /
 #     adapter_maxtext.py write it into their records (gate_identity);
-#   * the maxtext rows (10, 15) run on maxtext/venv012 (jax 0.12.0.1);
-#     0.11.9 ran them on maxtext/venv (jax 0.11.0);
+#   * the maxtext rows (10, 15) run on maxtext/venv0121 (jax 0.12.1); the
+#     0.12.0 gate ran them on maxtext/venv012 (jax 0.12.0.1), 0.11.9 on
+#     maxtext/venv (jax 0.11.0);
 #   * logs go to <gate dir>/c3/, never logs/gate-0.11.9 or logs/head-final;
 #   * one lock switch for every script (c3_lock.sh); the trap removes only a
 #     lock whose owner file is ours, and no script of the stage exits while
@@ -106,7 +107,7 @@ STEPS=${1:-$C3_DEFAULT}
 GD=${2:-${RELEASE_GATE_DIR:-}}
 B=$HOME/.cache/metaljax-bench
 BENCH=$B/venvs/bench/bin/python
-MAXT=$B/maxtext/venv012/bin/python
+MAXT=$B/maxtext/venv0121/bin/python
 has() { case ",$STEPS," in *",$1,"*) return 0;; *) return 1;; esac; }
 die() { echo "stage_c3: REFUSED: $*" >&2; exit 2; }
 

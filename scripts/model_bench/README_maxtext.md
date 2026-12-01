@@ -37,7 +37,7 @@ scripts/model_bench/convert_checkpoints.sh           # HF -> MaxText Orbax
 
 Both are idempotent. Defaults:
 
-* venv: `~/.cache/metaljax-bench/maxtext/venv012` (override: first argument)
+* venv: `~/.cache/metaljax-bench/maxtext/venv0121` (override: first argument)
 * MaxText checkout: `~/.cache/metaljax-bench/maxtext/repo` (`$MAXTEXT_REPO`),
   fetched as the tarball of commit `9f9ac05` (`$MAXTEXT_REF`, see below)
 * metaljax: installed editable from the checkout holding the script
@@ -46,7 +46,7 @@ Both are idempotent. Defaults:
   (`$MAXTEXT_CKPT_ROOT`)
 
 **Versions.** `constraints_maxtext.txt` pins every package: first the five
-that are load-bearing on jax 0.12 (jax/jaxlib 0.12.0.1, flax 0.12.12,
+that are load-bearing on jax 0.12 (jax/jaxlib 0.12.1, flax 0.12.12,
 drjax 0.2.1, tokamax 0.0.12 -- each with its reason), then the rest of the
 measured environment, so a rebuild reproduces it rather than whatever PyPI
 serves that day. The setup script asserts the five and that
@@ -60,14 +60,16 @@ committer date of `9f9ac051647f0f03eb93b64329802e5ecc1d3e37` (merge of
 main also runs on jax 0.12 once tokamax is held at 0.0.12, but would move
 every maxtext row's baseline.
 
-**Two venvs during the jax 0.12 move** (2026-10-28):
+**Venvs across the jax moves** (jax 0.12: 2026-10-28; jax 0.12.1: 2026-12-01):
 
 | venv | jax | role |
 |---|---|---|
-| `maxtext/venv012` | 0.12.0.1 (flax 0.12.12, drjax 0.2.1) | the benchmark env from metaljax 0.12.0 on; built by this script |
+| `maxtext/venv0121` | 0.12.1 (flax 0.12.12, drjax 0.2.1) | the benchmark env from metaljax 0.12.1 on; built by this script |
+| `maxtext/venv012` | 0.12.0.1 (flax 0.12.12, drjax 0.2.1) | the benchmark env of metaljax 0.12.0; kept as the jax-0.12.0.1 comparison arm |
 | `maxtext/venv` | 0.11.0 (flax 0.12.8, drjax 0.2.0) | kept as the jax-0.11 comparison arm; `setup_maxtext.sh` refuses to re-run on a venv whose jax differs from the constraints (`MAXTEXT_ALLOW_JAX_MOVE=1` overrides) |
 
-Both carry the same MaxText tree, checkpoints and every other package version.
+All carry the same MaxText tree and checkpoints; venv0121 and venv012 differ
+only in jax/jaxlib.
 
 Nothing is written into the repo and nothing is re-downloaded from HF: the
 converter reads the existing `~/.cache/huggingface` snapshots via
@@ -134,7 +136,8 @@ Debug knobs: `MAXTEXT_VERBOSE=1` (restore the ~900 config log lines),
    Hand-built `requirements_maxtext_macos.txt` from
    `src/dependencies/requirements/requirements_decoupled_jax_0_7.1.txt`, plus
    `constraints_maxtext.txt` pinning jax/jaxlib (0.11.0 originally, 0.12.0.1
-   since the jax 0.12 move; MaxText's own file pins `jax==0.7.1`). Ten extra
+   since the jax 0.12 move, 0.12.1 since 2026-12-01; MaxText's own file pins
+   `jax==0.7.1`). Ten extra
    transitive imports had to be added by hand -- each one is annotated in the
    requirements file. (`mlx` is listed too, though nothing on the maxtext
    path imports it: it arrived through metaljax <= 0.11.5's dependency on pip
