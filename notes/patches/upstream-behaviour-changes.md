@@ -61,15 +61,36 @@ Full per-site list: `mlxrebase-0325/behaviour-risks.md` ("Inventory").
 
 ## Rows whose automatic projection-pack decision differs from 0.12.0
 
-From the tile model and the model logs' narration, not from runs; their timing
-is still to be measured (row 7's "nothing" is its measured fastest setting:
-12.6 ms/token vs 13.1 with K+V, bundle 216eb6a1).
+The decisions are from the tile model and the model logs' narration.  Timing:
+row 4 is measured on the final bundle (below).  Row 7's "nothing" was its
+fastest setting on an earlier v0.32.5 bundle (12.6 ms/token, against 13.1 with
+K+V and 13.2 with that bundle's default Q+K+V; bundle 216eb6a1) and is not
+re-measured on the final one.  Row 8 is not measured.  On 2026-12-01 the gate
+cells of rows 7 and 8 would not start: the machine stood at 30.0-30.8 GB
+claimed with no model process alive, against their fixed bar of 30 GB.
 
 | row | group | 0.12.0 auto | now | 0.12.0's choice on the new bundle |
 |---|---|---|---|---|
 | 4 gemma4-E2B bf16 | k1536 512+512 | packed | nothing | `METALJAX_PROJ_PACK=kv` |
 | 7 gpt-oss-20b | k2880 4096+512+512 | K+V | nothing | `=kv` |
 | 8 Qwen3.6-35B-A3B | k2048 512+512; 512+512+256; 8192+512+512 | packed (8192 left alone) | nothing | only the 0.12.0 bundle (`=kv` also changes the row's 8192+4096+32+32 group) |
+
+Row 4, bundle `frozen-j0121-int1-b174723d` against the 0.12.0 bundle on
+jax 0.12.0.1, the battery cell, three interleaved draws per arm
+(`logs/jax0121/measure-2026-12-01`):
+
+| arm | decode ms/token | packs |
+|---|---|---|
+| 0.12.0 | 16.8 / 16.8 / 16.8 | 50, 2007 MB |
+| new, auto | 16.2 / 16.2 / 16.2 | 47, 1998 MB (512+512 left alone) |
+| new, `=kv` | 16.2 / 16.2 / 16.2 | 50, 2007 MB (0.12.0's grouping) |
+| new, `=0` | 16.8 / 16.9 / 16.8 | none |
+
+The 512+512 group is worth nothing on v0.32.5 either way; the other packs
+still earn about 0.6 ms/token.  Prefill shows no arm effect: every arm, 0.12.0
+included, has draws at 16.4-17.4 ms and draws at 24-27 ms.  The 64 recorded
+token ids agree in all 16 cells; `=kv` generates 112 tokens where the other
+arms generate 103.
 
 ## MLX quirks found on the way (not ours, not fixed in the fork)
 

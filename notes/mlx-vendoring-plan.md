@@ -842,8 +842,11 @@ Plugin side (this commit):
   (bn, sn), the policy by the whole tile; `auto` leaves out members of at
   least 256 columns in #4850's bm4 tile when the pack would lose it.
   Rows 4, 7 and 8 now pack differently from 0.12.0 (table in
-  upstream-behaviour-changes.md); row 7's new choice is its measured
-  fastest (12.6 ms/token), rows 4 and 8 are unmeasured.
+  upstream-behaviour-changes.md).  Row 4, measured on the final bundle,
+  decodes at 16.2 ms/token with or without its 512+512 pack (0.12.0:
+  16.8).  Row 7's new choice was its fastest on an earlier v0.32.5 bundle
+  (12.6 ms/token) and is not re-measured on the final one; row 8 is
+  unmeasured.
 * **The stacked relayout check.**  Relayout-on and the slice chain no
   longer accumulate in the same order; each arm is held to an f64
   reference within an empirical margin, with per-layer sentinels (the
