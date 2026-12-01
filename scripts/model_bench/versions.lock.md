@@ -38,6 +38,7 @@ matches venv012's line for line apart from jax and jaxlib.
 | `maxtext/venv0121` | 3.13.5 | 0.12.1 | new venv: jax, jaxlib 0.12.1; every other package as `maxtext/venv012` | `constraints_maxtext.txt` |
 | `maxtext/venv012` | 3.13.5 | **0.12.0.1** | unchanged: kept as the jax-0.12.0.1 comparison arm | flax 0.12.12, drjax 0.2.1 |
 | `maxtext/venv` | 3.13.5 | **0.11.0** | unchanged: the jax-0.11 comparison arm | flax 0.12.8, drjax 0.2.0 |
+| `venvs/gemma0120` | 3.13.5 | **0.12.0.1** | new: an APFS clone of `venvs/gemma` as it was before the move, with jax / jaxlib put back to 0.12.0.1 (freeze identical to the pre-move one); the jax-0.12.0.1 comparison arm | as `venvs/gemma`; run it with `PYTHONPATH=~/.cache/metaljax-bench/provenance/v0120/src` (the v0.12.0 loader, `git archive v0.12.0 src`) |
 
 The editable installs in `bench` and `gemma` still carry the metadata of
 the metaljax 0.12.0 install (`metaljax-0.12.0.dist-info`, requiring jax
@@ -56,6 +57,16 @@ the qwen3-06b-maxtext metal decode gives the same 64-token text as the 0.12.0
 gate. `gemma` (every battery row there is over 20 GiB, so none was run): the
 tiny gemma-lib probe's bf16 logits on CPU are bit-identical to the jax-0.12.0.1
 record; its f32 logits move by 8.8e-6 (scale 2).
+
+The same probe on Metal, released 0.12.0 stack against this candidate
+(`venvs/gemma0120` + the v0.12.0 loader + `frozen-0120rc2-07ccf7b6` against
+`venvs/gemma` + `frozen-j0121-int2-9707130c`; `logs/jax0121/gemma-bf16-baseline/`):
+the bf16 and the f32 logits are bit-identical between the two stacks, at 6
+layers and at 2, and repeat runs are bit-identical. Against CPU, Metal's f32
+logits agree to 1.2e-5 and its bf16 logits differ by up to 0.33 (mean 0.016,
+median one bf16 ulp) on both stacks alike: the spread of a random-weights
+model, which grows with depth (0.17 at 2 layers); CPU's own bf16 result is
+0.39 from its f32 one.
 
 ## jax 0.12 move (2026-10-28)
 
