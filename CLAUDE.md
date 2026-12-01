@@ -62,8 +62,9 @@ executes on the Metal device through plain `jax.numpy`.
 - All changes live in `/Users/oleg/metaljax`. **Never modify `metaljax/jax/`**
   or `metaljax/llvm-project/` — read-only reference clones (gitignored).
   JAX clone HEAD ≈ 2026-07-23 (jax 0.11.0 era). The pinned release is
-  jax 0.12.0.1 (`jax-v0.12.0.1/`, since 2026-10-28; `notes/jax-0.12-pin.md`);
-  `jax-v0.11.2/` and `jax-v0.11.0/` are kept as history. The pinned trees
+  jax 0.12.1 (`jax-v0.12.1/`, since 2026-12-01; `notes/jax-0.12-pin.md`);
+  `jax-v0.12.0.1/` (metaljax 0.12.0's pin), `jax-v0.11.2/` and
+  `jax-v0.11.0/` are kept as history. The pinned trees
   and the `xla*/` checkouts are read-only too.
 - Git: repo remote is git@github.com:eterevsky/metaljax.git. **Commit locally;
   never push** — Oleg pushes himself. No PRs.
@@ -81,8 +82,8 @@ executes on the Metal device through plain `jax.numpy`.
   (RELEASING.md step 6); never a glob, never `dist/`. `git push` and tags
   stay Oleg's.
 - **Version tracks jax** (Oleg, 2026-10-28): metaljax 0.x.y is built and
-  tested against jax 0.x.y and depends on that jax line only (0.12.0:
-  `jax>=0.12.0,<0.12.1`). (History: 0.4.x jumped straight to 0.11.0 to
+  tested against jax 0.x.y and depends on that jax line only (0.12.1:
+  `jax>=0.12.1,<0.12.2`; 0.12.0 was `jax>=0.12.0,<0.12.1`). (History: 0.4.x jumped straight to 0.11.0 to
   start tracking the pin.) **X.Y.Z.T** (Oleg, 2026-11-25): "let's aim to
   follow X.Y.Z version of Jax exactly, but we can have separate minor T
   version in X.Y.Z.T, that doesn't follow JAX version. So our version can
@@ -138,8 +139,12 @@ executes on the Metal device through plain `jax.numpy`.
   which imported the pip `mlx`; the vendoring battery's row-1 A/B is the
   worked example.)
 - Python via **uv**: venv at `metaljax/.venv` (CPython 3.14.4), installed:
-  `jax 0.12.0.1`, `jaxlib 0.12.0.1`, numpy, pytest (the plugin ships its own MLX; a pip
-  `mlx` 0.32.0 is also installed in this venv, and the plugin never loads it). Run things with `.venv/bin/python`.
+  `jax 0.12.1`, `jaxlib 0.12.1`, numpy, pytest, and the test packages the
+  release gate's jax step was referenced with (RELEASING.md step 2):
+  `hypothesis` 6.170.24 (since 2026-12-01; jax 0.12.1's state tests need
+  it) and mpmath 1.3.0 (held by sympy, which torch pulls in; it decides
+  nine complex64 accuracy tests). The plugin ships its own MLX; a pip
+  `mlx` 0.32.0 is also installed in this venv, and the plugin never loads it. Run things with `.venv/bin/python`.
 - Correctness bar: every implemented op/feature gets a pytest comparing Metal
   results against the CPU backend (tolerances appropriate for f32).
 - **Perf-costing correctness fixes need Oleg's sign-off first.** Where
@@ -612,14 +617,16 @@ executes on the Metal device through plain `jax.numpy`.
 
 ## Environment note
 - venv is **Python 3.14.4** (texmo needs PEP-649 lazy annotations; jaxlib
-  0.12.0.1 ships cp314 wheels). The plugin's XLA is jax 0.12.0.1's commit
-  (d8679698, checkout `xla-d8679698/`, WORKSPACE mode, Bazel 8.7.0;
-  `xla-91888df6/` is 0.11.2's and `xla/` keeps 0.11.0's 131bf41, for
-  older commits): PJRT C API 0.116, VHLO 1.22. The benchmark venvs
-  (under `~/.cache/metaljax-bench/`: `venvs/bench`, `venvs/gemma`,
-  `maxtext/venv012`; CPython 3.13.5) are on
-  jax 0.12.0.1; `maxtext/venv` (0.11.0) and `venvs/jax0112` (0.11.2) stay
-  as comparison arms. torch (CPU wheel) installed only so
+  0.12.1 ships cp314 wheels). The plugin's XLA is jax 0.12.1's commit
+  (97b8433b, checkout `xla-97b8433b/`, WORKSPACE mode, Bazel 8.7.0;
+  `xla-d8679698/` is 0.12.0.1's, `xla-91888df6/` 0.11.2's and `xla/`
+  keeps 0.11.0's 131bf41, for older commits): PJRT C API 0.118, VHLO
+  1.25.3. The benchmark venvs (under `~/.cache/metaljax-bench/`:
+  `venvs/bench`, `venvs/gemma`, `maxtext/venv0121`; CPython 3.13.5) are on
+  jax 0.12.1; `maxtext/venv012` and `venvs/gemma0120` (0.12.0.1),
+  `maxtext/venv` (0.11.0) and `venvs/jax0112` (0.11.2) stay as comparison
+  arms (their editable metaljax resolves this checkout's loader: pin an
+  older one with `PYTHONPATH=~/.cache/metaljax-bench/provenance/v0120/src`). torch (CPU wheel) installed only so
   texmo modules import; the JAX path never calls it.
 - Consumers depend on metaljax via a path dependency (uv sources, editable
   or not). The wheel carries the plugin dylib + the vendored MLX runtime
@@ -627,7 +634,7 @@ executes on the Metal device through plain `jax.numpy`.
   `plugin-native/bazel-bin/metal/libmetal_pjrt_native.dylib` there (the
   loader also falls back to bazel-bin), and `METALJAX_PLUGIN_PATH`
   overrides both — measurements pin a frozen binary that way. jax and
-  jaxlib are declared dependencies (>=0.12.0,<0.12.1 — the PJRT header
+  jaxlib are declared dependencies (>=0.12.1,<0.12.2 — the PJRT header
   pin); **mlx is NOT** (0.11.6: the wheel ships its own).
 
 ## Implementation notes (hard-won)
@@ -653,7 +660,13 @@ executes on the Metal device through plain `jax.numpy`.
   fast f32 path only when its goal's implementation measurably does, and says
   so.  Owned by `plugin-native/metal/metal_client.cc` (static initializer,
   which also pins MLX_MAX_OPS_PER_BUFFER=800 / MLX_MAX_MB_PER_BUFFER=512);
-  the loader repeats the rule before dlopen.  bf16 outputs move by ~1 ULP vs
+  the loader repeats the rule before dlopen.  Since 0.12.1 the mode is
+  authoritative: under `high` and `highest` an exported MLX_ENABLE_TF32 /
+  MLX_METAL_GPU_ARCH that disagrees is overridden, with one warning;
+  `default` honours an export; a child that inherits a stricter value
+  keeps it and is told once (`notes/env-flags.md`).  MLX_* is not an
+  interface (Oleg, 2026-11-30: "the fact that we are using MLX is an
+  implementation detail").  bf16 outputs move by ~1 ULP vs
   the pinned kernels (accumulation order); the bf16 fused-attention kernel's
   error is absolute (row-scale), not relative.  The kernel budget is no
   longer a correctness pin: the vendored fork's fence fix retired the
