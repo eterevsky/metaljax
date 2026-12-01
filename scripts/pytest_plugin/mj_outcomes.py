@@ -7,7 +7,7 @@ $MJ_OUTCOMES_OUT, every report pytest's own final line counts
 (terminalreporter.stats, the reports with count_towards_summary -- the same
 selection _pytest.terminal uses for "N passed, M failed, ..."), each with its
 node id in the cwd-relative form the short summary prints
-("jax-v0.12.0.1/tests/<file>.py::Class::test"), plus the per-TEST verdict
+("jax-v<pin>/tests/<file>.py::Class::test"), plus the per-TEST verdict
 `tests` (test_level below).
 
 Why: the -rfE short-summary lines are text ("FAILED <id> - <message>",

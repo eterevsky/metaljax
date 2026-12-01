@@ -339,7 +339,7 @@ def file_of(nid):
 
 
 def rel_id(nid):
-    """'jax-v0.12.0.1/tests/a_test.py::T::t' -> 'a_test.py::T::t'."""
+    """'jax-v<pin>/tests/a_test.py::T::t' -> 'a_test.py::T::t'."""
     return nid.split("/tests/", 1)[1] if "/tests/" in nid else nid
 
 

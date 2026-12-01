@@ -26,9 +26,10 @@
 # (never mixed into its counts) and jax_suite_diff.py judges them against
 # pinned-<pin>-run-anyway-counts.csv (RELEASING.md step 2).
 #
-# Wall time: ~25-35 min for the 163 top-level files (24.0 min at the 0.11.9
-# gate on jax 0.11.2; 25.8 min for gap-1111/suite-m12 on jax 0.12.0.1), plus
-# the included subdirectory third_party/ (one file; the runner header says
+# Wall time: ~25-35 min for the top-level files (168 in jax-v0.12.1, 163 in
+# jax-v0.12.0.1: 24.0 min at the 0.11.9 gate on jax 0.11.2; 25.8 min for
+# gap-1111/suite-m12 on jax 0.12.0.1), plus the included subdirectory
+# third_party/ (one file, so 169 selected on 0.12.1; the runner header says
 # why pallas/, mosaic/, multiprocess/, thunky/, numerics/, filecheck/ are not).
 #
 # Output (all under $GATE_DIR = ~/.cache/metaljax-bench/logs/release-gate/<date>):
