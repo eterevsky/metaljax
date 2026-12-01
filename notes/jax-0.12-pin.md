@@ -11,7 +11,7 @@ re-checked.
 |---|---|---|
 | metaljax version | `0.12.0` | `pyproject.toml:3`; `src/metaljax/__init__.py:17` (`hatch_build.py:53-64` refuses to build when the two differ) |
 | dependency range | `jax>=0.12.0,<0.12.1`, `jaxlib>=0.12.0,<0.12.1` (plus `numpy`, `ml_dtypes`; no `mlx`) | `pyproject.toml:26` |
-| main `.venv` | CPython 3.14.4, jax 0.12.0.1, jaxlib 0.12.0.1, ml_dtypes 0.6.0, numpy 2.5.1, pytest 9.1.1, mpmath 1.3.0, flatbuffers 25.12.19; **no** `hypothesis` | `importlib.metadata` in the venv, `uv pip list`, 2026-11-21 |
+| main `.venv` | CPython 3.14.4, jax 0.12.0.1, jaxlib 0.12.0.1, ml_dtypes 0.6.0, numpy 2.5.1, pytest 9.1.1, mpmath 1.3.0, flatbuffers 25.12.19; **no** `hypothesis` on 2026-11-21 (since 2026-12-01 the `.venv` is on jax / jaxlib 0.12.1 with hypothesis 6.170.24 and sortedcontainers 2.4.0, which the 0.12.1 suite step needs: RELEASING.md, step 2) | `importlib.metadata` in the venv, `uv pip list`, 2026-11-21 (and 2026-12-01) |
 | benchmark venvs | `venvs/bench`, `venvs/gemma`, `maxtext/venv012`: CPython 3.13.5, jax/jaxlib 0.12.0.1, ml_dtypes 0.5.4; `maxtext/venv` stays on 0.11.0 and `venvs/jax0112` on 0.11.2 as comparison arms | `importlib.metadata` in each venv, 2026-11-21; `scripts/model_bench/versions.lock.md` ("jax 0.12 move") |
 | pinned test tree | `jax-v0.12.0.1/` -- tag `jax-v0.12.0.1`, commit `dc4af684446e` ("Prepare for JAX release 0.12.0.1", 2026-10-20); read-only, gitignored | `git -C jax-v0.12.0.1 log -1`, `git describe --tags`; `.gitignore:19` |
 | suite runner default | `run_jax_tests.PIN_DIR = "jax-v0.12.0.1"`; the gate (`scripts/release/jax_suite.sh`) uses the runner's default, and `jax_suite_diff.py` derives its default whitelist `notes/data/pinned-0.12.0.1-failures.txt` from the same constant | `scripts/run_jax_tests.py`, `scripts/release/jax_suite_diff.py` |
@@ -223,7 +223,8 @@ Pallas backend) is open for Oleg.
    `notes/data/pinned-<version>-test-helpers.tsv` (test files that import a source-tree-only helper such as
    `jax._src.hypothesis_test_util`): it changes the NORMAL pass, so it is created before the bootstrap run whose
    whitelist and baseline it shapes, never added to a pin whose references were made without it.
-6. `pyproject.toml` dependency range and version, `src/metaljax/__init__.py`, the venvs (snapshot first), the
+6. `pyproject.toml` dependency range and version, `src/metaljax/__init__.py`, the venvs (snapshot first; the
+   jax step's interpreter keeps the test packages the references were measured with -- RELEASING.md, step 2), the
    benchmark stacks (`scripts/model_bench/versions.lock.md`), then the docs (CLAUDE.md, README, STATUS,
    RELEASING) -- never by global replace: metaljax's own 0.11.x versions share jax's number space.
 

@@ -270,6 +270,24 @@ subdirectories run, and why, is in the runner's header).
   The environment rules are in "Gate knobs" below (refused variables exit 2:
   unset them); every step interpreter must have the pin's jax and jaxlib,
   and `plugin.txt` records each one with its versions.
+- The step interpreter's test packages (2026-12-01). The jax step runs the
+  tree's `.venv` (gatelib refuses another `MJ_PY`), and the pin's references
+  were measured with these packages in it; each one decides counts:
+  `hypothesis` (with its dependency `sortedcontainers`; the `.venv` has
+  6.170.24 / 2.4.0 since 2026-12-01) -- the helper table's `state_test.py`
+  and `hypothesis_test_util_test.py` import it at module level, so without it
+  both are collection errors that the 0.12.1 whitelist no longer lists, and
+  a full run reads REGRESSION (new errors; the 187 + 9 tests they collect lost);
+  the runner only prints a banner and writes `preflight.txt`. `mpmath` -- the
+  `.venv` has 1.3.0, held below 1.4 by sympy 1.14.0 (which torch pulls in),
+  and the nine `FunctionAccuracyTest::testSuccessOnComplexPlane_*_complex64`
+  entries are classed CPU-also-fails because of it; jax 0.12.1's own test
+  requirements ask `mpmath>=1.4.1`, with which they pass on CPU and Metal
+  alike (they would read FIXED). `torch` (`image_test`, +10 tests) and `rich`
+  (`debugging_primitives_test` VisualizeShardingTest, +12) move per-file
+  counts too, and `flatbuffers` jax.export serialization (the runner's
+  `OPTIONAL_DEPS`). Adding, removing or moving one of them is a reference
+  change: re-measure and commit the pair before the gate.
 
 `jax_suite_diff.py` re-derives every count and id from pytest's own output and
 the per-id outcomes record, and judges the run against
