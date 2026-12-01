@@ -255,7 +255,7 @@ METALJAX_PLUGIN_PATH=~/.cache/metaljax-bench/frozen-<tag>-<sha8>/libmetal_pjrt_n
 
 (`run_gates.sh` takes the same `METALJAX_PLUGIN_PATH`.) The step runs
 `scripts/run_jax_tests.py <outdir> --python .venv/bin/python --jobs 1` over the
-pinned tree `jax-v0.12.0.1/tests` (the pin is named once, `PIN_DIR`; which
+pinned tree `jax-v0.12.1/tests` (the pin is named once, `PIN_DIR`; which
 subdirectories run, and why, is in the runner's header).
 
 - `--jobs 1` is load-bearing. Parallel (3/4-job) runs **under-report**
@@ -273,9 +273,9 @@ subdirectories run, and why, is in the runner's header).
 
 `jax_suite_diff.py` re-derives every count and id from pytest's own output and
 the per-id outcomes record, and judges the run against
-`notes/data/pinned-0.12.0.1-failures.txt` (FAILED ids and `ERROR <id>`
+`notes/data/pinned-0.12.1-failures.txt` (FAILED ids and `ERROR <id>`
 entries, each with a class) and the per-file test-level baseline
-`notes/data/pinned-0.12.0.1-counts.csv`. A test with a failed subtest (the
+`notes/data/pinned-0.12.1-counts.csv`. A test with a failed subtest (the
 unittest `self.subTest` jax uses prints only `SUBFAILED … <id>` and leaves the
 parent PASSED) is a FAILED test, keyed by its parent id. Verdicts:
 
@@ -323,7 +323,8 @@ import asked for), one the probe cannot vouch for, baseline drift, and a
 missing or unreadable second-pass record, are INCOMPLETE. No list (or an empty
 one), or a smoke run whose filter selects no listed file: the step is exactly
 what it was before. **Helper modules**:
-`notes/data/pinned-<pin>-test-helpers.tsv` (absent for 0.12.0.1) names test
+`notes/data/pinned-<pin>-test-helpers.tsv` (absent for 0.12.0.1; 0.12.1's names
+`state_test.py` and `hypothesis_test_util_test.py`) names test
 files that import a module of jax's source tree the wheel does not ship
 (`jax._src.hypothesis_test_util`); the runner makes exactly those modules
 importable for those files, records it in run.json, and the diff requires
@@ -339,7 +340,7 @@ After approval, regenerate the whitelist and baseline from the release run:
 
 ```bash
 .venv/bin/python scripts/release/jax_suite_diff.py <gate-dir>/jaxtests \
-    --emit-whitelist notes/data/pinned-0.12.0.1-failures.txt
+    --emit-whitelist notes/data/pinned-0.12.1-failures.txt
 ```
 
 It refuses (exit 2, nothing written) a smoke run, an incomplete run, and any
@@ -372,7 +373,7 @@ lines, so the commit is never optional). Then, on the same run:
 
 ```bash
 .venv/bin/python scripts/release/jax_suite_diff.py <gate-dir>/jaxtests \
-    --emit-run-anyway notes/data/pinned-0.12.0.1-run-anyway.txt
+    --emit-run-anyway notes/data/pinned-0.12.1-run-anyway.txt
 ```
 
 It keeps every entry with its annotation and drops (printing `REMOVED <id>:
