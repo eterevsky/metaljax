@@ -144,6 +144,30 @@ Each stage ships on its own. Sizes are the designs' estimates in lines.
 
 #### Stage 1: the J blob, executable serialization (0.12.1 if green before the freeze, else 0.12.1.1)
 
+**Status (2026-12-11): implemented** (`plugin-native/metal/metal_serialize.{h,cc}`,
+`MetalExecutable::SerializeExecutable`, `MetalClient::LoadSerializedExecutable`,
+`tests/test_serialize.py`). How it differs from the plan below:
+- the identity is the plugin image's LC_UUID plus the VHLO and PJRT C API versions, not
+  section 4's full cache identity;
+- the stored compile options are cut down to what the compile reads (argument and result
+  layouts, replica and partition counts, option overrides), and a load checks and cuts them
+  down again before XLA's `FromProto` (which allocates from a device assignment's declared
+  size before validating it);
+- caps (identity 4 KiB, options 1 MiB, signature 4 MiB) instead of a whole-blob cap; the
+  module must be MLIR bytecode and is parsed first, so the stored options are bounded by the
+  program (a byte budget per argument and result) and their layouts checked structurally
+  against `@main` before XLA builds anything from them;
+- a save runs the load's own acceptance (the same functions) on what it is about to write
+  and refuses what a load would refuse, so the caller's `compiler_options` must fit the
+  program's budget (64 KiB plus 256 bytes per argument and result and 32 per dimension,
+  1 MiB at most);
+- the callback decline uses an exact list of targets and runs at load as well as at save;
+- no `FingerprintExecutable`, and no save-side governor refusal of about 5x: a blob of 64 MiB
+  or more is admitted as 2x its size;
+- the threat model is stated in `metal_serialize.h`: the CRC detects damage and does not
+  authenticate.
+Stage 2's admission is not built: the loader keeps Metal programs out of jax's cache.
+
 **What it does:**
 - **`MetalExecutable::SerializeExecutable`** writes `MJXEXEC\0`, then a u32 format version, then
   flags. Then come the cache identity (section 4), the lengths and a CRC32C. Then the

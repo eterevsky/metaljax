@@ -192,15 +192,22 @@ _CACHE_OFF_FOR_PROCESS = (
     "metaljax: the first program this process compiled runs on metal, so "
     "jax's persistent compilation cache (jax_compilation_cache_dir) is now "
     "off for the whole process, CPU programs included: jax decides once, at "
-    "the first compile, whether the cache is used, and the metal plugin "
-    "cannot serialize executables")
+    "the first compile, whether the cache is used, and jax does not cache "
+    "metal programs")
 
 _CACHE_METAL_NOT_STORED = (
     "metaljax: programs compiled for metal are not stored in jax's persistent "
-    "compilation cache (jax_compilation_cache_dir: the metal plugin cannot "
-    "serialize executables); the programs of the backend that compiled first "
-    "still are (jax may warn 'Error writing persistent compilation cache "
-    "entry' for metal programs that took long to compile)")
+    "compilation cache (jax_compilation_cache_dir: a serialized metal "
+    "executable is its program, and loading one compiles it again, so "
+    "metaljax keeps metal programs out of the cache); the programs of the "
+    "backend that compiled first still are")
+
+_CACHE_HOOK_MISSING = (
+    "metaljax: this jax has no callable "
+    "jax._src.compilation_cache.is_cache_used, so metaljax cannot keep metal "
+    "programs out of jax's persistent compilation cache "
+    "(jax_compilation_cache_dir): metal programs may enter it, and a hit "
+    "compiles the program again")
 
 
 def _cache_note(backend, latched_before, used):
@@ -227,10 +234,11 @@ def _watch_cache_latch():
     is_cache_used(backend) on EVERY compile, and the FIRST call latches the
     answer for the whole process (compilation_cache.py: `_cache_checked`,
     `_cache_used`; platforms tpu / gpu / cpu / neuron only, so a metal first
-    compile turns the cache off for CPU too).  The function is wrapped once,
-    transparently -- the same return value, never a raise of its own, and
-    jax's reset_cache() (which resets the latch, not the function) keeps it
-    -- and `_cache_note` reports, once per process:
+    compile turns the cache off for CPU too).  The function is wrapped once
+    -- jax's own answer for every backend but metal, False for metal (see the
+    wrapper), jax's latch untouched, never a raise of its own, and jax's
+    reset_cache() (which resets the latch, not the function) keeps it -- and
+    `_cache_note` reports, once per process:
       * the latch taken by a metal compile: the cache is off process-wide;
       * the latch taken earlier by a backend that caches: metal programs are
         not stored, that backend's still are.
@@ -242,10 +250,15 @@ def _watch_cache_latch():
     """
     try:
         from jax._src import compilation_cache as cc
-        orig = cc.is_cache_used
-        if getattr(orig, "_metaljax_watch", False):
-            return
+        orig = getattr(cc, "is_cache_used", None)
     except Exception:  # noqa: BLE001 - a missing hook point is not fatal
+        cc = orig = None
+    if not callable(orig):
+        # Not fatal, but no longer silent: the plugin serializes executables,
+        # so without the hook jax may store metal programs in its cache.
+        logger.warning(_CACHE_HOOK_MISSING)
+        return
+    if getattr(orig, "_metaljax_watch", False):
         return
 
     @functools.wraps(orig)
@@ -256,6 +269,16 @@ def _watch_cache_latch():
             _cache_note(backend, latched_before, used)
         except Exception:  # noqa: BLE001 - a note must never break a compile
             pass
+        # The plugin serializes executables (for jax.experimental.
+        # serialize_executable), so once a backend that caches has latched
+        # the cache ON, jax would store and reload metal programs too -- and a
+        # metal "hit" compiles the program again (the blob is the program, not
+        # a compiled artifact).  Admitting metal to the cache is a decision of
+        # its own (notes/compilation-cache-plan-2026-11-30.md, Stage 2), not a
+        # side effect of serialization: metal programs stay out.  jax's own
+        # latch is untouched (`orig` ran above), so CPU caching is unchanged.
+        if getattr(backend, "platform", None) == "metal":
+            return False
         return used
 
     is_cache_used._metaljax_watch = True

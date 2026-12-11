@@ -191,7 +191,8 @@ def test_compilation_cache_warning_once(platforms, order, mode, off,
 
 def test_cache_latch_wrapper_is_transparent():
     """The wrapped compilation_cache.is_cache_used returns what jax's own
-    does, is installed once, and survives jax's reset_cache()."""
+    does (for metal that is False on a fresh latch too, metal not being in
+    jax's list), is installed once, and survives jax's reset_cache()."""
     import tempfile
     import types
     from jax._src import compilation_cache as cc

@@ -35,16 +35,58 @@ Licensed under the Apache License, Version 2.0.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "metal/metal_lowering.h"
+#include "metal/metal_serialize.h"
+#include "mlir/IR/BuiltinOps.h"
 #include "xla/future.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_executable.h"
+#include "xla/pjrt/proto/compile_options.pb.h"
 #include "xla/service/device_assignment.h"
 #include "xla/shape.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
 namespace metaljax {
+
+// What a serialized executable must have been written by to load here (the
+// identity in metal_serialize.h's header): this plugin image's Mach-O LC_UUID
+// -- which ld derives from the image's content, so any change to the plugin
+// gives another one -- plus, for the message a refusal prints, the StableHLO
+// (VHLO) version the plugin reads and its PJRT C API version.  Computed once.
+const std::string& SerializationIdentity();
+
+// The executable's boundary as text: each parameter's and result's element
+// type, dims, memory kind and non-default layout, the donated parameters and
+// the donor aliases.  What jax's IFRT layer stores in its own header at save
+// and trusts at load, so a load compares it with what the stored module
+// lowers to in the loading process.
+std::string BoundarySignature(const LoweredProgram& lowered);
+
+// Custom-call targets that bind something of THIS process (an index into the
+// loader's callback registry, or one of jax's python-callback targets): the
+// exact list, not a pattern.  A program with one is refused at serialize and
+// at load.
+bool IsProcessLocalTarget(absl::string_view target);
+// The first such target `module` calls, or "" when it calls none.
+std::string ProcessLocalCustomCall(mlir::ModuleOp module);
+
+// What a load accepts, as ONE piece of code that the save runs too
+// (MetalExecutable::SerializeExecutable runs it on what it is about to write,
+// MetalClient::LoadSerializedExecutable on what it was given), so a save
+// never writes what a load refuses.  Refusals are DATA_LOSS, their messages
+// start with kLoadRefused.
+//
+// The ranks of @main's arguments and results: what the stored layouts must
+// describe.  A token (or anything unranked) counts as rank 0.  No @main:
+// refused.
+absl::StatusOr<ProgramRanks> MainRanks(mlir::ModuleOp module);
+// The stored compile options checked against the program (`ranks`, from
+// MainRanks) and cut down to what this plugin honours, BEFORE
+// xla::CompileOptions::FromProto sees them (metal_executable.cc says why and
+// in what order).
+absl::StatusOr<xla::CompileOptionsProto> HonouredOptions(
+    absl::string_view bytes, const ProgramRanks& ranks);
 
 class MetalExecutable final : public xla::PjRtExecutable {
  public:
@@ -67,8 +109,11 @@ class MetalExecutable final : public xla::PjRtExecutable {
   // compile decisions work on the tape, below this representation -- and
   // saying so by handing back the real program beats answering nothing at all
   // (jax turns a refusal into `None`, and every caller that greps the text
-  // then fails on a `NoneType`).  A test that asserts XLA's own pipeline ran
-  // (an early-inlined call, a DCE'd dead add) still fails, and correctly so.
+  // then fails on a `NoneType`).  A dead op is already absent: the
+  // compile's StableHLO cleanup has dropped it before the conversion.
+  // Nothing of XLA's HLO pipeline runs (no call inlining, no algebraic
+  // simplifier, no fusion, no layout assignment), so a test that asserts one
+  // of those ran (an early-inlined call) still fails, and correctly so.
   //
   // Converted on demand and cached: the conversion costs more than any caller
   // of a debugging surface should pay per compile, and a module using
@@ -119,6 +164,16 @@ class MetalExecutable final : public xla::PjRtExecutable {
     return options_;
   }
 
+  // PJRT executable serialization (`jax.experimental.serialize_executable`,
+  // and what jax's persistent cache would call): the program this executable
+  // was compiled from, its compile options and a text of its boundary, framed
+  // by metal_serialize.h.  NOT a cache: a load compiles the stored module
+  // again (MetalClient::LoadSerializedExecutable) and saves no time.  A
+  // program holding a host callback is refused here: its callback is an index
+  // into this process's registry (src/jax_plugins/metal/__init__.py), which a
+  // load in another process could resolve to an unrelated live function.
+  absl::StatusOr<std::string> SerializeExecutable() const override;
+
   // What this executable knows about its own cost.  Deliberately NOT XLA's
   // property names: there is no cost model here and no flop count to give, so
   // the answer is the tape's own facts (jax documents the structure as
@@ -127,6 +182,9 @@ class MetalExecutable final : public xla::PjRtExecutable {
   GetCostAnalysis() const override;
 
  private:
+  // SerializeExecutable's body; whatever it throws is caught there.
+  absl::StatusOr<std::string> SerializeUnguarded() const;
+
   std::shared_ptr<const LoweredProgram> lowered_;
   xla::CompileOptions options_;
   std::string name_;
@@ -178,6 +236,10 @@ class MetalLoadedExecutable final : public xla::PjRtLoadedExecutable {
 
   void Delete() override { deleted_ = true; }
   bool IsDeleted() const override { return deleted_; }
+
+  // BoundarySignature of the tape this executable was compiled to (what a
+  // load of a serialized executable compares).
+  std::string Signature() const { return BoundarySignature(*lowered_); }
 
  private:
   // One replay: check the arguments against what the tape expects, run it,

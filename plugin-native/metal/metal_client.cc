@@ -44,9 +44,13 @@ Licensed under the Apache License, Version 2.0.
 #include "metal/metal_dtypes.h"
 #include "metal/metal_executable.h"
 #include "metal/metal_lowering.h"
+#include "metal/metal_serialize.h"
 #include "metal/metal_stream.h"
 #include "stage_pool.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/OwningOpRef.h"
+#include "xla/pjrt/mlir_to_hlo.h"
 #include "mlx/mlx.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
@@ -1271,6 +1275,109 @@ MetalClient::CompileAndLoad(xla::MaybeOwningMlirModule module,
     return absl::InvalidArgumentError(
         "metaljax-native: CompileAndLoad received no module.");
   }
+  ASSIGN_OR_RETURN(std::unique_ptr<MetalLoadedExecutable> executable,
+                   CompileModule(mlir_module, std::move(options)));
+  return executable;
+}
+
+absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>
+MetalClient::LoadSerializedExecutable(absl::string_view serialized,
+                                      std::optional<xla::CompileOptions> options,
+                                      const xla::LoadOptions& load_options) {
+  // Nothing is parsed before the framing, the caps, the CRC and the identity
+  // have passed (metal_serialize.h, which also states the threat model: the
+  // CRC detects damage, it does not authenticate -- a load compiles a program
+  // supplied by whoever stored the bytes, and must do no worse than the
+  // ordinary compile of it would).
+  ASSIGN_OR_RETURN(SerializedParts parts,
+                   DecodeExecutable(serialized, SerializationIdentity()));
+  // The module FIRST: the stored options are checked against it.  The
+  // context lives as long as the compile: the executable keeps no MLIR (the
+  // compile writes the module back to bytecode, as for any compile).  The
+  // module is bytecode (DecodeExecutable checked its magic): MLIR's text
+  // parser recurses per nesting level without bound, and a crafted text
+  // module crashed it.  The bytecode reader can still throw on crafted bytes
+  // (LLVM's "SmallVector unable to grow"): every throw becomes a status.
+  mlir::MLIRContext context;
+  absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> module = [&] {
+    using Result = absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>>;
+    try {
+      return xla::ParseMlirModuleString(parts.module, context);
+    } catch (const std::exception& e) {
+      return Result(absl::DataLossError(
+          absl::StrCat(kLoadRefused, "its program does not parse: ", e.what())));
+    } catch (...) {
+      return Result(absl::DataLossError(
+          absl::StrCat(kLoadRefused, "its program does not parse")));
+    }
+  }();
+  if (!module.ok()) {
+    if (absl::StartsWith(module.status().message(), kLoadRefused))
+      return EscapedStatus(module.status());
+    return absl::DataLossError(
+        absl::StrCat(kLoadRefused, "its program does not parse: ",
+                     EscapeForStatus(module.status().message())));
+  }
+  // A host callback binds this process: refused at load as at serialize
+  // (the same exact predicate), before anything compiles it.  A blob written
+  // by SerializeExecutable never has one; crafted bytes might, and the load
+  // would bind the stored registry index to whatever callable this process
+  // registered under it.
+  if (const std::string bound = ProcessLocalCustomCall(**module);
+      !bound.empty()) {
+    return absl::FailedPreconditionError(absl::StrCat(
+        kLoadRefused, "its program calls a host callback (custom call '",
+        EscapeForStatus(bound, 256),
+        "'), which binds the process that compiled it"));
+  }
+  if (!options.has_value()) {
+    ASSIGN_OR_RETURN(ProgramRanks ranks, MainRanks(**module));
+    absl::StatusOr<xla::CompileOptionsProto> proto =
+        HonouredOptions(parts.options, ranks);
+    if (!proto.ok()) return EscapedStatus(proto.status());
+    absl::StatusOr<xla::CompileOptions> from = [&] {
+      try {
+        return xla::CompileOptions::FromProto(*proto);
+      } catch (const std::exception& e) {
+        return absl::StatusOr<xla::CompileOptions>(absl::DataLossError(
+            absl::StrCat(kLoadRefused, "its compile options: ", e.what())));
+      } catch (...) {
+        return absl::StatusOr<xla::CompileOptions>(absl::DataLossError(
+            absl::StrCat(kLoadRefused, "its compile options throw")));
+      }
+    }();
+    if (!from.ok()) return EscapedStatus(from.status());
+    options = *std::move(from);
+  }
+  absl::StatusOr<std::unique_ptr<MetalLoadedExecutable>> compiled = [&] {
+    using Result = absl::StatusOr<std::unique_ptr<MetalLoadedExecutable>>;
+    try {
+      return CompileModule(**module, *std::move(options));
+    } catch (const std::exception& e) {
+      return Result(absl::InternalError(absl::StrCat(
+          kLoadRefused, "compiling its program threw: ", e.what())));
+    } catch (...) {
+      return Result(absl::InternalError(
+          absl::StrCat(kLoadRefused, "compiling its program threw")));
+    }
+  }();
+  if (!compiled.ok()) return EscapedStatus(compiled.status());
+  std::unique_ptr<MetalLoadedExecutable> executable = *std::move(compiled);
+  if (const std::string here = executable->Signature();
+      here != parts.signature) {
+    return absl::FailedPreconditionError(absl::StrCat(
+        kLoadRefused,
+        "its program lowers to another boundary in this process than in the "
+        "one that saved it (the environment differs?)\n  saved:\n",
+        EscapeForStatus(parts.signature), "  here:\n",
+        EscapeForStatus(here)));
+  }
+  return executable;
+}
+
+absl::StatusOr<std::unique_ptr<MetalLoadedExecutable>>
+MetalClient::CompileModule(mlir::ModuleOp mlir_module,
+                           xla::CompileOptions options) {
   // The caller's `compiler_options` (jax's `lowered.compile(compiler_options=)`)
   // are XLA debug-option overrides, and XLA validates them against the flag
   // registry -- an unknown name or an unparseable value is the caller's error,

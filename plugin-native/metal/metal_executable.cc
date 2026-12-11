@@ -19,19 +19,29 @@ Licensed under the Apache License, Version 2.0.
 #include <utility>
 #include <vector>
 
+#include <dlfcn.h>
+#include <mach-o/loader.h>
+
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_format.h"
+#include "absl/strings/str_join.h"
+#include "absl/strings/strip.h"
 #include "absl/types/span.h"
 #include "metal/metal_attempt.h"
 #include "metal/metal_buffer.h"
 #include "metal/metal_names.h"
 #include "metal/metal_recognize.h"
+#include "metal/metal_serialize.h"
 #include "metal/metal_stream.h"
+#include "stablehlo/dialect/Version.h"
+#include "xla/pjrt/c/pjrt_c_api.h"
+#include "xla/tsl/lib/strings/proto_serialization.h"
 #include "mhlo/transforms/passes.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinAttributeInterfaces.h"
@@ -1795,6 +1805,448 @@ MetalExecutable::GetOutputMemoryKinds() const {
   for (const ValueSpec& spec : lowered_->results)
     kinds.push_back(spec.host_memory ? kHostMemoryKind : kMemoryKind);
   return std::vector<std::vector<absl::string_view>>{std::move(kinds)};
+}
+
+namespace {
+
+// The LC_UUID of the Mach-O image holding this function: the plugin dylib (or
+// a test binary that links the plugin statically).  "none" if dyld cannot say.
+std::string ThisImageUuid() {
+  Dl_info info{};
+  if (dladdr(reinterpret_cast<const void*>(&ThisImageUuid), &info) == 0 ||
+      info.dli_fbase == nullptr)
+    return "none";
+  const auto* header = static_cast<const mach_header_64*>(info.dli_fbase);
+  if (header->magic != MH_MAGIC_64) return "none";
+  const auto* cmd = reinterpret_cast<const load_command*>(header + 1);
+  for (uint32_t i = 0; i < header->ncmds; i++) {
+    if (cmd->cmd == LC_UUID) {
+      const auto* u = reinterpret_cast<const uuid_command*>(cmd);
+      std::string out;
+      for (int b = 0; b < 16; b++) {
+        absl::StrAppendFormat(&out, "%02X", u->uuid[b]);
+        if (b == 3 || b == 5 || b == 7 || b == 9) out += "-";
+      }
+      return out;
+    }
+    cmd = reinterpret_cast<const load_command*>(
+        reinterpret_cast<const char*>(cmd) + cmd->cmdsize);
+  }
+  return "none";
+}
+
+}  // namespace
+
+// Custom-call targets whose backend_config binds something of THIS process:
+// the loader's `metaljax_callback` (an index into its callback registry,
+// metal_lowering.cc kCallbackTarget), and jax's own python-callback targets
+// (jax/_src/callback.py, jaxlib), should one ever reach this plugin.
+bool IsProcessLocalTarget(absl::string_view target) {
+  static constexpr absl::string_view kTargets[] = {
+      "metaljax_callback",
+      "xla_python_cpu_callback",
+      "xla_python_gpu_callback",
+      "xla_ffi_python_cpu_callback",
+      "xla_ffi_python_gpu_callback",
+      "xla_ffi_partitioned_python_cpu_callback",
+      "xla_ffi_partitioned_python_gpu_callback",
+      "xla_buffer_python_cpu_callback",
+      "xla_buffer_python_gpu_callback",
+      "xla_buffer_python_gpu_callback_cmd_buffer",
+  };
+  for (absl::string_view t : kTargets)
+    if (target == t) return true;
+  return false;
+}
+
+std::string ProcessLocalCustomCall(mlir::ModuleOp module) {
+  std::string bound;
+  module->walk([&bound](mlir::Operation* op) {
+    if (op->getName().getStringRef() != "stablehlo.custom_call")
+      return mlir::WalkResult::advance();
+    auto target = op->getAttrOfType<mlir::StringAttr>("call_target_name");
+    if (target && IsProcessLocalTarget(target.getValue())) {
+      bound = target.getValue().str();
+      return mlir::WalkResult::interrupt();
+    }
+    return mlir::WalkResult::advance();
+  });
+  return bound;
+}
+
+namespace {
+
+// One stored layout against the program value it is for: an array shape (no
+// tuple, no nested shape) with at most `rank` dims, dynamic-dim flags and
+// minor_to_major entries, and none of the layout parts the compile refuses
+// anyway (DensePermutationLayout: no tiles, split configs or physical
+// shape).  Checked on the proto, before xla::Shape::FromProto builds
+// anything from it.
+absl::Status CheckStoredLayout(const xla::ShapeProto& shape, int64_t rank,
+                               absl::string_view what) {
+  auto refuse = [&](absl::string_view why) {
+    return absl::DataLossError(absl::StrCat(
+        kLoadRefused, "its compile options give ", what, " (rank ", rank,
+        ") ", why));
+  };
+  if (shape.element_type() == xla::TUPLE || shape.tuple_shapes_size() > 0)
+    return refuse("a tuple layout");
+  if (shape.dimensions_size() > rank ||
+      shape.is_dynamic_dimension_size() > rank) {
+    return refuse(absl::StrCat("a layout of ", shape.dimensions_size(),
+                               " dims"));
+  }
+  if (shape.has_layout()) {
+    const xla::LayoutProto& layout = shape.layout();
+    if (layout.minor_to_major_size() > rank ||
+        layout.dim_level_types_size() > rank ||
+        layout.dim_unique_size() > rank || layout.dim_ordered_size() > rank) {
+      return refuse(absl::StrCat("a layout of ", layout.minor_to_major_size(),
+                                 " minor_to_major entries (or more "
+                                 "per-dim entries than dims)"));
+    }
+    if (layout.tiles_size() > 0 || layout.split_configs_size() > 0 ||
+        layout.has_physical_shape()) {
+      return refuse("a tiled, split or physical-shape layout");
+    }
+  }
+  return absl::OkStatus();
+}
+
+}  // namespace
+
+// The ranks of @main's arguments and results: what the stored layouts must
+// describe.  A token (or anything unranked) counts as rank 0.
+absl::StatusOr<ProgramRanks> MainRanks(mlir::ModuleOp module) {
+  auto main = module.lookupSymbol<mlir::func::FuncOp>("main");
+  if (!main) {
+    return absl::DataLossError(
+        absl::StrCat(kLoadRefused, "its program has no @main"));
+  }
+  auto rank = [](mlir::Type type) -> int64_t {
+    auto ranked = mlir::dyn_cast<mlir::RankedTensorType>(type);
+    return ranked ? ranked.getRank() : 0;
+  };
+  ProgramRanks ranks;
+  for (mlir::Type t : main.getFunctionType().getInputs())
+    ranks.arguments.push_back(rank(t));
+  for (mlir::Type t : main.getFunctionType().getResults())
+    ranks.results.push_back(rank(t));
+  return ranks;
+}
+
+// The stored compile options, checked against the program and cut down to
+// what this plugin honours BEFORE xla::CompileOptions::FromProto sees them.
+// FromProto allocates from declared sizes before validating them --
+// DeviceAssignment::Deserialize zero-fills replica_count x computation_count
+// first (xla/service/device_assignment.cc), so 13 bytes asked for 1.6 GiB --
+// and builds an xla::Shape for every layout it is given (a crafted 1 MiB
+// options region of empty result-layout tuple elements once loaded and
+// pinned ~400 MB).  So, in order:
+//   * the bytes are bounded by the program (StoredOptionsBudget), before
+//     protobuf's parse, which allocates a message per repeated element;
+//   * no replica, partition or device assignment but 1 x 1;
+//   * the layouts are checked STRUCTURALLY against @main: no argument
+//     layouts or exactly one per argument; a result layout only with argument
+//     layouts (the compile ignores it otherwise, ApplyCompileOptionLayouts),
+//     and then one shape or a tuple of exactly one per result; every shape
+//     an array of AT MOST its value's rank (CheckStoredLayout: a bound on
+//     what FromProto builds; the compile then requires exactly the value's
+//     element type and dims, ApplyCompileOptionLayouts);
+//   * only the honoured fields are copied on: argument_layouts,
+//     result_layout, num_replicas, num_partitions, env_option_overrides --
+//     what a serialize writes (SerializeExecutable).  Anything else is
+//     dropped unread.
+// The same function judges a blob at save (SerializeUnguarded) and at load.
+absl::StatusOr<xla::CompileOptionsProto> HonouredOptions(
+    absl::string_view bytes, const ProgramRanks& ranks) {
+  // The codec's cap too (DecodeExecutable checks it first at load), so the
+  // limit a refusal names is the one that holds.
+  const uint64_t budget = std::min(StoredOptionsBudget(ranks), kMaxOptions);
+  if (bytes.size() > budget) {
+    return absl::DataLossError(absl::StrCat(
+        kLoadRefused, "its compile options are ", bytes.size(),
+        " bytes; a serialized executable holds at most ", budget,
+        " for this program (64 KiB plus 256 bytes per argument and result "
+        "and 32 per dimension, 1 MiB at most: ",
+        ranks.arguments.size(), " arguments, ", ranks.results.size(),
+        " results)"));
+  }
+  xla::CompileOptionsProto stored;
+  // The size fits an int: the budget is far below 2 GiB.
+  if (!stored.ParseFromArray(bytes.data(), static_cast<int>(bytes.size()))) {
+    return absl::DataLossError(
+        absl::StrCat(kLoadRefused, "its compile options do not parse"));
+  }
+  const xla::ExecutableBuildOptionsProto& build =
+      stored.executable_build_options();
+  bool one = build.num_replicas() == 1 && build.num_partitions() == 1;
+  if (build.has_device_assignment()) {
+    const xla::DeviceAssignmentProto& da = build.device_assignment();
+    one = one && da.replica_count() <= 1 && da.computation_count() <= 1 &&
+          da.computation_devices_size() <= 1;
+    for (const auto& comp : da.computation_devices())
+      one = one && comp.replica_device_ids_size() <= 1;
+  }
+  if (!one) {
+    return absl::DataLossError(absl::StrCat(
+        kLoadRefused, "its compile options ask for ", build.num_replicas(),
+        " replicas x ", build.num_partitions(), " partitions",
+        build.has_device_assignment()
+            ? absl::StrCat(" and a device assignment of ",
+                           build.device_assignment().replica_count(), " x ",
+                           build.device_assignment().computation_count())
+            : "",
+        "; a serialize writes exactly 1 x 1 and no assignment"));
+  }
+  const int args = stored.argument_layouts_size();
+  if (args != 0 && args != static_cast<int>(ranks.arguments.size())) {
+    return absl::DataLossError(absl::StrCat(
+        kLoadRefused, "its compile options give ", args,
+        " argument layouts; the program has ", ranks.arguments.size(),
+        " arguments"));
+  }
+  for (int i = 0; i < args; i++) {
+    RETURN_IF_ERROR(CheckStoredLayout(stored.argument_layouts(i),
+                                      ranks.arguments[i],
+                                      absl::StrCat("argument ", i)));
+  }
+  const bool keep_result = args > 0 && build.has_result_layout();
+  if (keep_result) {
+    const xla::ShapeProto& result = build.result_layout();
+    if (result.element_type() == xla::TUPLE) {
+      if (result.tuple_shapes_size() !=
+          static_cast<int>(ranks.results.size())) {
+        return absl::DataLossError(absl::StrCat(
+            kLoadRefused, "its compile options give a result layout of ",
+            result.tuple_shapes_size(), " elements; the program has ",
+            ranks.results.size(), " results"));
+      }
+      if (result.dimensions_size() > 0 || result.has_layout()) {
+        return absl::DataLossError(absl::StrCat(
+            kLoadRefused,
+            "its compile options give a result tuple with dims or a layout"));
+      }
+      for (int j = 0; j < result.tuple_shapes_size(); j++) {
+        RETURN_IF_ERROR(CheckStoredLayout(result.tuple_shapes(j),
+                                          ranks.results[j],
+                                          absl::StrCat("result ", j)));
+      }
+    } else {
+      if (ranks.results.size() != 1) {
+        return absl::DataLossError(absl::StrCat(
+            kLoadRefused, "its compile options give one result layout; the "
+            "program has ", ranks.results.size(), " results"));
+      }
+      RETURN_IF_ERROR(CheckStoredLayout(result, ranks.results[0], "result 0"));
+    }
+  }
+  xla::CompileOptionsProto honoured;
+  *honoured.mutable_argument_layouts() = stored.argument_layouts();
+  *honoured.mutable_env_option_overrides() = stored.env_option_overrides();
+  xla::ExecutableBuildOptionsProto* out =
+      honoured.mutable_executable_build_options();
+  out->set_device_ordinal(-1);
+  out->set_num_replicas(1);
+  out->set_num_partitions(1);
+  if (keep_result) *out->mutable_result_layout() = build.result_layout();
+  return honoured;
+}
+
+const std::string& SerializationIdentity() {
+  static const std::string* identity = [] {
+    return new std::string(absl::StrCat(
+        "metaljax-native plugin=", ThisImageUuid(),
+        " stablehlo=", mlir::vhlo::Version::getCurrentVersion().toString(),
+        " pjrt-c-api=", PJRT_API_MAJOR, ".", PJRT_API_MINOR));
+  }();
+  return *identity;
+}
+
+std::string BoundarySignature(const LoweredProgram& lowered) {
+  std::string out;
+  auto spec = [&out](absl::string_view what, size_t i, const ValueSpec& v) {
+    absl::StrAppend(&out, what, " ", i, ": ",
+                    xla::primitive_util::LowercasePrimitiveTypeName(v.type),
+                    "[", absl::StrJoin(v.dims, ","), "]",
+                    v.host_memory ? " pinned_host" : "");
+    if (v.layout.has_value()) absl::StrAppend(&out, " ", v.layout->ToString());
+    out += "\n";
+  };
+  for (size_t i = 0; i < lowered.parameters.size(); i++)
+    spec("in", i, lowered.parameters[i]);
+  for (size_t i = 0; i < lowered.results.size(); i++)
+    spec("out", i, lowered.results[i]);
+  absl::StrAppend(&out, "donated: ",
+                  absl::StrJoin(lowered.donated_parameters, ","), "\n");
+  absl::StrAppend(&out, "aliases:");
+  for (const auto& [param, result] : lowered.donor_aliases)
+    absl::StrAppend(&out, " ", param, "->", result);
+  out += "\n";
+  return out;
+}
+
+absl::StatusOr<std::string> MetalExecutable::SerializeExecutable() const {
+  // Nothing thrown here may cross the C API (the wrapper does not catch): an
+  // allocation failure while the blob is built is RESOURCE_EXHAUSTED, any
+  // other throw INTERNAL.
+  try {
+    return SerializeUnguarded();
+  } catch (const std::bad_alloc&) {
+    return absl::ResourceExhaustedError(
+        "metaljax: out of host memory while serializing this executable");
+  } catch (const std::exception& e) {
+    return absl::InternalError(absl::StrCat(
+        "metaljax: serializing this executable threw: ", e.what()));
+  } catch (...) {
+    return absl::InternalError("metaljax: serializing this executable threw");
+  }
+}
+
+namespace {
+
+// A save that a load would refuse: the load's own reason, as the save's.
+absl::Status SaveRefused(const absl::Status& load) {
+  absl::string_view why = load.message();
+  absl::ConsumePrefix(&why, kLoadRefused);
+  return absl::FailedPreconditionError(
+      absl::StrCat("metaljax: this executable cannot be serialized: ", why));
+}
+
+}  // namespace
+
+absl::StatusOr<std::string> MetalExecutable::SerializeUnguarded() const {
+  if (lowered_->stablehlo.empty()) {
+    return absl::FailedPreconditionError(
+        "metaljax: this executable kept no program to serialize (writing its "
+        "module as bytecode failed at compile)");
+  }
+  // The module is read back from the kept bytecode (the compile's own module
+  // is long gone) -- the bytes a blob stores, judged as a load judges them.
+  // Only a serialize pays this, never a compile.
+  mlir::MLIRContext context;
+  absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> module =
+      xla::ParseMlirModuleString(lowered_->stablehlo, context);
+  if (!module.ok()) {
+    return absl::InternalError(absl::StrCat(
+        "metaljax: cannot re-read this executable's program to serialize "
+        "it: ",
+        module.status().message()));
+  }
+  // A host callback binds this process: refused, by name (the load refuses
+  // it with the same predicate).
+  if (const std::string bound = ProcessLocalCustomCall(**module);
+      !bound.empty()) {
+    return absl::FailedPreconditionError(absl::StrCat(
+        "metaljax: a program with a host callback (custom call '", bound,
+        "') cannot be serialized: the callback is bound by an index into "
+        "this process's callback registry, which a load in another process "
+        "could resolve to an unrelated function"));
+  }
+  // Only what the compile honours (MetalClient::CompileModule and
+  // ApplyCompileOptionLayouts read nothing else): the argument and result
+  // layouts, the replica and partition counts, and the option overrides
+  // (validated against XLA's flag registry at load as at compile).  No
+  // device assignment, no debug options, no environments: a load rebuilds
+  // nothing it would not read (HonouredOptions cuts stored options down to
+  // the same list before XLA's FromProto).
+  // The result layout only with argument layouts: without them the compile
+  // ignores it (ApplyCompileOptionLayouts, XLA:CPU's rule) and a load drops
+  // it, so serialize(load(blob)) writes the same bytes.
+  // A token's layout is written as the token shape, whatever the caller
+  // gave: the compile ignores a token's layout (ApplyCompileOptionLayouts
+  // returns before looking at it), and a load refuses an array layout on a
+  // rank-0 value.
+  // Two fields XLA's wrapper fills are dropped deliberately:
+  // compile_portable_executable (a portable executable is one without a
+  // device assignment; this plugin has one device and IFRT binds the
+  // loaded executable to the devices the load names) and
+  // parameter_is_tupled_arguments (jax never sets it, and the compile does
+  // not read it: arguments are main's parameters as given).  Neither changes
+  // what the compile does, so neither changes what a load compiles.
+  xla::CompileOptions honoured;
+  honoured.argument_layouts = options_.argument_layouts;
+  honoured.env_option_overrides = options_.env_option_overrides;
+  honoured.executable_build_options.set_num_replicas(
+      options_.executable_build_options.num_replicas());
+  honoured.executable_build_options.set_num_partitions(
+      options_.executable_build_options.num_partitions());
+  auto is_token = [](const std::vector<ValueSpec>& specs, size_t i) {
+    return i < specs.size() && specs[i].type == xla::TOKEN;
+  };
+  const xla::Shape* result =
+      options_.executable_build_options.result_layout();
+  if (honoured.argument_layouts.has_value() &&
+      !honoured.argument_layouts->empty()) {
+    std::vector<xla::Shape>& args = *honoured.argument_layouts;
+    for (size_t i = 0; i < args.size(); i++)
+      if (is_token(lowered_->parameters, i))
+        args[i] = xla::ShapeUtil::MakeTokenShape();
+    if (result != nullptr) {
+      xla::Shape written = *result;
+      if (written.IsTuple()) {
+        for (size_t j = 0; j < written.tuple_shapes().size(); j++)
+          if (is_token(lowered_->results, j))
+            *written.mutable_tuple_shapes(j) = xla::ShapeUtil::MakeTokenShape();
+      } else if (lowered_->results.size() == 1 &&
+                 is_token(lowered_->results, 0)) {
+        written = xla::ShapeUtil::MakeTokenShape();
+      }
+      honoured.executable_build_options.set_result_layout(written);
+    }
+  }
+  ASSIGN_OR_RETURN(xla::CompileOptionsProto proto, honoured.ToProto());
+  std::string options;
+  if (!tsl::SerializeToStringDeterministic(proto, &options)) {
+    return absl::InternalError(
+        "metaljax: cannot serialize this executable's compile options");
+  }
+  // What a load would accept, decided by the load's own code (MainRanks,
+  // HonouredOptions and FromProto here; DecodeExecutable once the blob
+  // exists): a save never writes what a load refuses.
+  {
+    absl::StatusOr<ProgramRanks> ranks = MainRanks(**module);
+    if (!ranks.ok()) return SaveRefused(ranks.status());
+    absl::StatusOr<xla::CompileOptionsProto> loaded =
+        HonouredOptions(options, *ranks);
+    if (!loaded.ok()) return SaveRefused(loaded.status());
+    absl::StatusOr<xla::CompileOptions> from =
+        xla::CompileOptions::FromProto(*loaded);
+    if (!from.ok()) return SaveRefused(from.status());
+  }
+  const std::string& identity = SerializationIdentity();
+  const std::string signature = BoundarySignature(*lowered_);
+  const int64_t bytes = static_cast<int64_t>(
+      kSerializedHeader + identity.size() + options.size() +
+      lowered_->stablehlo.size() + signature.size());
+  std::string blob;
+  // A large blob is admitted by the memory governor first: the blob, and the
+  // copy the C API wrapper hands jaxlib (which makes more of its own, outside
+  // what this plugin can see).  Small ones are host strings like any other.
+  // The governor is entered as every caller enters it: bound, under the
+  // submission lock (runtime/memory.cc, THE STREAM).
+  // Every admitted byte reaches governor_resident once it exists
+  // (runtime/program.h governed_copy, whose pattern this is).
+  if (bytes >= (int64_t{64} << 20)) {
+    RETURN_IF_ERROR(BindThread());
+    SubmissionGuard submission = SubmissionLock();
+    std::optional<std::string> refused =
+        governed_copy(2 * bytes, MemWhere::kCopy, [&] {
+          blob = EncodeExecutable(identity, options, lowered_->stablehlo,
+                                  signature);
+        });
+    if (refused.has_value()) return absl::ResourceExhaustedError(*refused);
+  } else {
+    blob = EncodeExecutable(identity, options, lowered_->stablehlo, signature);
+  }
+  // The codec's checks on the finished bytes (caps, CRC, bytecode magic,
+  // printable signature, identity), as a load runs them.
+  if (absl::StatusOr<SerializedParts> parts =
+          DecodeExecutable(blob, identity);
+      !parts.ok()) {
+    return SaveRefused(parts.status());
+  }
+  return blob;
 }
 
 }  // namespace metaljax

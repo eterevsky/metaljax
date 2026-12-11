@@ -220,6 +220,32 @@ cc_library(
     ],
 )
 
+# The serialized-executable codec (metal_serialize.h): framing, CRC and the
+# refusals, with no MLIR, MLX or device in it, so its test runs anywhere.
+cc_library(
+    name = "metal_serialize",
+    srcs = ["metal_serialize.cc"],
+    hdrs = ["metal_serialize.h"],
+    deps = [
+        "@com_google_absl//absl/crc:crc32c",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+cc_test(
+    name = "metal_serialize_test",
+    size = "small",
+    srcs = ["metal_serialize_test.cc"],
+    deps = [
+        ":metal_serialize",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
+    ],
+)
+
 cc_library(
     name = "metal_executable",
     srcs = ["metal_executable.cc"],
@@ -231,6 +257,7 @@ cc_library(
         ":metal_lowering",
         ":metal_names",
         ":metal_recognize",
+        ":metal_serialize",
         ":metal_stream",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
@@ -249,6 +276,9 @@ cc_library(
         "@mlx",
         "@stablehlo//:stablehlo_passes",
         "@stablehlo//:stablehlo_passes_optimization",
+        "@stablehlo//:version",
+        "@xla//xla/pjrt/c:pjrt_c_api_hdrs",
+        "@xla//xla/tsl/lib/strings:proto_serialization",
         "@xla//xla:debug_options_flags",
         "@xla//xla:shape_util",
         "@xla//xla:util",
@@ -284,6 +314,7 @@ cc_library(
         ":metal_executable",
         ":metal_lowering",
         ":metal_names",
+        ":metal_serialize",
         ":metal_stream",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/container:flat_hash_map",
@@ -304,6 +335,7 @@ cc_library(
         "@xla//xla:shape_util",
         "@xla//xla:xla_data_proto_cc",
         "@xla//xla/pjrt:pjrt_client",
+        "@xla//xla/pjrt:mlir_to_hlo",
         "@xla//xla/pjrt:pjrt_compiler",
         "@xla//xla/pjrt:pjrt_device_description",
         "@xla//xla/pjrt:pjrt_executable",

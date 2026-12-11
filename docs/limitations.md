@@ -8,6 +8,24 @@ sharding has no hardware), and denormals flushing to zero on the GPU.
 
 Performance and operational, not correctness:
 
+- **Serialized executables are programs, not binaries.**
+  `jax.experimental.serialize_executable` stores the program (its StableHLO),
+  its compile options and its boundary; loading one compiles it again, in
+  the build of metaljax that wrote it only, and saves no time. Programs
+  with host callbacks (`pure_callback`, `io_callback`, `jax.debug.*`) are
+  refused at serialize and at load. For the same reason jax's persistent
+  compilation cache (`jax_compilation_cache_dir`) keeps Metal programs out
+  (a hit would compile again); CPU programs in the same process are cached
+  as usual when CPU compiled first. The compile options stored
+  (`compiler_options` and layouts) are capped by the program: 64 KiB plus
+  a small allowance per argument and result, 1 MiB at most; an executable
+  compiled with more cannot be serialized, and the refusal names the
+  limit. A loaded executable computes under the `METALJAX_*` settings of
+  the process that loads it (the matmul precision mode, for one), not of
+  the process that saved it. A serialized blob is checked for damage
+  (a CRC), not authenticated: loading one compiles whatever program it
+  holds, so load only blobs you would compile yourself.
+
 - **Decode trails the dedicated Metal inference stacks** by 1.1–1.9× on
   the [model table](benchmarks.md#real-models) (row 10 by 4.0× in this release, see
   [*Known costs in 0.12.0*](../CHANGELOG.md#0120)); **prefill and model load trail by more** (about 5× and

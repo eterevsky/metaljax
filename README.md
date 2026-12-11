@@ -58,9 +58,10 @@ device listed, as on any accelerator.
   running in float32. Keep `jax_enable_x64` off.
 - **One device.** There is no multi-GPU sharding (single-device `pmap`
   and `shard_map` work).
-- **No executable serialization.** `jax.experimental.serialize_executable`
-  raises, and the persistent compilation cache
-  (`jax_compilation_cache_dir`) does nothing.
+- **No persistent compilation cache for Metal programs.**
+  `jax_compilation_cache_dir` does not store them.
+  `jax.experimental.serialize_executable` works, but loading compiles the
+  program again, and programs with host callbacks cannot be serialized.
 - **No Pallas.** Pallas kernels have no Metal lowering.
 - **Floating-point corners.** Subnormal floats flush to zero, a NaN
   produced by arithmetic loses its sign and payload, and `x.at[i].set(v)`

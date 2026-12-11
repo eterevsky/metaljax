@@ -19,6 +19,7 @@ Licensed under the Apache License, Version 2.0.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "metal/metal_names.h"
+#include "mlir/IR/BuiltinOps.h"
 #include "xla/layout.h"
 #include "xla/xla_data.pb.h"
 #include "xla/pjrt/maybe_owning_mlir_module.h"
@@ -31,6 +32,8 @@ Licensed under the Apache License, Version 2.0.
 #include "xla/runtime/device_id.h"
 
 namespace metaljax {
+
+class MetalLoadedExecutable;
 
 class MetalDeviceDescription final : public xla::PjRtDeviceDescription {
  public:
@@ -193,7 +196,25 @@ class MetalClient final : public xla::PjRtClient {
       xla::MaybeOwningMlirModule module,
       xla::CompileOptions options) override;
 
+  // A blob `MetalExecutable::SerializeExecutable` wrote (metal_serialize.h),
+  // reached through PJRT_Executable_DeserializeAndLoad.  Checked (magic,
+  // format, lengths, CRC, this build's identity), then its module is parsed
+  // and COMPILED again by the same body as `CompileAndLoad` -- a load is a
+  // compile, it saves no time -- with `options` if given (PJRT: they
+  // override), else the stored ones; last, the boundary the module lowers to
+  // here must be the one it had where it was saved.
+  using xla::PjRtClient::LoadSerializedExecutable;
+  absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>
+  LoadSerializedExecutable(absl::string_view serialized,
+                           std::optional<xla::CompileOptions> options,
+                           const xla::LoadOptions& load_options) override;
+
  private:
+  // The compile proper, from a parsed module on: what `CompileAndLoad` and
+  // `LoadSerializedExecutable` share.
+  absl::StatusOr<std::unique_ptr<MetalLoadedExecutable>> CompileModule(
+      mlir::ModuleOp mlir_module, xla::CompileOptions options);
+
   std::vector<std::unique_ptr<MetalDevice>> owned_devices_;
   std::vector<std::unique_ptr<MetalMemorySpace>> owned_memory_spaces_;
   std::vector<xla::PjRtDevice*> devices_;

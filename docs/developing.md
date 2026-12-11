@@ -30,6 +30,13 @@ cp plugin-native/bazel-bin/metal/libmetal_pjrt_native.dylib src/metaljax/lib/
 editable install loads the dylib out of `src/metaljax/lib/`, and
 `METALJAX_PLUGIN_PATH` overrides it with any build you want to measure.)
 
+Keep the plugin and the loader (`src/jax_plugins/metal/`) of one version
+together when `jax_compilation_cache_dir` is set. A plugin from 0.12.1 on
+serializes executables, and only the 0.12.1+ loader keeps Metal programs
+out of jax's persistent cache. A serializing plugin under an older loader
+lets jax store Metal programs once CPU compiled first, and each cache "hit"
+compiles the program again.
+
 Verify:
 
 ```bash
