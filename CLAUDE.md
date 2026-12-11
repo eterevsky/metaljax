@@ -66,8 +66,14 @@ executes on the Metal device through plain `jax.numpy`.
   `jax-v0.12.0.1/` (metaljax 0.12.0's pin), `jax-v0.11.2/` and
   `jax-v0.11.0/` are kept as history. The pinned trees
   and the `xla*/` checkouts are read-only too.
-- Git: repo remote is git@github.com:eterevsky/metaljax.git. **Commit locally;
-  never push** — Oleg pushes himself. No PRs.
+- Git: repo remote is git@github.com:eterevsky/metaljax.git. Commit
+  locally. **Pushing `main` and tagging release candidates are delegated
+  to the main agent since 2026-12-11** (Oleg: "Feel free to push the
+  changes to Github. Just don't mark the releases without my approval.
+  RCs are ok, up to your judgement."): a release tag (`vX.Y.Z`), a GitHub
+  release and every upload still need his approval; side branches and
+  work in progress stay local; subagents never push. (Before that date:
+  never push, with one push on his word on 2026-11-30.) No PRs.
 - Releases: build + smoke-test wheels locally, but **never upload to
   TestPyPI or PyPI without Oleg's explicit approval of that upload**.
   TestPyPI uploads were already run by the main agent (0.11.8, 0.11.9);
@@ -79,8 +85,8 @@ executes on the Metal device through plain `jax.numpy`.
   the tokens. An upload names ONE file — the wheel
   `scripts/build_native_wheel.sh` moved into its `--out` after
   verify-wheel passed, its sha256 and gate identity checked right before
-  (RELEASING.md step 6); never a glob, never `dist/`. `git push` and tags
-  stay Oleg's.
+  (RELEASING.md step 6); never a glob, never `dist/`. Release tags
+  need Oleg's approval (the Git rule above).
 - **Version tracks jax** (Oleg, 2026-10-28): metaljax 0.x.y is built and
   tested against jax 0.x.y and depends on that jax line only (0.12.1:
   `jax>=0.12.1,<0.12.2`; 0.12.0 was `jax>=0.12.0,<0.12.1`). (History: 0.4.x jumped straight to 0.11.0 to
@@ -610,8 +616,9 @@ executes on the Metal device through plain `jax.numpy`.
    from PyPI checked on Python 3.12 / 3.13 / 3.14 here and on the mini
    (macOS 26.6.2). The tag v0.12.0 is on 4e8a8fc; the main agent made it
    and pushed main with it on 2026-11-30, on Oleg's word for that one push
-   ("Feel free to do it yourself"). The ground rule above is unchanged:
-   every later push and tag is his unless he says so again.
+   ("Feel free to do it yourself"). The ground rule stood as it was then:
+   every later push and tag his unless he said so again (he did on
+   2026-12-11 for pushes of main and release-candidate tags: the Git rule).
    Follow-ups, now aimed at 0.12.1 (jax 0.12.1 and MLX v0.32.5): the fold
    fix, the allocator flush, the memory-governor overhaul.
 
