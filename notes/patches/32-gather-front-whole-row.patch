@@ -1,0 +1,92 @@
+From cf7b8d0cac941eaf7177a97990c9e359a8c633a5 Mon Sep 17 00:00:00 2001
+From: Oleg Eterevsky <oleg@eterevsky.com>
+Date: Fri, 11 Dec 2026 11:30:04 +0100
+Subject: [PATCH] metal: take gather_front only for whole-row slices
+
+Gather::eval_gpu sends a gather with one index array on axis 0 to the
+gather_front kernel when the source and indices are row contiguous and
+the slice has as many elements as a row (slice_size == src.strides()[0]).
+The kernel copies row `idx` of the source for each index, which is the
+gather's result only when the slice IS that row:
+slice_sizes = {1, src.shape()[1:]}.  The element count alone also admits
+other windows: {4, 1} or {2, 2} of a {N, 4} source, {2, 1, 2} of a
+{N, 2, 2} one.  For those the GPU returned row idx instead of the window
+(gather(reshape(arange(16), {4, 4}), array({0}), 0, {4, 1}) gave
+0, 1, 2, 3 instead of 0, 4, 8, 12).  The CPU backend (its contiguous-copy
+check, since #3647) and the CUDA backend (no such shortcut) were right.
+
+The shortcut now also requires slice_sizes[0] == 1 and slice_sizes[i] ==
+src.shape(i) for every other axis.  Every gather MLX's own ops build on
+axis 0 (take, indexing, Gather::vmap, the scatter vjps) has whole-row
+slices, so it keeps the shortcut.
+
+Test (tests/ops_tests.cpp, "test gather slices with a row's size"): a
+{4, 1} and a {2, 2} window of a {4, 4} source, a {2, 1, 2} window of an
+{8, 2, 2} one, and whole rows -- the windows fail on v0.32.5 on the GPU.
+---
+ mlx/backend/metal/indexing.cpp | 11 ++++++++++-
+ tests/ops_tests.cpp            | 29 +++++++++++++++++++++++++++++
+ 2 files changed, 39 insertions(+), 1 deletion(-)
+
+diff --git a/mlx/backend/metal/indexing.cpp b/mlx/backend/metal/indexing.cpp
+index 14c5be61..1daeab1a 100644
+--- a/mlx/backend/metal/indexing.cpp
++++ b/mlx/backend/metal/indexing.cpp
+@@ -94,7 +94,16 @@ void Gather::eval_gpu(const std::vector<array>& inputs, array& out) {
+ 
+   std::string idx_type_name = nidx ? type_to_name(inputs[1]) : "";
+ 
+-  if (src.flags().row_contiguous && nidx == 1 && axes_[0] == 0 &&
++  // gather_front copies row `idx` of src for each index, so it applies only
++  // when every slice is one whole row: slice_sizes_ = {1, src.shape()[1:]}.
++  // A slice with as many elements as a row but another shape (e.g. {4, 1}
++  // or {2, 2} of a {N, 4} source) must take the general kernel.
++  bool whole_rows = nidx == 1 && axes_[0] == 0 && slice_sizes_[0] == 1;
++  for (int i = 1; whole_rows && i < src.ndim(); ++i) {
++    whole_rows = slice_sizes_[i] == src.shape(i);
++  }
++
++  if (src.flags().row_contiguous && whole_rows &&
+       inputs[1].flags().row_contiguous && slice_size == src.strides()[0]) {
+     int work_per_thread = (slice_size > 8 && src.dtype().size() < 4) ? 2 : 1;
+     auto& indices = inputs[1];
+diff --git a/tests/ops_tests.cpp b/tests/ops_tests.cpp
+index 5543f640..7029da15 100644
+--- a/tests/ops_tests.cpp
++++ b/tests/ops_tests.cpp
+@@ -2395,6 +2395,35 @@ TEST_CASE("test gather") {
+   CHECK_EQ(out.item<int>(), 2);
+ }
+ 
++TEST_CASE("test gather slices with a row's size") {
++  // Slices on axis 0 with as many elements as a row of the source but not a
++  // whole row must not take the GPU's whole-row (gather_front) shortcut.
++  auto x = reshape(arange(16), {4, 4});
++
++  // A column window
++  auto out = gather(x, array({0}, uint32), 0, {4, 1});
++  CHECK_EQ(out.shape(), Shape{1, 4, 1});
++  CHECK(array_equal(out, array({0, 4, 8, 12}, {1, 4, 1})).item<bool>());
++
++  // 2x2 windows
++  out = gather(x, array({1, 2}, uint32), 0, {2, 2});
++  CHECK_EQ(out.shape(), Shape{2, 2, 2});
++  CHECK(array_equal(out, array({4, 5, 8, 9, 8, 9, 12, 13}, {2, 2, 2}))
++            .item<bool>());
++
++  // 3D source, slice {2, 1, 2} of {8, 2, 2}
++  auto x3 = reshape(arange(32), {8, 2, 2});
++  out = gather(x3, array({3}, uint32), 0, {2, 1, 2});
++  CHECK_EQ(out.shape(), Shape{1, 2, 1, 2});
++  CHECK(array_equal(out, array({12, 13, 16, 17}, {1, 2, 1, 2})).item<bool>());
++
++  // Whole rows (the shortcut's case) are unchanged
++  out = gather(x, array({3, 0}, uint32), 0, {1, 4});
++  CHECK_EQ(out.shape(), Shape{2, 1, 4});
++  CHECK(array_equal(out, array({12, 13, 14, 15, 0, 1, 2, 3}, {2, 1, 4}))
++            .item<bool>());
++}
++
+ TEST_CASE("test take") {
+   // Empty takes
+   auto empty = astype(array({}), int32);

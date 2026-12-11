@@ -46,7 +46,7 @@ executes on the Metal device through plain `jax.numpy`.
 ## Ground rules
 - **Owned MLX build** (Oleg, 2026-08-17): metaljax vendors its own MLX,
   built from OUR FORK at the latest tagged release (currently v0.32.5,
-  branch vendor/0.32.5, 31 fix branches, rebased from v0.32.4 for
+  branch vendor/0.32.5, 32 fix branches, rebased from v0.32.4 for
   metaljax 0.12.1; the series and its PR notes are `notes/patches/`).
   Fix branches in the fork (fix-<version>/<name>, e.g.
   fix-0.32.5/compiled-constant-names), one per fix,
@@ -720,6 +720,14 @@ executes on the Metal device through plain `jax.numpy`.
   main agent then committed to running none here): `mini` (Mac
   mini M4, 32 GiB, `ssh mini.local`, still on macOS 26.6.2 as of
   2026-11-27, when it ran tests/ from the 0.12.0 wheel: 5,891 passed), was set up for them; passwords and sudo there are Oleg's.
+- **MLX's Metal `gather_front`** (one index array on axis 0) copied row
+  `idx` for ANY slice of a row's element count: a (4,1) or (2,2) window of
+  (N,4) came back as a row. Silent wrong `lax.gather`, drop-guard,
+  `scatter_apply` and complex scatter-multiply results in 0.11.5-0.12.0
+  (the native mx::gather lowering); fixed by fork branch 32 in 0.12.1,
+  `tests/test_gather_window_slices.py`. MLX's Python API never builds such
+  a gather, so upstream tests miss C++ callers with general slice sizes:
+  expect this class again.
 - *HISTORICAL (Stage 1, retired 0.11.6):* the trampoline shim's C-ABI
   requirements (Device_GetAttributes' non-null deleter,
   AddressableDeviceLogicalIds, the hand-encoded DeviceAssignmentProto), the

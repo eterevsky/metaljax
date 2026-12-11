@@ -781,6 +781,18 @@ changes: `notes/patches/upstream-behaviour-changes.md`.  SDK r9
 (`mlx-0325-sdk-r9`) is staged from 20a5624e (libmlx_metaljax 99bdbd6a,
 mlx.metallib 3a5fba32, libjaccl_metaljax 48309c81).
 
+2026-12-11: branch **32 gather-front-whole-row** (cf7b8d0c on v0.32.5).  The
+Metal gather took its `gather_front` shortcut (row `idx` per index) for any
+slice with a row's element count; it now requires a whole-row slice, which
+the plugin's row-sized windows on axis 0 were not (details in
+`notes/patches/32-gather-front-whole-row-pr.md`).  Integration
+`vendor/0.32.5` = 0866dfbd (tree eecf562f) = 20a5624e + one `--no-ff`
+merge, 32 merges (32/32 patches apply on their own base and reproduce the
+branch trees).  SDK r10 (`mlx-0325-sdk-r10`) is staged from 0866dfbd
+(libmlx_metaljax e3577fd5, mlx.metallib 3a5fba32, libjaccl_metaljax
+48309c81: only libmlx differs from r9); `scripts/vendor_mlx.sh --from` the
+same build gives the same three files.
+
 The five new branches:
 
 * **27 config-default-per-call.**  v0.32.5's `config::get` stores the first

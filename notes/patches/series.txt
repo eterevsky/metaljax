@@ -29,5 +29,6 @@
 29 command-buffer-budget-cache      base=fix-0.32.5/dispatch-counter          head=78641e982 commits=1 sha256=6b9233d8ea5ff134
 30 e8m0-scale-decode                base=v0.32.5                              head=0bfbf0510 commits=1 sha256=253956b8d421ce8f
 31 compiled-negative-zero-constant  base=v0.32.5                              head=56e5333bd commits=1 sha256=d247b9645dca41a1
-git am check: 31/31 patches apply on their own base and reproduce the branch tree
-integration: vendor/0.32.5 = 20a5624ef10427c388496f0386f29d4705923d81 tree 28f6e2f329f52e7901eba3bd898a2b8c934d2565; base v0.32.5 = cfc675e9e59cb6ee29a647cf8fe87ef844eff879; 31 merges; merge-commit unions (test files only) at 20 complex-power-zero-base (after 19's test) and 22 view-contiguity-flags (after 09's test); branch-level unions (v0.32.5's tests first) in 14 reduce-large-offsets, 15 conv-bounds-int-overflow, 18 compiled-large-index-inputs; hand union at 29 command-buffer-budget-cache (device.cpp/.h, with 06)
+32 gather-front-whole-row           base=v0.32.5                              head=cf7b8d0ca commits=1 sha256=d52abbd889a57277
+git am check: 32/32 patches apply on their own base and reproduce the branch tree
+integration: vendor/0.32.5 = 0866dfbd43fba09156103893f5b87e6815bd351a tree eecf562fd449e12ac049d40e201bedd34bc955e5; base v0.32.5 = cfc675e9e59cb6ee29a647cf8fe87ef844eff879; 32 merges; merge-commit unions (test files only) at 20 complex-power-zero-base (after 19's test) and 22 view-contiguity-flags (after 09's test); branch-level unions (v0.32.5's tests first) in 14 reduce-large-offsets, 15 conv-bounds-int-overflow, 18 compiled-large-index-inputs; hand union at 29 command-buffer-budget-cache (device.cpp/.h, with 06)

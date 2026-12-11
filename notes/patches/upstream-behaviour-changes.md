@@ -1,7 +1,7 @@
 # Upstream behaviour changes v0.32.4 -> v0.32.5 a consumer must re-validate
 
-File references are to the fork integration `vendor/0.32.5` (20a5624e, tree
-28f6e2f3) unless noted; plugin sites are in `plugin-native/`.  Bundles named
+File references are to the fork integration `vendor/0.32.5` (0866dfbd, tree
+eecf562f) unless noted; plugin sites are in `plugin-native/`.  Bundles named
 below are under `~/.cache/metaljax-bench/`; the working record (logs,
 probes) is `~/.cache/metaljax-bench/mlxrebase-0325/`.
 

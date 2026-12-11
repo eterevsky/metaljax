@@ -1,6 +1,6 @@
 # Fork series vendor/0.32.4 (3c94b582) -> vendor/0.32.5
 
-Base v0.32.5 = cfc675e9. Integration vendor/0.32.5 = 20a5624ef10427c388496f0386f29d4705923d81 (tree 28f6e2f329f52e7901eba3bd898a2b8c934d2565): 31 first-parent `--no-ff` merges in the order of series.txt (vendor/0.32.4's order minus the six dropped branches, then the new 27, 28, 29, 30, 31), test-file unions at 20 and 22 as before, and a hand union at 29 (device.cpp/.h: 06's transient-only size test and 29's per-buffer budget cache). The 27-merge integration of round 1-3 is kept as tag vendor-0.32.5-r3 (bba75061, tree ec3a70cf). Built and tested 2026-11-30 (README.txt, branches.tsv).
+Base v0.32.5 = cfc675e9. Integration vendor/0.32.5 = 0866dfbd43fba09156103893f5b87e6815bd351a (tree eecf562fd449e12ac049d40e201bedd34bc955e5): 32 first-parent `--no-ff` merges in the order of series.txt (vendor/0.32.4's order minus the six dropped branches, then the new 27, 28, 29, 30, 31, 32), test-file unions at 20 and 22 as before, and a hand union at 29 (device.cpp/.h: 06's transient-only size test and 29's per-buffer budget cache). The 27-merge integration of round 1-3 is kept as tag vendor-0.32.5-r3 (bba75061, tree ec3a70cf). Built and tested 2026-11-30 (README.txt, branches.tsv).
 Starting point reproduced first: merging the 32 fix-0.32.4 branches onto v0.32.4 with the same tool gives tree af5c9ad4, = shipped vendor/0.32.4 (logs/repro-0.32.4.log).
 Evidence for the drops: `drop-evidence.txt`. Each kept branch's port and reading: its `NN-<name>-pr.md`.
 
@@ -43,5 +43,6 @@ Evidence for the drops: `drop-evidence.txt`. Each kept branch's port and reading
 | (new) command-buffer budget cache | -- | NEW: needs_commit reads its budgets once per command buffer (round-1 Q-B, +60 ns/primitive); stacked on 03; lead request | 29 | 78641e982 |
 | (new) branchless E8M0 scale decode | -- | NEW: keeps #4756's 0xFF -> NaN without its per-scale select (row 7 prefill); lead request | 30 | 0bfbf0510 |
 | (new) compiled negative-zero constant | -- | NEW: a -0.0 (and complex parts) baked into a compiled kernel keep their value; integration review | 31 | 56e5333bd |
+| (new) gather_front whole-row slices | -- | NEW (2026-12-11): the Metal gather's whole-row shortcut is taken only for whole-row slices (a row-sized window returned row `idx`); semantics review of 0.12.1 | 32 | cf7b8d0ca |
 
 Renumbering: the six dropped branches leave the series, so every number from 11 on moves (old 14 -> 11, 15 -> 12, 16 -> 13, 18 -> 14, 20 -> 15, 22..32 -> 16..26).
