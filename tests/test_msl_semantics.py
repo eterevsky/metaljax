@@ -67,7 +67,8 @@ compiled-graph path).  The oracle, element by element, bit for bit:
       known FTZ difference, CLAUDE.md; a bf16 select moves through float;
       checked one way only -- where the kernel flushes),
     - the sign/payload of a NaN that arithmetic, a conversion or a float
-      select produced (README known differences: the GPU canonicalizes),
+      select produced (docs/coverage.md known differences: the GPU
+      canonicalizes),
     - which zero max/min/clamp return on a -0/+0 tie (MLX's Maximum answers
       its second operand; a fork fix is pending Oleg's decision) -- only at
       elements whose operands ARE zeros of opposite sign (each such case
@@ -175,8 +176,8 @@ def _ordered(a):
 # declares that with `beyond`, naming why.  (Integer x / 0 was a third class
 # until review round 3; both paths answer XLA:CPU's -1 / all-ones now.)
 PENDING = {
-    "nan": "exception 1, a computed NaN's sign/payload (README known "
-           "differences: the GPU canonicalizes)",
+    "nan": "exception 1, a computed NaN's sign/payload (docs/coverage.md "
+           "known differences: the GPU canonicalizes)",
     "tie": "exception 2, the zero max/min/clamp return on a -0/+0 tie "
            "(MLX's Maximum answers its second operand; fork fix pending "
            "Oleg's decision)",
@@ -247,8 +248,8 @@ def _check_leaf(name, k, got, cpu, m0, allow, ulp, noise, tie=None,
 
 def _check_m0(name, k, m0, cpu):
     """`m0exact` cases: the interpreted path (METALJAX_MSL=0) equals XLA:CPU
-    bit for bit too, NaN against NaN excepted (the README's canonicalizing
-    GPU)."""
+    bit for bit too, NaN against NaN excepted (docs/coverage.md's
+    canonicalizing GPU)."""
     mb, cb = _uint(m0), _uint(cpu)
     idx = np.flatnonzero(mb != cb)
     if m0.dtype.kind == "f" or m0.dtype == C.BF16:

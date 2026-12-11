@@ -93,7 +93,7 @@ and macOS 27.2.1, on the 0.12.0 release binary (rc2,
 against the previous release's sweep of the same set (0.11.9,
 notes/data/texmo-topconfs-2026-09-27.jsonl, jax 0.11.2, macOS 26.6.2):
 **1.0343×** faster in geomean, 52 configurations faster by more than 5 %, one
-slower by more than 5 % (README, *Known costs in 0.12.0*). Against the
+slower by more than 5 % ([CHANGELOG.md](../CHANGELOG.md#0120), *Known costs in 0.12.0*). Against the
 standing anchor of that set (notes/data/topconfs16k-metal-2026-08-22.jsonl):
 **1.1783×**. The weight-class medians are left empty: the classes above
 describe the 163-configuration set. No row was appended here between

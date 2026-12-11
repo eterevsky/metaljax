@@ -579,7 +579,25 @@ Update, in this order:
   (today row 10's speed and the peak memory of rows 10 and 15, against
   0.11.9; `HELD_BASELINE` / `ACCEPTED_REGRESSION_ROWS`) until its fix has
   shipped and been measured.
-- `README.md` — headline numbers.
+- `docs/benchmarks.md` — the model table (a column for this release; the
+  previous release's column becomes the comparison column), its footnotes
+  and the texmo paragraph, from the gate's per-row table and texmo report.
+  Every number in it comes from the release binary (release rule 1).
+- `CHANGELOG.md` — a new section `## <version>` at the top, newest first:
+  what changed, the gate's headline counts, the known costs and what the
+  gate did not run. The per-release detail goes here, never into the
+  README. `docs/coverage.md` and `docs/limitations.md` — update the suite
+  counts and any gap or limitation the release adds or removes;
+  `docs/configuration.md` for new or changed environment variables.
+- `README.md` — short, and rendered on PyPI as well as GitHub: only the
+  status line (current release, its jax line), at most a couple of
+  one-line release highlights, the small performance table (each cell
+  from the new column of `docs/benchmarks.md`, quoted exactly), the suite
+  pass rate under *What works*, and any item of *What does not work* the
+  release adds or removes. No per-release narrative, no full tables.
+  Links from README.md to repository files are absolute
+  `https://github.com/eterevsky/metaljax/blob/main/...` URLs (relative
+  links do not resolve on PyPI).
 - `notes/data/` — commit the raw JSONLs the gates produced.
 
 ### 5. Summary to Oleg

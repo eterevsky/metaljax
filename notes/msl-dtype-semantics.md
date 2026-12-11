@@ -15,7 +15,7 @@ where the kernel must equal the plugin's own interpreted (compiled-graph)
 path bit for bit instead -- not go beyond it:
 
 1. NaN sign/payload of a NaN produced by arithmetic, a conversion or a float
-   select (the GPU canonicalizes; README known difference, 2026-11-03).
+   select (the GPU canonicalizes; docs/coverage.md known difference, 2026-11-03).
 2. Which zero max/min/clamp return on a -0/+0 tie (MLX's Maximum answers its
    second operand; a fork fix is pending Oleg).
 
@@ -371,7 +371,7 @@ with a where-chain (NaN -> 0), x64-only -- no x64-off program has one.
 * bf16 NaN payloads through a select: the kernel MOVES a bf16 NaN CONSTANT's
   bits (= XLA:CPU), the interpreted bf16 select canonicalizes it (39 elements
   of `const-nan0-select-bf16-map`); a bf16 NaN arriving from an INPUT is
-  canonicalized by both paths (`select-bf16-vec`, the README's float-select
+  canonicalized by both paths (`select-bf16-vec`, docs/coverage.md's float-select
   behaviour).  f32/f16 constants are moved on both paths.  Decided (review
   round 3): accepted, inside the NaN exception (the `beyond` declaration).
 * MLX's bf16 sum (the interpreted path) reduces in its own order: equal to

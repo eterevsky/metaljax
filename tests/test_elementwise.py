@@ -223,7 +223,7 @@ def test_sign_specials(dt):
     # (x != 0) with a NaN select); MLX's Sign answered +0 for -0 until 0.12.0.
     # An f32/bf16 subnormal is a zero to Metal's compare AND to XLA:CPU's
     # (it flushes denormals), so it maps to its signed zero; an f16 one is
-    # normal in f32 and maps to +-1.  NaN payloads: the README's
+    # normal in f32 and maps to +-1.  NaN payloads: docs/coverage.md's
     # canonicalizing GPU (bf16), so only NaN-ness is compared there.
     T = jnp.dtype(dt).type
     v = np.array([0.0, -0.0, 1.0, -1.0, np.inf, -np.inf, np.nan, 3.5, -2.5,
