@@ -1,0 +1,176 @@
+From f7c5f764f9a8d4b609a6f19c66638933b742b243 Mon Sep 17 00:00:00 2001
+From: Oleg Eterevsky <oleg@eterevsky.com>
+Date: Fri, 11 Dec 2026 09:04:18 +0100
+Subject: [PATCH] PLACEHOLDER: commit message to be written by the contributor
+
+(The agent that prepared this change does not write the commit message or the pull-request text; see 03-export-tests-unknown-platform-notes.md.)
+---
+ tests/export_test.py           | 45 ++++++++++++++++++++++------------
+ tests/lax_control_flow_test.py | 17 ++++++++++---
+ 2 files changed, 44 insertions(+), 18 deletions(-)
+
+diff --git a/tests/export_test.py b/tests/export_test.py
+index 42ee4748..9a3b67af 100644
+--- a/tests/export_test.py
++++ b/tests/export_test.py
+@@ -137,9 +137,16 @@ def _testing_multi_platform_func(x, *,
+ 
+ def _testing_multi_platform_fun_expected(x,
+                                          platform: str | None = None):
+-  return x + 2. * _testing_multi_platform_to_add[
+-    xb.canonicalize_platform(platform or jtu.device_under_test())
+-  ]
++  platform = xb.canonicalize_platform(platform or jtu.device_under_test())
++  # Other platforms take the default branch, which adds the "cpu" value.
++  return x + 2. * _testing_multi_platform_to_add.get(
++    platform, _testing_multi_platform_to_add["cpu"])
++
++def _with_current_platform(platforms):
++  # For tests that export for a list of platforms and then call the result
++  # on the current platform, which may not be in the list.
++  current = export.default_export_platform()
++  return platforms if current in platforms else (*platforms, current)
+ 
+ 
+ def get_exported(fun: Callable, vjp_order=0,
+@@ -2237,9 +2244,10 @@ class JaxExportTest(jtu.JaxTestCase):
+ 
+   def test_multi_platform_nested_inside_single_platform_export(self):
+     x = np.arange(5, dtype=np.float32)
++    platforms = _with_current_platform(("cpu", "tpu", "cuda", "rocm", "oneapi"))
+     exp = get_exported(jax.jit(_testing_multi_platform_func),
+-                       platforms=("cpu", "tpu", "cuda", "rocm", "oneapi"))(x)
+-    self.assertEqual(exp.platforms, ("cpu", "tpu", "cuda", "rocm", "oneapi"))
++                       platforms=platforms)(x)
++    self.assertEqual(exp.platforms, platforms)
+ 
+     # Now serialize the call for the current platform.
+     exp2 = get_exported(jax.jit(exp.call))(x)
+@@ -2253,6 +2261,10 @@ class JaxExportTest(jtu.JaxTestCase):
+     # A primitive with multiple lowering rules, which themselves involve
+     # tracing primitives with per-platform rules, using mlir.lower_fun.
+     # This situation arises for Pallas lowering.
++    platforms = ["cpu", "cuda", "rocm", "tpu", "oneapi"]
++    # The current platform, if it is none of these, gets the "cpu" rules.
++    current = export.default_export_platform()
++    cpu_platforms = ["cpu"] if current in platforms else ["cpu", current]
+     def times_n_lowering(n: int, ctx: mlir.LoweringRuleContext,
+                          x: mlir.ir.Value) -> Sequence[mlir.ir.Value]:
+       # Lowering n * x
+@@ -2265,8 +2277,9 @@ class JaxExportTest(jtu.JaxTestCase):
+     times_2.def_abstract_eval(lambda x: x)
+     # Define lowering rules only for the relevant platforms, ensure there
+     # is no error about missing lowering rules
+-    mlir.register_lowering(times_2, functools.partial(times_n_lowering, 2),
+-                           "cpu")
++    for platform in cpu_platforms:
++      mlir.register_lowering(times_2, functools.partial(times_n_lowering, 2),
++                             platform)
+ 
+     times_3 = core.Primitive("__testing_times_3")  # x3 for cuda and rocm
+     times_3.def_abstract_eval(lambda x: x)
+@@ -2285,9 +2298,10 @@ class JaxExportTest(jtu.JaxTestCase):
+ 
+     times_2_or_3 = core.Primitive("__testing_times_2_or_3")  # x2 for cpu, x3 for cuda and rocm
+     times_2_or_3.def_abstract_eval(lambda x: x)
+-    mlir.register_lowering(times_2_or_3,
+-                           mlir.lower_fun(times_2.bind,
+-                                          multiple_results=False), "cpu")
++    for platform in cpu_platforms:
++      mlir.register_lowering(times_2_or_3,
++                             mlir.lower_fun(times_2.bind,
++                                            multiple_results=False), platform)
+ 
+     mlir.register_lowering(times_2_or_3,
+                            mlir.lower_fun(times_3.bind,
+@@ -2304,7 +2318,7 @@ class JaxExportTest(jtu.JaxTestCase):
+     times_2_or_3_or_4_lowering_cpu_gpu = mlir.lower_fun(times_2_or_3.bind,
+                                                          multiple_results=False)
+ 
+-    for platform in ["cpu", "cuda", "rocm", "oneapi"]:
++    for platform in [*cpu_platforms, "cuda", "rocm", "oneapi"]:
+       mlir.register_lowering(times_2_or_3_or_4,
+                              times_2_or_3_or_4_lowering_cpu_gpu,
+                              platform)
+@@ -2316,8 +2330,9 @@ class JaxExportTest(jtu.JaxTestCase):
+     def f(x):
+       return times_2_or_3_or_4.bind(x)
+     x = np.float32(42.)
+-    exp = export.export(f, platforms=["cpu", "cuda", "rocm", "tpu", "oneapi"])(x)
+-    expected = x * np.float32(dict(cpu=2, gpu=3, tpu=4)[jtu.device_under_test()])
++    exp = export.export(f, platforms=_with_current_platform(platforms))(x)
++    expected = x * np.float32(
++        dict(gpu=3, tpu=4).get(jtu.device_under_test(), 2))
+     self.assertAllClose(exp.call(x), expected)
+ 
+   def test_multi_platform_unknown_platform(self):
+@@ -2349,7 +2364,7 @@ class JaxExportTest(jtu.JaxTestCase):
+       # The export is not applicable to GPU
+       raise unittest.SkipTest("Not intended for running on GPU")
+     exp = get_exported(jax.jit(lambda x: jnp.reshape(_testing_multi_platform_func(x), (-1,))),
+-                       platforms=("cpu", "tpu"))(
++                       platforms=_with_current_platform(("cpu", "tpu")))(
+         jax.ShapeDtypeStruct(export.symbolic_shape("b1, b2"), np.float32)
+     )
+     x = np.arange(12, dtype=np.float32).reshape((3, 4))
+@@ -2535,7 +2550,7 @@ class JaxExportTest(jtu.JaxTestCase):
+                                                   effect_class_name="ForTestingOrderedEffect1")
+       exp = get_exported(
+           jax.jit(f_jax),
+-          platforms=("cpu", "tpu")
++          platforms=_with_current_platform(("cpu", "tpu"))
+           )(jax.ShapeDtypeStruct(export.symbolic_shape("b1, b2"), x.dtype))
+       mlir_module_str = str(exp.mlir_module())
+       wrapped_main_expected_re = (
+diff --git a/tests/lax_control_flow_test.py b/tests/lax_control_flow_test.py
+index 38eae467..4651708d 100644
+--- a/tests/lax_control_flow_test.py
++++ b/tests/lax_control_flow_test.py
+@@ -157,6 +157,13 @@ prim_with_lowering_error.def_impl(partial(dispatch.apply_primitive,
+                                           prim_with_lowering_error))
+ 
+ 
++def _with_current_platform(platforms):
++  # For tests that export for a list of platforms and then call the result
++  # on the current platform, which may not be in the list.
++  current = export.default_export_platform()
++  return platforms if current in platforms else (*platforms, current)
++
++
+ class LaxControlFlowTest(jtu.JaxTestCase):
+ 
+   def setUp(self):
+@@ -3080,7 +3087,7 @@ class LaxControlFlowTest(jtu.JaxTestCase):
+                 default=lambda y: y * 1000.0,
+             )
+         ),
+-        platforms=("cuda", "cpu", "rocm", "oneapi"),
++        platforms=_with_current_platform(("cuda", "cpu", "rocm", "oneapi")),
+     )(x)
+ 
+     def f(x):
+@@ -3100,7 +3107,9 @@ class LaxControlFlowTest(jtu.JaxTestCase):
+       )
+ 
+     exp = export.export(
+-        jax.jit(f), platforms=("tpu", "cpu", "cuda", "rocm", "oneapi")
++        jax.jit(f),
++        platforms=_with_current_platform(
++            ("tpu", "cpu", "cuda", "rocm", "oneapi")),
+     )(x)
+     dut = jtu.device_under_test()
+     if dut == "tpu":
+@@ -3126,7 +3135,9 @@ class LaxControlFlowTest(jtu.JaxTestCase):
+ 
+     x = np.float32(5.0)
+     exp = export.export(
+-        jax.jit(f), platforms=("cpu", "tpu", "cuda", "rocm", "oneapi")
++        jax.jit(f),
++        platforms=_with_current_platform(
++            ("cpu", "tpu", "cuda", "rocm", "oneapi")),
+     )(x)
+     expected = np.float32(20.0 if jtu.device_under_test() == "tpu" else 15.0)
+     self.assertAllClose(exp.call(x), expected)
+-- 
+2.54.0 (Apple Git-157)
+
