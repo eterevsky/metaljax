@@ -296,6 +296,7 @@ cc_library(
         "@xla//xla/pjrt:pjrt_client",
         "@xla//xla/pjrt:pjrt_executable",
         "@xla//xla/pjrt:utils",
+        "@xla//xla/service:call_inliner",
         "@xla//xla/service:computation_layout",
         "@xla//xla/service:device_assignment",
         "@xla//xla/tsl/platform:statusor",

@@ -109,11 +109,15 @@ class MetalExecutable final : public xla::PjRtExecutable {
   // compile decisions work on the tape, below this representation -- and
   // saying so by handing back the real program beats answering nothing at all
   // (jax turns a refusal into `None`, and every caller that greps the text
-  // then fails on a `NoneType`).  A dead op is already absent: the
-  // compile's StableHLO cleanup has dropped it before the conversion.
-  // Nothing of XLA's HLO pipeline runs (no call inlining, no algebraic
+  // then fails on a `NoneType`).  Calls are inlined in it (XLA's call
+  // inliner, which also runs HloDCE whenever it inlined something), because
+  // the lowering inlines them too.  A dead op is absent with or without the
+  // inliner: the compile's StableHLO cleanup has dropped it before the
+  // conversion.  Nothing else of XLA's HLO pipeline runs (no algebraic
   // simplifier, no fusion, no layout assignment), so a test that asserts one
-  // of those ran (an early-inlined call) still fails, and correctly so.
+  // of those ran still fails, and correctly so.  The text grows with the
+  // inlined program: nested jits multiply out (fan^depth call sites; a 6-deep,
+  // 4-wide nest went from 10 KB of text to 4.5 MB).
   //
   // Converted on demand and cached: the conversion costs more than any caller
   // of a debugging surface should pay per compile, and a module using

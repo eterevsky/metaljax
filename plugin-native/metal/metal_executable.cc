@@ -67,6 +67,7 @@ Licensed under the Apache License, Version 2.0.
 #include "xla/pjrt/pjrt_layout.h"
 #include "xla/pjrt/utils.h"
 #include "xla/primitive_util.h"
+#include "xla/service/call_inliner.h"
 #include "xla/service/computation_layout.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_module_config.h"
@@ -1780,6 +1781,16 @@ MetalExecutable::GetHloModules() const {
             .RemoveBufferDonor(param, xla::ShapeIndex{})
             .IgnoreError();
     }
+    // The lowering inlines every call it meets (a callee is lowered in place
+    // at each call site), so the text says what runs only once the calls are
+    // inlined here too -- XLA's own call inliner, default policy: what
+    // XLA:CPU's early inlining does, keeping the calls jax marks
+    // `inlineable = "xla_late"` as XLA:CPU keeps them.  Whenever it inlined
+    // something it also runs HloDCE (call_inliner.cc).  The text grows with
+    // the inlined program (fan^depth for nested jits).  Text only: nothing
+    // executes this module.  Each inlining preserves the program, so a
+    // failure part-way leaves a correct, less-inlined text.
+    xla::CallInliner().Run(&exported).IgnoreError();
     hlo_ = std::shared_ptr<xla::HloModule>(std::move(*hlo));
   }
   return std::vector<std::shared_ptr<xla::HloModule>>{hlo_};
