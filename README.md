@@ -51,24 +51,27 @@ device listed, as on any accelerator.
 - Code that the plugin cannot run fails at compile time with the operation
   named. Nothing falls back to the CPU silently.
 
-## What does not work, or works differently
+## Gaps against upstream JAX
 
 - **No float64 or complex128.** Metal GPUs have no 64-bit floats. A
   program that uses them raises at compile time instead of silently
   running in float32. Keep `jax_enable_x64` off.
-- **One device.** There is no multi-GPU sharding.
-- **Floating-point corners.** Subnormal floats flush to zero, and a NaN
-  produced by arithmetic loses its sign and payload.
+- **One device.** There is no multi-GPU sharding (single-device `pmap`
+  and `shard_map` work).
+- **No executable serialization.** `jax.experimental.serialize_executable`
+  raises, and the persistent compilation cache
+  (`jax_compilation_cache_dir`) does nothing.
+- **No Pallas.** Pallas kernels have no Metal lowering.
+- **Floating-point corners.** Subnormal floats flush to zero, a NaN
+  produced by arithmetic loses its sign and payload, and `x.at[i].set(v)`
+  with duplicate indices may keep a different update than the CPU does
+  (JAX leaves that order unspecified).
 - **Memory limits.** To keep macOS from freezing when memory runs out,
   the plugin may refuse a program or transfer with `RESOURCE_EXHAUSTED`,
   sometimes when it would still have fit. The limits can be raised (see
   Settings).
 - **`jax.block_until_ready` does not wait** on this backend. To time code,
   convert the result with `np.asarray`.
-- The persistent compilation cache (`jax_compilation_cache_dir`) does
-  nothing yet.
-- In 0.12.0, DeepSeek-V2-Lite through MaxText decodes about 2× slower
-  than in 0.11.9. A fix is planned.
 
 Full lists: [coverage and known gaps](https://github.com/eterevsky/metaljax/blob/main/docs/coverage.md)
 and [known limitations](https://github.com/eterevsky/metaljax/blob/main/docs/limitations.md).
