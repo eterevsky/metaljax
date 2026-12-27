@@ -19,7 +19,7 @@
   },
   "moe_gelu_exact": {
    "fma": 10,
-   "dispatches": 31
+   "dispatches": 27
   }
  },
  "floors": {
@@ -41,8 +41,8 @@
   },
   "moe_gelu_exact": {
    "fma": 10,
-   "dispatches": 31
+   "dispatches": 27
   }
  },
- "floors_note": "Lower bounds (round-3 T5), so a parse failure or a dropped case cannot read as a pass: every pinned case present; fma = jax 0.12.1's own count of stablehlo.fma on the tape (floor = pin: a changed lowering shows in either direction); dispatches >= the 0.12.0 stack's count for the same program (frozen-0120rc2-07ccf7b6 on jax 0.12.0.1, where each was one chlo op) -- except poly_erfc, whose fused program (5) takes one dispatch fewer than 0.12.0's (6), so its floor is the fused count.  A change below a floor moves it in a reviewed commit."
+ "floors_note": "Lower bounds (round-3 T5), so a parse failure or a dropped case cannot read as a pass: every pinned case present; fma = jax 0.12.1's own count of stablehlo.fma on the tape (floor = pin: a changed lowering shows in either direction); dispatches >= the 0.12.0 stack's count for the same program (frozen-0120rc2-07ccf7b6 on jax 0.12.0.1, where each was one chlo op) -- except poly_erfc (5 instead of 6) and moe_gelu_exact (27 instead of 31). The latter uses one stable top-2 selection on the 4 x 8 router logits. The exact GELU still has 10 fmas.  A change below a floor moves it in a reviewed commit."
 }

@@ -125,9 +125,7 @@ const NamedOp kOpNames[] = {
     // had no lowering for it and kept declining the shape to the Python
     // engine.
     {"metaljax.lex_sort", kLexSort},
-    // chlo.top_k survives a direct jax lowering; through a portable
-    // artifact it arrives already decomposed into the sort above. Both
-    // reach the plugin, so both are here.
+    // Both direct chlo.top_k and recognized stablehlo.composite wrappers.
     {"chlo.top_k", kTopK},
     // XLA's ApproxTopK custom call (jax.lax.approx_max_k/approx_min_k), whose
     // contract an EXACT top-k satisfies: recall 1.0 is >= any recall_target.

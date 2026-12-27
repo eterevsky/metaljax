@@ -38,9 +38,9 @@ before the fix (on main's shipped MLX and on the vendored e387a21d tree):
 * reductions of a strided view whose span passes 2**31 elements while its
   own size does not (#4549, 0022): the 64-bit kernels were picked from the
   view's size, so rows past the 2**31 offset read the wrong data;
-* gather / take_along_axis from such a view (#4724, 0023): the same, for
-  the indexing kernels -- jnp.take, and jnp.sort / lax.top_k, whose values
-  the plugin gathers from the (view) operand;
+* gather / take_along_axis from such a view (#4724, 0023): the same bug
+  affected jnp.take and the gather of jnp.sort values.  lax.top_k used
+  the same gather before direct selection;
 * convolutions with more than 32767 output channels, a filter wider than
   32768, or a winograd weight transform past 2**31 elements (#4672, 0024):
   16-bit tile bounds and loader counters, a 32-bit transform offset;
@@ -627,9 +627,9 @@ def test_reduce_of_a_view_past_2_31(big_rows, width):
 def test_gather_from_a_view_past_2_31(big_rows):
     """The indexing kernels picked 64-bit offsets from the source's size too:
     jnp.take of rows past the 2**31 offset from the view read the wrong rows,
-    and so did jnp.sort / lax.top_k of the view, whose values the plugin
-    gathers (take_along_axis) from the operand itself.  argsort, which
-    gathers nothing from the view, is the control."""
+    and so did jnp.sort when gathering the sorted values.  lax.top_k now
+    selects three values directly.  argsort is the control: it returns
+    indices without gathering values."""
     x, xd = big_rows
     ids = np.array([0, 1, 65535, 65536, 65537, _VR - 1], np.int32)
     f = jax.jit(lambda a, i: (jnp.take(a[:, _VLO:], i, axis=0),
