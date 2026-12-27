@@ -64,9 +64,8 @@ def test_approx_top_k_no_aggregate():
 
 
 def test_top_k_non_last_axis():
-    # jax lowers top_k(axis=non-last) as transpose -> chlo.top_k ->
-    # transpose, so the operand is a strided view; MLX's argsort reads
-    # the wrong elements from one unless it is materialized.
+    # JAX lowers a non-last axis as transpose -> chlo.top_k -> transpose,
+    # so selection must handle a strided view.
     xf = rng.standard_normal((3, 5, 3)).astype(np.float32)
     xi = rng.integers(0, 45, size=(3, 5, 3)).astype(np.int32)
     for v in (xf, xi):
@@ -77,8 +76,8 @@ def test_top_k_non_last_axis():
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float16, jnp.bfloat16])
 @pytest.mark.parametrize("width,k", [
-    (8, 2), (32, 16), (113, 7), (1024, 32), (1024, 33), (1025, 1),
-    (2051, 16), (65537, 17),
+    (8, 2), (32, 16), (65, 32), (113, 7), (1024, 32), (1024, 33),
+    (1025, 1), (2051, 16), (65537, 17),
 ])
 def test_top_k_tiled(dtype, width, k):
     # Ties across lanes and tiles, including a third pass for 65 * 17 winners.
@@ -136,13 +135,18 @@ def test_top_k_two_candidates():
     check(lambda a: jax.lax.top_k(a, 1), x)
 
 
+def test_top_k_packed_minimum():
+    # Seven elements use constant memory and leave 25 lanes as padding.
+    check(lambda a: jax.lax.top_k(a, 3), np.zeros(7, np.uint8))
+
+
 def test_top_k_selection_tape():
     tape = tape_of("""
 import jax
 import numpy as np
 from helpers import run_metal
-x = np.arange(1024, dtype=np.float32)
-run_metal(lambda x: jax.lax.top_k(x, 16), x)
+x = np.arange(65, dtype=np.float32)
+run_metal(lambda x: jax.lax.top_k(x, 32), x)
 run_metal(lambda x: jax.lax.top_k(x, 33), x)
 run_metal(lambda x: jax.lax.top_k(x, 16), x.astype(np.int32))
 run_metal(lambda x: jax.lax.top_k(x, 16, is_stable=False), x)
@@ -150,7 +154,7 @@ run_metal(lambda x: jax.lax.top_k(x, 16, is_stable=False), x)
     # [k, key kind, select] for the two selection kernels and the sliced sort.
     attrs = [line.split()[-1] for line in tape.splitlines()
              if "[tape] chlo.top_k " in line]
-    assert attrs == ["[16,1,1]", "[33,1,0]", "[16,0,1]"], tape
+    assert attrs == ["[32,1,1]", "[33,1,0]", "[16,0,1]"], tape
     assert tape.count("[tape] stablehlo.sort ") == 1, tape
 
 

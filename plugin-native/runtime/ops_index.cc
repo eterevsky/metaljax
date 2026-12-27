@@ -10,9 +10,9 @@
 
 #include "program.h"
 
-#include <bit>
 #include <limits>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <vector>
 
@@ -167,10 +167,10 @@ const char kTopKSource[] = R"(
         v <<= 8 * (4 - sizeof(bits[0]));
         if (IsFloat) v ^= (v >> 31) ? 0xffffffffu : 0x80000000u;
         if (IsSignedInt) v ^= 0x80000000u;
-        keys[j] = column < end ? v : 0u;
         // An 8- or 16-bit key leaves room for the tie-break in the same reduction.
         if (pack_index)
-            keys[j] = (keys[j] & 0xffff0000u) | (0xffffu - (column - start));
+            v = (v & 0xffff0000u) | (0xffffu - (column - start));
+        keys[j] = column < end ? v : 0u;
     }
 
     uint used = 0;
@@ -202,14 +202,20 @@ const char kTopKSource[] = R"(
     }
 )";
 
-int top_k_items(int width) {
-  return std::bit_ceil(static_cast<unsigned>((std::min(width, 1024) + 31) / 32));
-}
-
 int top_k_tiles(int width) { return (width + 1023) / 1024; }
+
+int top_k_items(int width) {
+  // Tiles differ by at most one column. Two sizes per doubling keep
+  // padding small without compiling a kernel for every item count.
+  const int lanes = 32 * top_k_tiles(width);
+  for (int n : {1, 2, 3, 4, 6, 8, 12, 16, 24})
+    if (width <= lanes * n) return n;
+  return 32;
+}
 
 std::vector<mx::array> top_k_pass(const mx::array& bits, int k,
                                   mx::Dtype dtype) {
+  // Each SIMD lane stores one winner, so LowerTopK must keep k <= 32.
   static const auto kernel = mx::fast::metal_kernel(
       "mjn_top_k", {"bits", "k"}, {"values", "indices"}, kTopKSource);
   const int width = bits.shape(-1);
@@ -278,6 +284,12 @@ bool prove_top_k_pass(mx::Dtype dtype, int width, int rows) {
     for (int i : {1, size - 1, 2, 0}) {
       ok = ok && indices[rank] == i && values[rank] == bits[i];
       ++rank;
+    }
+    if (!ok) {
+      std::ostringstream msg;
+      msg << "top_k kernel probe returned a wrong result for " << dtype
+          << " (size " << size << "), using argsort";
+      debug_print(msg.str());
     }
   } catch (const std::exception& e) {
     retire_after_throw("the top_k kernel probe");

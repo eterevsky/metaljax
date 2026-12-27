@@ -9664,11 +9664,10 @@ absl::Status Lowering::LowerTopK(mlir::Operation* op) {
   // Selection takes one reduction per winner. At larger k, sort the
   // indices once and slice them before gathering values.
   bool select = false;
-  if (x) {
+  if (x && k <= 32) {
     const int width = x.getShape().back();
-    if (k <= (width < 256 ? 16 : 32))
-      select = prove_small_top_k(*MxDtypeOf(x.getElementType()), width, k,
-                                 x.getNumElements() / width);
+    select = prove_small_top_k(*MxDtypeOf(x.getElementType()), width, k,
+                               x.getNumElements() / width);
   }
   ASSIGN_OR_RETURN(int slot, Slot(op->getOperand(0)));
   std::vector<int> outs{Bind(op->getResult(0)), Bind(op->getResult(1))};
