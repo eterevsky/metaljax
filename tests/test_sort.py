@@ -1,10 +1,10 @@
-"""stablehlo.sort via the comparator recognizer, vs the CPU backend."""
+"""Sorting and stable top-k selection on Metal, compared with the CPU backend."""
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from helpers import check
+from helpers import check, run_metal, tape_of
 
 rng = np.random.default_rng(7)
 
@@ -73,6 +73,85 @@ def test_top_k_non_last_axis():
         for axis in (0, 1, -1):
             check(lambda a, axis=axis: jax.lax.top_k(a, k=2, axis=axis)[0], v)
             check(lambda a, axis=axis: jax.lax.top_k(a, k=2, axis=axis)[1], v)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float16, jnp.bfloat16])
+@pytest.mark.parametrize("width,k", [
+    (8, 2), (32, 16), (113, 7), (1024, 32), (1024, 33), (1025, 1),
+    (2051, 16), (65537, 17),
+])
+def test_top_k_tiled(dtype, width, k):
+    # Ties across lanes and tiles, including a third pass for 65 * 17 winners.
+    x = np.random.default_rng(42).standard_normal((2, 3, width)).astype(dtype)
+    x[0, :, 0] = 10
+    x[..., -1] = 10
+    check(lambda a: jax.lax.top_k(a, k), x, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [
+    np.int8, np.uint8, np.int16, np.uint16, np.int32, np.uint32,
+])
+@pytest.mark.parametrize("k", [16, 33])
+def test_top_k_integer(dtype, k):
+    info = np.iinfo(dtype)
+    x = np.full((2, 2051), info.min, dtype)
+    x[0, [0, 32, -1]] = info.max
+    x[0, [1, 10]] = info.max // 2
+    x[0, [7, 1024]] = info.min + 1
+    check(lambda a: jax.lax.top_k(a, k), x, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float16, jnp.bfloat16])
+def test_top_k_total_order_bits(dtype):
+    # The all-ones negative NaN has the lowest possible key. Even this key
+    # must beat padding and previously selected positions.
+    unsigned = np.uint32 if dtype == np.float32 else np.uint16
+    highest = np.iinfo(unsigned).max
+    bits = np.full(2051, highest, unsigned)
+    bits[[1, 32, 2050]] = 0
+    bits[[7, 11]] = (highest >> 1) + 1
+    bits[[1024, 2048]] = highest >> 1
+    bits[31] = (highest >> 1) - 1
+    expected = [1024, 2048, 31, 1, 32, 2050, 7, 11, 0, 2, 3, 4]
+    values, indices = run_metal(lambda x: jax.lax.top_k(x, len(expected)),
+                                bits.view(dtype))
+    np.testing.assert_array_equal(indices, expected)
+    np.testing.assert_array_equal(values.view(unsigned), bits[expected])
+
+
+@pytest.mark.parametrize("k", [16, 33])
+def test_top_k_strided_gradient(k):
+    x = np.random.default_rng(13).integers(-8, 8, (3, 1025, 5)).astype(np.float32)
+
+    def top_k(a):
+        return jax.lax.top_k(a, k, axis=1)
+
+    check(top_k, x)
+    check(jax.grad(lambda a: top_k(a)[0].sum()), x)
+
+
+def test_top_k_two_candidates():
+    # A two-element second pass uses MLX's constant address space.
+    x = np.arange(1025, dtype=np.float32)
+    check(lambda a: jax.lax.top_k(a, 1), x)
+
+
+def test_top_k_selection_tape():
+    tape = tape_of("""
+import jax
+import numpy as np
+from helpers import run_metal
+x = np.arange(1024, dtype=np.float32)
+run_metal(lambda x: jax.lax.top_k(x, 16), x)
+run_metal(lambda x: jax.lax.top_k(x, 33), x)
+run_metal(lambda x: jax.lax.top_k(x, 16), x.astype(np.int32))
+run_metal(lambda x: jax.lax.top_k(x, 16, is_stable=False), x)
+""")
+    # [k, key kind, select] for the two selection kernels and the sliced sort.
+    attrs = [line.split()[-1] for line in tape.splitlines()
+             if "[tape] chlo.top_k " in line]
+    assert attrs == ["[16,1,1]", "[33,1,0]", "[16,0,1]"], tape
+    assert tape.count("[tape] stablehlo.sort ") == 1, tape
 
 
 def test_complex_sort_signed_zero_ties():

@@ -9607,12 +9607,52 @@ absl::Status Lowering::LowerSort(mlir::Operation* op) {
   return absl::OkStatus();
 }
 
-// tape.py `_lower_top_k`: ops/sort.py `_top_k`.  chlo.top_k survives a direct
-// jax lowering; through a portable artifact it arrives already decomposed into
-// the sort above, so both forms are lowered.
+// The portable artifact wraps chlo.top_k in a composite. Check the signature
+// before bypassing its iota / stable sort / two slices. Unknown forms keep
+// their decomposition.
+mlir::RankedTensorType TopKInput(mlir::Operation* op, int64_t k) {
+  if (op->getNumOperands() != 1 || op->getNumResults() != 2 || k < 1)
+    return {};
+  auto x = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(0).getType());
+  if (!x || !x.hasStaticShape() || x.getRank() == 0 ||
+      x.getNumElements() == 0 || x.getNumElements() >= (int64_t{1} << 31))
+    return {};
+  auto type = x.getElementType();
+  if (auto integer = mlir::dyn_cast<mlir::IntegerType>(type)) {
+    const unsigned bits = integer.getWidth();
+    if (integer.isSigned() || (bits != 8 && bits != 16 && bits != 32)) return {};
+  } else if (!type.isF32() && !type.isF16() && !type.isBF16()) {
+    return {};
+  }
+  const int64_t width = x.getShape().back();
+  // Up to three passes, with width * tile count fitting in a Metal uint.
+  if (k >= width || width > (1 << 20)) return {};
+  auto shape = llvm::to_vector(x.getShape());
+  shape.back() = k;
+  if (op->getResult(0).getType() != x.clone(shape) ||
+      op->getResult(1).getType() != mlir::RankedTensorType::get(
+          shape, mlir::IntegerType::get(op->getContext(), 32)))
+    return {};
+  return x;
+}
+
 absl::Status Lowering::LowerTopK(mlir::Operation* op) {
   auto k_attr = op->getAttrOfType<mlir::IntegerAttr>("k");
+  auto composite = mlir::dyn_cast<mlir::stablehlo::CompositeOp>(op);
+  if (composite) {
+    auto attrs = composite.getCompositeAttributes();
+    auto stable = attrs.getAs<mlir::BoolAttr>("is_stable");
+    k_attr = attrs.getAs<mlir::IntegerAttr>("k");
+    if (composite.getVersion() != 1 || op->getNumRegions() != 0 ||
+        attrs.size() != 2 ||
+        !stable || !stable.getValue() || !k_attr ||
+        !k_attr.getType().isSignlessInteger(64))
+      return Inline(op, "decomposition");
+  }
   if (!k_attr) return Decline("chlo.top_k without a k");
+  const int64_t k = k_attr.getInt();
+  auto x = TopKInput(op, k);
+  if (composite && !x) return Inline(op, "decomposition");
   if (op->getNumOperands() != 1)
     return Decline("chlo.top_k operand arity");
   if (op->getNumResults() != 2)
@@ -9621,10 +9661,19 @@ absl::Status Lowering::LowerTopK(mlir::Operation* op) {
   int64_t kind = 0;
   if (IsFloatElement(op->getOperand(0))) kind = 1;
   else if (IsBoolElement(op->getOperand(0))) kind = 2;
+  // Selection takes one reduction per winner. At larger k, sort the
+  // indices once and slice them before gathering values.
+  bool select = false;
+  if (x) {
+    const int width = x.getShape().back();
+    if (k <= (width < 256 ? 16 : 32))
+      select = prove_small_top_k(*MxDtypeOf(x.getElementType()), width, k,
+                                 x.getNumElements() / width);
+  }
   ASSIGN_OR_RETURN(int slot, Slot(op->getOperand(0)));
   std::vector<int> outs{Bind(op->getResult(0)), Bind(op->getResult(1))};
   ASSIGN_OR_RETURN(int opcode, Opcode("chlo.top_k"));
-  Emit(opcode, {slot}, std::move(outs), {k_attr.getInt(), kind}, std::nullopt,
+  Emit(opcode, {slot}, std::move(outs), {k, kind, select}, std::nullopt,
        ResultBytes(op));
   return absl::OkStatus();
 }
@@ -11378,6 +11427,8 @@ absl::Status Lowering::LowerOpImpl(mlir::Operation* op) {
   // of the handler and not an optimization.
   if (name == "func.call") return Inline(op, "callee");
   if (name == "stablehlo.composite") {
+    if (mlir::cast<mlir::stablehlo::CompositeOp>(op).getName() == "chlo.top_k")
+      return LowerTopK(op);
     ASSIGN_OR_RETURN(bool direct, LowerDirectComposite(op));
     if (direct) return absl::OkStatus();
     return Inline(op, "decomposition");

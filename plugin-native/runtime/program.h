@@ -244,6 +244,8 @@ bool prove_float_remainder(mx::Dtype dt);
 // complex64 tanh (tan = true: tan) as one kernel, built and proven once at
 // lowering (ops_elementwise.cc); false = the fused-op spelling runs.
 bool prove_complex_tanh(bool tan);
+// Synchronously check the selection kernels outside any MLX trace.
+bool prove_small_top_k(mx::Dtype dtype, int width, int k, int rows);
 
 // kFma's attrs[0]: how the single-rounding multiply-add is computed.  The
 // lowering (metal_lowering.cc `LowerFma`) picks it once per entry.

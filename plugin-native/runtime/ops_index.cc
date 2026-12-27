@@ -6,11 +6,11 @@
 // plan tape.py resolved. XLA's out-of-bounds rules are the part MLX does not
 // share -- a gather clamps, a scatter DROPS -- and the two drop strategies
 // below are how a drop is spelled with primitives that cannot skip a write.
-// Sort and top_k live here too: they end in the same take_along_axis, over
-// indices an argsort produced.
+// Sort and top_k live here too.
 
 #include "program.h"
 
+#include <bit>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -146,6 +146,148 @@ mx::array stable_argsort(const mx::array& key, int axis) {
   return mx::argsort(mx::contiguous(key), axis);
 }
 
+// One SIMD group per contiguous tile of at most 1024 columns. Keep the
+// ordered keys in registers. For each rank, reduce first by largest
+// key, then by smallest original column. A used mask is necessary because
+// zero is itself a valid key (f32 bits 0xffffffff).
+const char kTopKSource[] = R"(
+    uint lane = thread_position_in_grid.x;
+    uint row = thread_position_in_grid.y;
+    uint tile = thread_position_in_grid.z;
+    uint tiles = threads_per_grid.z;
+    uint width = bits_shape[bits_ndim - 1];
+    uint start = width * tile / tiles;
+    uint end = width * (tile + 1) / tiles;
+    constexpr bool pack_index = sizeof(bits[0]) < 4;
+    uint keys[N];
+    #pragma clang loop unroll(full)
+    for (uint j = 0; j < N; ++j) {
+        uint column = start + lane + 32 * j;
+        uint v = column < end ? uint(bits[row * width + column]) : 0u;
+        v <<= 8 * (4 - sizeof(bits[0]));
+        if (IsFloat) v ^= (v >> 31) ? 0xffffffffu : 0x80000000u;
+        if (IsSignedInt) v ^= 0x80000000u;
+        keys[j] = column < end ? v : 0u;
+        // An 8- or 16-bit key leaves room for the tie-break in the same reduction.
+        if (pack_index)
+            keys[j] = (keys[j] & 0xffff0000u) | (0xffffu - (column - start));
+    }
+
+    uint used = 0;
+    uint output = 0;
+    for (uint rank = 0; rank < k; ++rank) {
+        uint best = 0;
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < N; ++j)
+            best = max(best, (used & (1u << j)) ? 0u : keys[j]);
+        uint winner = simd_max(best);
+        uint idx;
+        if (pack_index) {
+            idx = (~winner) & 0xffffu;
+        } else {
+            uint matches = 0;
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < N; ++j)
+                matches |= uint(keys[j] == winner) << j;
+            matches &= ~used;
+            idx = simd_min(matches ? lane + 32u * ctz(matches) : 1024u);
+        }
+        if (lane == (idx & 31)) used |= 1u << (idx >> 5);
+        if (lane == rank) output = start + idx;
+    }
+    if (lane < k) {
+        uint pos = (row * tiles + tile) * k + lane;
+        values[pos] = bits[row * width + output];
+        indices[pos] = output;
+    }
+)";
+
+int top_k_items(int width) {
+  return std::bit_ceil(static_cast<unsigned>((std::min(width, 1024) + 31) / 32));
+}
+
+int top_k_tiles(int width) { return (width + 1023) / 1024; }
+
+std::vector<mx::array> top_k_pass(const mx::array& bits, int k,
+                                  mx::Dtype dtype) {
+  static const auto kernel = mx::fast::metal_kernel(
+      "mjn_top_k", {"bits", "k"}, {"values", "indices"}, kTopKSource);
+  const int width = bits.shape(-1);
+  const int rows = static_cast<int>(bits.size() / width);
+  const int tiles = top_k_tiles(width);
+  mx::Shape shape = bits.shape();
+  shape.back() = tiles * k;
+  return kernel({bits, mx::array(static_cast<uint32_t>(k))}, {shape, shape},
+                {bits.dtype(), mx::int32}, {32, rows, tiles}, {32, 1, 1},
+                {{"N", top_k_items(width)},
+                 {"IsFloat", is_float(dtype)},
+                 {"IsSignedInt", mx::issubdtype(dtype, mx::signedinteger)}},
+                std::nullopt, false, {});
+}
+
+mx::Dtype top_k_storage(mx::Dtype dtype) {
+  if (!is_float(dtype)) return unsigned_of(dtype);
+  return dtype == mx::float32 ? mx::uint32 : mx::uint16;
+}
+
+// Each tile contributes at most k winners. Their concatenation is in tile
+// order, so breaking ties by position again preserves the original order.
+std::vector<mx::array> small_top_k(const mx::array& x, int k) {
+  auto out = top_k_pass(mx::view(x, top_k_storage(x.dtype())), k, x.dtype());
+  while (out[0].shape(-1) > k) {
+    auto next = top_k_pass(out[0], k, x.dtype());
+    next[1] = mx::take_along_axis(out[1], next[1], -1);
+    out = std::move(next);
+  }
+  out[0] = mx::view(out[0], x.dtype());
+  return out;
+}
+
+bool prove_top_k_pass(mx::Dtype dtype, int width, int rows) {
+  // MLX specializes on the key type, N and, below 8 elements, the
+  // constant address space. The row width and k are runtime arguments.
+  static std::mutex mu;
+  static std::map<std::pair<mx::Dtype::Val, int>, bool> proven;
+  const int n = width * rows < 8 ? 0 : top_k_items(width);
+  const auto key = std::make_pair(dtype.val(), n);
+  std::lock_guard<std::mutex> lock(mu);
+  if (auto it = proven.find(key); it != proven.end()) return it->second;
+  std::vector<mx::array> held;
+  bool ok = false;
+  try {
+    const int size = n == 0 ? 7 : n * 32 - 1;
+    // Tied maxima, one intermediate key, then the first minimum. For
+    // floats those are +0, -0 and the lowest negative NaN respectively.
+    uint32_t low = 0xffffffffu >> (32 - 8 * dtype.size());
+    uint32_t mid = 1u << (8 * dtype.size() - 1);
+    uint32_t high = 0;
+    if (is_unsigned(dtype)) std::swap(low, high);
+    else if (is_int(dtype)) std::swap(low, mid);
+    std::vector<uint32_t> bits(size, low);
+    bits[1] = bits.back() = high;
+    bits[2] = mid;
+    auto x = mx::astype(mx::array(bits.data(), {size}, mx::uint32),
+                        top_k_storage(dtype));
+    auto out = top_k_pass(x, 4, dtype);
+    held = {x, mx::astype(out[0], mx::uint32), out[1]};
+    mx::eval(held);
+    const auto* values = held[1].data<uint32_t>();
+    const auto* indices = held[2].data<int32_t>();
+    ok = true;
+    int rank = 0;
+    for (int i : {1, size - 1, 2, 0}) {
+      ok = ok && indices[rank] == i && values[rank] == bits[i];
+      ++rank;
+    }
+  } catch (const std::exception& e) {
+    retire_after_throw("the top_k kernel probe");
+    if (is_oom(e)) return false;
+    debug_print(std::string("top_k kernel probe failed: ") + e.what());
+  }
+  proven[key] = ok;
+  return ok;
+}
+
 // ops/gather.py's `.at[...]` methods, as the primitives they bottom out in.
 // MLX has no scatter_subtract; its ArrayAt.subtract is add-of-negated, and
 // a - b == a + (-b) for every IEEE bit pattern, so this is exact.
@@ -165,6 +307,14 @@ mx::array scatter_by(int64_t method, const mx::array& a,
 
 }  // namespace
 
+bool prove_small_top_k(mx::Dtype dtype, int width, int k, int rows) {
+  do {
+    if (!prove_top_k_pass(dtype, width, rows)) return false;
+    width = top_k_tiles(width) * k;
+  } while (width > k);
+  return true;
+}
+
 bool Program::step_index(const Entry& e,
                          std::vector<std::optional<mx::array>>& env,
                          bool in_trace) const {
@@ -179,7 +329,7 @@ bool Program::step_index(const Entry& e,
     case kSort: {
       // ops/sort.py _sort -> _gather_sorted, the arm whose comparator
       // compares an operand pair DIRECTLY (no key chain to evaluate).
-      // That is the shape every top_k lowers to — jax's chlo.top_k
+      // That is the shape of the fallback for top_k — jax's chlo.top_k
       // decomposition is `sort(values, iota)` under a strict TOTALORDER
       // GT — and it is what a plain jnp.sort/argsort emits too. A
       // comparator that computes a key first is declined at lowering
@@ -230,8 +380,14 @@ bool Program::step_index(const Entry& e,
 
     case kTopK: {
       // ops/sort.py _top_k: a stable DESCENDING argsort of the last axis,
-      // cut to k. attrs [k, key kind] (kinds as kSort's).
+      // cut to k, or direct selection. attrs [k, key kind, select?].
       const mx::array& x = in(0);
+      if (at[2]) {
+        auto out = small_top_k(x, static_cast<int>(at[0]));
+        env[e.outs[0]] = std::move(out[0]);
+        env[e.outs[1]] = std::move(out[1]);
+        break;
+      }
       mx::array idx =
           stable_argsort(mx::bitwise_invert(sort_key(x, at[1])), -1);
       mx::Shape lo(idx.shape().size(), 0), hi = idx.shape();
